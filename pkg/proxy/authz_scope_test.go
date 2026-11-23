@@ -97,7 +97,7 @@ func newAuthzEnv(t *testing.T) *authzEnv {
 	tokenStore := auth.NewTokenStore(st.DB, st.Dialect)
 	mgrCfg := newTestManagerWithConfig(t, up.URL)
 	reqStore := store.NewRequestStore(100, store.WithMaxBytes(256<<20))
-	h := NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: dec}, bus, reqStore, nil, tokenStore, nil, mgr.Engine(), nil)
+	h := NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: dec}, bus, reqStore, nil, tokenStore, nil, mgr.Engine(), nil, nil)
 
 	env := &authzEnv{t: t, mgr: mgr, models: dec, h: h, up: up, bus: bus, db: st.DB, store: st, upCalls: &calls}
 

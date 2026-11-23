@@ -93,6 +93,19 @@ var migrations = []migration{
 	// on `models.kind = 'group'`. Runner order is slice order, so this is
 	// automatic — do not re-number.
 	{"034", "034_add_allowed_groups.up"},
+	// Amendment-1 trap (seventh occurrence): this registry is an
+	// ordered slice, NOT a directory scanner; this append activates the
+	// 035 SQL files (model_error_hourly_usage — the error-metering
+	// table). Without this append the 035 files are silently inert and
+	// the error flusher's UPSERTs fail on a missing table (the flusher
+	// tolerates + logs that, so nothing crashes — but no error row is
+	// ever written).
+	//
+	// ORDER NOTE: 035 is independent of every earlier migration (it
+	// creates ONE new table and touches nothing existing), so it only
+	// has to run LAST. Runner order is slice order, so this is
+	// automatic — do not re-number.
+	{"035", "035_model_error_hourly_usage.up"},
 }
 
 // RunMigrations executes database schema migrations

@@ -86,7 +86,7 @@ func rebuildHandlerWithCache(t *testing.T, h *groupHarness, cache *skipcache.Cac
 		ConfigMgr:         mgrCfg,
 		ModelsConfig:      h.mgr,
 		UpstreamSkipCache: cache,
-	}, h.bus, reqStore, nil, nil, nil, h.mgr.Engine(), nil)
+	}, h.bus, reqStore, nil, nil, nil, h.mgr.Engine(), nil, nil)
 }
 
 // seedT1Group seeds the incident topology (realism per mechanism update):

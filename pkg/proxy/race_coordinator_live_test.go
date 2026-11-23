@@ -1176,7 +1176,7 @@ func newLiveRelayHandler(t *testing.T, upstreamHandler http.HandlerFunc, modelsC
 	cfg := &Config{ConfigMgr: mgr, ModelsConfig: modelsCfg}
 	bus := events.NewBus()
 	reqStore := store.NewRequestStore(100)
-	h := NewHandler(cfg, bus, reqStore, bufStore, nil, nil, nil, nil)
+	h := NewHandler(cfg, bus, reqStore, bufStore, nil, nil, nil, nil, nil)
 	return h, upstream, bus, reqStore
 }
 

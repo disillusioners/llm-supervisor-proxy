@@ -125,7 +125,7 @@ func newChainEnv(t *testing.T, statusA, statusB int) *chainEnv {
 	tokenStore := auth.NewTokenStore(st.DB, st.Dialect)
 	mgrCfg := newTestManagerWithConfig(t, upA.URL)
 	reqStore := store.NewRequestStore(100, store.WithMaxBytes(256<<20))
-	h := NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: dec}, bus, reqStore, nil, tokenStore, nil, mgr.Engine(), nil)
+	h := NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: dec}, bus, reqStore, nil, tokenStore, nil, mgr.Engine(), nil, nil)
 
 	return &chainEnv{t: t, mgr: mgr, models: dec, h: h, bus: bus, db: st.DB, st: st, upA: upA, upB: upB, callsA: &callsA, callsB: &callsB}
 }

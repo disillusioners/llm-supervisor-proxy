@@ -1780,6 +1780,160 @@ func TestMigration034_PGMalformedRowSkippedNotAbort(t *testing.T) {
 	}
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Migration 035 — model_error_hourly_usage (the ERROR-metering table)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// TestMigration035_ForwardFreshDB pins that 035 is IN THE REGISTRY (so it is
+// not inert) and that a fresh boot lands the table, BOTH indexes, the
+// aggregation-key columns and the schema_migrations row. Same shape as
+// TestMigration033_ForwardFreshDB.
+func TestMigration035_ForwardFreshDB(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := newSQLiteConnectionAtPath(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.RunMigrations(ctx); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	versions, err := store.GetAppliedMigrations(ctx)
+	if err != nil {
+		t.Fatalf("GetAppliedMigrations: %v", err)
+	}
+	found := false
+	for _, v := range versions {
+		if v == "035" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("schema_migrations missing 035 (registry append missing) — applied versions: %v", versions)
+	}
+
+	// The table must exist.
+	var tbl string
+	if err := store.DB.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='model_error_hourly_usage'").Scan(&tbl); err != nil || tbl != "model_error_hourly_usage" {
+		t.Fatalf("model_error_hourly_usage table missing: %v", err)
+	}
+
+	// BOTH indexes must exist (the meter reads by model_id and by hour).
+	for _, idx := range []string{"idx_model_error_hourly_usage_model", "idx_model_error_hourly_usage_hour"} {
+		var name string
+		if err := store.DB.QueryRow("SELECT name FROM sqlite_master WHERE type='index' AND name=?", idx).Scan(&name); err != nil || name != idx {
+			t.Fatalf("index %s missing: %v", idx, err)
+		}
+	}
+
+	// The aggregation key columns (the meter's contract: one row per
+	// model + hour bucket + status + fingerprint).
+	for _, col := range []string{"model_id", "hour_bucket", "status_code", "error_fingerprint", "request_count"} {
+		if !columnExists(t, store.DB, "model_error_hourly_usage", col) {
+			t.Errorf("model_error_hourly_usage.%s missing — the 035 SQL did not apply", col)
+		}
+	}
+}
+
+// TestMigration035_DownDropsTable executes the 035 down SQL VERBATIM (the
+// house 028-down shape: loadMigrationSQL + ExecContext) and requires the
+// table to be GONE — the up migration is additive only, so the rollback is
+// exactly its inverse (drop the new table; its indexes go with it).
+func TestMigration035_DownDropsTable(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := newSQLiteConnectionAtPath(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.RunMigrations(ctx); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	// The table really carries a row before the rollback.
+	if _, err := store.DB.ExecContext(ctx,
+		`INSERT INTO model_error_hourly_usage (model_id, hour_bucket, status_code, error_fingerprint, request_count)
+		 VALUES ('glm-5.3', '2026-11-23T18', 400, 'fp-035', 3)`); err != nil {
+		t.Fatalf("seed error row: %v", err)
+	}
+
+	downSQL, err := store.loadMigrationSQL("035_model_error_hourly_usage.down")
+	if err != nil {
+		t.Fatalf("loadMigrationSQL down: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx, downSQL); err != nil {
+		t.Fatalf("exec down: %v", err)
+	}
+
+	// The table must be gone.
+	var name string
+	if err := store.DB.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='model_error_hourly_usage'").Scan(&name); err == nil {
+		t.Fatalf("model_error_hourly_usage still present after the down migration (the rollback is not the inverse of the additive up)")
+	}
+}
+
+// TestMigration035_UpIdempotent re-runs the 035 up SQL verbatim: the
+// additive CREATE TABLE IF NOT EXISTS + CREATE INDEX IF NOT EXISTS shape
+// must be re-runnable WITHOUT error and WITHOUT touching the rows (a
+// DROP+CREATE would wipe the metered counts — the house idempotency
+// obligation).
+func TestMigration035_UpIdempotent(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := newSQLiteConnectionAtPath(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.RunMigrations(ctx); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx,
+		`INSERT INTO model_error_hourly_usage (model_id, hour_bucket, status_code, error_fingerprint, request_count)
+		 VALUES ('glm-5.3', '2026-11-23T18', 400, 'fp-035', 3)`); err != nil {
+		t.Fatalf("seed error row: %v", err)
+	}
+
+	upSQL, err := store.loadMigrationSQL("035_model_error_hourly_usage.up")
+	if err != nil {
+		t.Fatalf("loadMigrationSQL up: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx, upSQL); err != nil {
+		t.Fatalf("re-run 035 up SQL: %v", err)
+	}
+
+	// The seeded row must SURVIVE the re-run (the up never recreates the
+	// table — the metered counts are the point of the table).
+	var count int
+	if err := store.DB.QueryRowContext(ctx,
+		`SELECT request_count FROM model_error_hourly_usage WHERE model_id = 'glm-5.3' AND hour_bucket = '2026-11-23T18' AND status_code = 400 AND error_fingerprint = 'fp-035'`).Scan(&count); err != nil {
+		t.Fatalf("read seeded row after the re-run: %v", err)
+	}
+	if count != 3 {
+		t.Errorf("request_count = %d after the idempotent re-run, want 3 (the re-run must not touch the rows)", count)
+	}
+
+	// Both indexes survive the re-run.
+	for _, idx := range []string{"idx_model_error_hourly_usage_model", "idx_model_error_hourly_usage_hour"} {
+		var name string
+		if err := store.DB.QueryRow("SELECT name FROM sqlite_master WHERE type='index' AND name=?", idx).Scan(&name); err != nil || name != idx {
+			t.Fatalf("index %s missing after the idempotent re-run: %v", idx, err)
+		}
+	}
+
+	// A second RunMigrations must not error either (the registry skip).
+	if err := store.RunMigrations(ctx); err != nil {
+		t.Fatalf("second RunMigrations (idempotency): %v", err)
+	}
+}
+
 // pgQuotedLiterals returns the contents of every single-quoted literal in s
 // (the surrounding quotes stripped). The structural migration pins use it to
 // inspect a ROW FILTER's regex without matching prose (the SQL line comments
