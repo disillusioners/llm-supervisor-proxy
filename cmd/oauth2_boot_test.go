@@ -43,7 +43,7 @@ func newDormantHarness(t *testing.T) (*http.ServeMux, http.Handler) {
 	bus := events.NewBus()
 	reqStore := store.NewRequestStore(100)
 	tokenStore := auth.NewTokenStore(nil, database.SQLite) // DB unused by the D1 surface
-	proxyHandler := proxy.NewHandler(proxyConfig, bus, reqStore, nil, tokenStore, nil, nil, nil)
+	proxyHandler := proxy.NewHandler(proxyConfig, bus, reqStore, nil, tokenStore, nil, nil, nil, nil)
 	uiServer := ui.NewServer(bus, cfgMgr, proxyConfig, modelsConfig, reqStore, nil, tokenStore, nil)
 
 	// cmd/main.go identity wiring + route registration, verbatim shape:

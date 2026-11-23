@@ -148,7 +148,7 @@ func setupAccessControlEnv(t *testing.T) *accessControlTestEnv {
 		ConfigMgr:    cfgMgr,
 		ModelsConfig: modelsConfig,
 	}
-	handler := proxy.NewHandler(proxyCfg, bus, reqStore, nil, tokenStore, nil, nil, nil)
+	handler := proxy.NewHandler(proxyCfg, bus, reqStore, nil, tokenStore, nil, nil, nil, nil)
 
 	return &accessControlTestEnv{
 		testEnv: &testEnv{

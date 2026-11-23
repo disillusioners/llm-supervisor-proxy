@@ -103,7 +103,7 @@ func rebuildHandlerWithCaches(t *testing.T, h *groupHarness, up *skipcache.Cache
 		ModelsConfig:      h.mgr,
 		UpstreamSkipCache: up,
 		ModelSkipCache:    mc,
-	}, h.bus, reqStore, nil, nil, nil, h.mgr.Engine(), nil)
+	}, h.bus, reqStore, nil, nil, nil, h.mgr.Engine(), nil, nil)
 }
 
 // addSepChatModel adds an internal chat model with a fallback chain.

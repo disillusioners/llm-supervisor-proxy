@@ -105,7 +105,7 @@ func rebuildHandlerWithCachedModels(t *testing.T, h *groupHarness, cached *model
 		ConfigMgr:         mgrCfg,
 		ModelsConfig:      cached,
 		UpstreamSkipCache: cache,
-	}, h.bus, reqStore, nil, nil, nil, h.mgr.Engine(), nil)
+	}, h.bus, reqStore, nil, nil, nil, h.mgr.Engine(), nil, nil)
 }
 
 // TestWinClear_ReachesEngineThroughCachedConfig (CRITICAL 1

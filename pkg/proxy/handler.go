@@ -245,6 +245,15 @@ type Handler struct {
 	// nil and every engine method is a nil-receiver no-op, so the
 	// request path degrades to pre-feature behavior exactly.
 	stickyEngine *stickyorder.Engine
+
+	// errorCounter is the ASYNC ERROR METER (2026-11-23
+	// upstream-error observability), injected at construction as the
+	// 9th positional argument — the same constructor-only law as
+	// credEngine / stickyEngine. MAY BE NIL: nil is a no-op
+	// (nil-receiver-safe), so a legacy/test path that does not wire it
+	// keeps today's behavior exactly (no metering, no goroutine, no
+	// database write).
+	errorCounter *usage.ErrorCounter
 }
 
 // NewHandler (Phase 3 / Task 3 + W-3): 7th constructor parameter is the
@@ -262,8 +271,16 @@ type Handler struct {
 // (tests and legacy embeddings pass nil; cmd/main.go wires the
 // production engine).
 //
+// The 9th constructor parameter (2026-11-23 upstream-error
+// observability) is the async error-meter injection — same
+// constructor-only law. It may be nil: every usage.ErrorCounter method
+// is nil-receiver-safe, so a nil counter degrades the request path to
+// pre-feature behavior exactly (no metering, no goroutine, no
+// database write).
+//
 //	credEngine may be nil.
 //	stickyEngine may be nil.
+//	errorCounter may be nil.
 func NewHandler(
 	config *Config,
 	bus *events.Bus,
@@ -273,6 +290,7 @@ func NewHandler(
 	counter *usage.Counter,
 	credEngine *credentiallb.Engine,
 	stickyEngine *stickyorder.Engine,
+	errorCounter *usage.ErrorCounter,
 ) *Handler {
 	h := &Handler{
 		config:       config,
@@ -280,6 +298,7 @@ func NewHandler(
 		store:        store,
 		credEngine:   credEngine,
 		stickyEngine: stickyEngine,
+		errorCounter: errorCounter,
 		client: &http.Client{
 			// IMPORTANT: Timeout is set to 0 for streaming support.
 			// We use context deadlines (attemptCtx) instead of http.Client.Timeout because:
@@ -587,9 +606,24 @@ func (h *Handler) denyModelNotAllowed(w http.ResponseWriter, rc *requestContext)
 
 // sendError sends a JSON error response in OpenAI-compatible format
 func (h *Handler) sendError(w http.ResponseWriter, code int, message, errType, errorCode string) {
+	h.sendErrorUpstream(w, code, message, errType, errorCode, "", "")
+}
+
+// sendErrorUpstream sends a JSON error response in OpenAI-compatible
+// format AND carries the UPSTREAM's own error-envelope type/code
+// (2026-11-23 upstream-error observability).
+//
+// The existing fields are byte-for-byte what they always were: `type`
+// is the proxy's DERIVED type, `code` is the proxy's derived code, and
+// the message is the relayed message. The ONLY delta is the two NEW
+// keys (upstream_error_type / upstream_error_code), and they are
+// omitted entirely when the failure carried no upstream envelope — so
+// every pre-existing call site (which passes "") serializes exactly as
+// it did before.
+func (h *Handler) sendErrorUpstream(w http.ResponseWriter, code int, message, errType, errorCode, upstreamType, upstreamCode string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(models.NewOpenAIError(errType, errorCode, message))
+	json.NewEncoder(w).Encode(models.NewOpenAIErrorWithUpstream(errType, errorCode, message, upstreamType, upstreamCode))
 }
 
 // sendSSEError sends an error as an SSE event to the client.
@@ -597,7 +631,24 @@ func (h *Handler) sendError(w http.ResponseWriter, code int, message, errType, e
 // so we can't send a regular HTTP error response.
 // OpenAI format: data: {"error":{"type":"...","message":"..."}}
 func (h *Handler) sendSSEError(w http.ResponseWriter, errType, message string) {
-	errResp := models.NewOpenAIError(errType, "", message)
+	h.sendSSEErrorUpstream(w, errType, message, "", "")
+}
+
+// sendSSEErrorUpstream sends an SSE error event that ALSO carries the
+// UPSTREAM's own error-envelope type/code (2026-11-23 upstream-error
+// observability).
+//
+// This is the path the 2026-11-23 incident travelled: the upstream
+// answered a real HTTP 400, the relay had already committed the
+// client's 200 + SSE headers, and the failure was delivered INSIDE the
+// stream — so this envelope is the only place the upstream's own
+// vocabulary can reach the client.
+//
+// The existing fields keep today's values verbatim (including the
+// type-overwrite at the call site); the only delta is the two NEW
+// keys, omitted when there is no upstream envelope.
+func (h *Handler) sendSSEErrorUpstream(w http.ResponseWriter, errType, message, upstreamType, upstreamCode string) {
+	errResp := models.NewOpenAIErrorWithUpstream(errType, "", message, upstreamType, upstreamCode)
 	data, _ := json.Marshal(errResp)
 	// OpenAI streaming error format: just data, no custom event type
 	fmt.Fprintf(w, "data: %s\n\n", string(data))
@@ -1150,6 +1201,10 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		// the W-1 publish site (race_executor) can fire
 		// model_member_selected newlyBound-only.
 		coordinator.groupPick = rc.groupPick
+		// 2026-11-23 upstream-error observability: the coordinator
+		// carries the async error meter (same post-construction
+		// injection seam as groupPick above). Nil = no metering.
+		coordinator.errorCounter = h.errorCounter
 		// F6 (wi-7769a812 part 3): the credential-layer tried-set is
 		// REQUEST-scoped — seed this fresh coordinator with everything
 		// the previous re-entry iterations already tried, so a
@@ -1544,10 +1599,17 @@ func (h *Handler) handleRaceFailure(w http.ResponseWriter, rc *requestContext, c
 	})
 
 	// If headers already sent (streaming request), send SSE error instead of HTTP error
+	//
+	// 2026-11-23 upstream-error observability: the relayed envelope
+	// ALSO carries the UPSTREAM's own error type/code (the two additive
+	// keys). The existing fields are untouched — the SSE path keeps its
+	// type-overwrite and its empty code, exactly as before; only the
+	// two new keys are added, and they are omitted when the failure
+	// carried no upstream envelope.
 	if rc.headersSent {
-		h.sendSSEError(w, models.ErrorTypeServerError, errInfo.Message)
+		h.sendSSEErrorUpstream(w, models.ErrorTypeServerError, errInfo.Message, errInfo.UpstreamErrorType, errInfo.UpstreamErrorCode)
 	} else {
-		h.sendError(w, errInfo.HTTPStatus, errInfo.Message, errInfo.ErrorType, errInfo.ErrorCode)
+		h.sendErrorUpstream(w, errInfo.HTTPStatus, errInfo.Message, errInfo.ErrorType, errInfo.ErrorCode, errInfo.UpstreamErrorType, errInfo.UpstreamErrorCode)
 	}
 }
 

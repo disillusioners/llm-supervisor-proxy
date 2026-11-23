@@ -127,7 +127,7 @@ func (h *stickyHarness) rebuild(t *testing.T) {
 	}
 	cfg.StickyLastSuccessEnabled = h.enabled
 	mgrCfg := database.NewMockConfigManagerWithConfig(cfg)
-	handler := NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: h.mgr}, h.bus, h.store, nil, h.tokenStore, nil, h.mgr.Engine(), h.sticky)
+	handler := NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: h.mgr}, h.bus, h.store, nil, h.tokenStore, nil, h.mgr.Engine(), h.sticky, nil)
 	h.h = handler
 }
 
