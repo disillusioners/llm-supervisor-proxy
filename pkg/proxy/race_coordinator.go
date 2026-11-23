@@ -1399,27 +1399,6 @@ func (c *raceCoordinator) execute(req *upstreamRequest) {
 // every database write. A synchronous write here would put a database
 // round-trip on the live request path — a standing no-go.
 //
-// meterAttemptError records ONE upstream failure observation for the
-// ATTEMPTED MODEL (the group member — never the group alias), keyed by
-// the TRUE UPSTREAM status.
-//
-// 2026-11-23 upstream-error observability. The attempt-failure receipt
-// is the capture point because it is the only site where all three
-// facts are simultaneously known: the attempted model id, the upstream
-// HTTP status, and the upstream error envelope.
-//
-// THE STATUS IS THE UPSTREAM'S, NEVER THE CLIENT'S: it comes from
-// upstreamRequest.GetHTTPStatus() — the value the executor stored via
-// SetHTTPStatus when the provider answered with a non-2xx. The
-// client-facing status (the 200 of an already-committed SSE stream, or
-// the derived envelope status the relay sends) is a DIFFERENT wire and
-// is never recorded here.
-//
-// NOTHING IS WRITTEN ON THIS PATH: the counter aggregates into an
-// in-memory map under a small mutex and its background flusher owns
-// every database write. A synchronous write here would put a database
-// round-trip on the live request path — a standing no-go.
-//
 // ONLY REAL UPSTREAM HTTP FAILURES ARE METERED (status >= 400): a
 // cancelled attempt (the race loser), a connection error and a
 // proxy-side failure carry no upstream status and are not upstream

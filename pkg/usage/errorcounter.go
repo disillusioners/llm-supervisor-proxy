@@ -84,6 +84,10 @@ func ErrorFingerprint(upstreamType, upstreamCode string, statusCode int) string 
 // path must never wait on a database round-trip). The background
 // flusher owns every write.
 //
+// COVERAGE BOUNDARY: the OpenAI/race lane ONLY. The Anthropic lane and
+// the internal (non-race) lanes carry no coordinator / SetHTTPStatus
+// plumbing, so they are UNMETERED by design.
+//
 // Lifecycle:
 //
 //	c := usage.NewErrorCounter(db, dialect)
@@ -272,7 +276,7 @@ func (c *ErrorCounter) Flush(ctx context.Context) int {
 		if err := c.upsert(ctx, key, n); err != nil {
 			log.Printf("[ERROR-METER] flush failed model=%s status=%d fingerprint=%s count=%d: %v",
 				key.ModelID, key.StatusCode, key.Fingerprint, n, err)
-			c.requeue(key, n)
+			c.requeue(key, n, samples[key])
 			continue
 		}
 		written++
@@ -287,13 +291,23 @@ func (c *ErrorCounter) Flush(ctx context.Context) int {
 }
 
 // requeue puts a failed observation back into the pending map.
-func (c *ErrorCounter) requeue(key errorCountKey, n int) {
+//
+// The SAMPLE travels with the count: a failed flush must not lose the
+// raw-message sample that belongs to the requeued observations (the
+// sample is LOG-ONLY — it never reaches the fingerprint and never
+// reaches the database — but dropping it would blind the next flush
+// window). An already-present sample wins (the first sample for a key
+// is kept — the same rule Record applies).
+func (c *ErrorCounter) requeue(key errorCountKey, n int, sample string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.counts) >= maxPendingErrorKeys {
 		return
 	}
 	c.counts[key] += n
+	if _, ok := c.samples[key]; !ok && sample != "" {
+		c.samples[key] = sample
+	}
 }
 
 // upsert writes one aggregation row (request_count = request_count + N

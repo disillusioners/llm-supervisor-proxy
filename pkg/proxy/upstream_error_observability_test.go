@@ -43,6 +43,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,8 +163,6 @@ type obsEnv struct {
 	db       *sql.DB
 	counter  *usage.ErrorCounter
 	provider *obsScriptedProvider
-	spawns   int
-	stopSub  func()
 }
 
 func newObsEnv(t *testing.T, withCounter bool) *obsEnv {
@@ -171,6 +170,16 @@ func newObsEnv(t *testing.T, withCounter bool) *obsEnv {
 	tmp := t.TempDir()
 	t.Setenv("DATABASE_URL", "sqlite:"+filepath.Join(tmp, "obs.db"))
 	t.Setenv("RACE_RETRY_ENABLED", "true")
+	// HERMETIC CONFIG DIR (W2): newTestManagerWithConfig (below) sets
+	// APPLY_ENV_OVERRIDES=1 and config.NewManager() resolves
+	// os.UserConfigDir() — the operator's REAL config dir — where
+	// Load() CREATES config.json with the env-overridden values (the
+	// daemon's PORT leaks into that file). The harness must never
+	// touch the operator's file: point HOME and XDG_CONFIG_HOME at
+	// per-test temp dirs. (Sibling pattern:
+	// anthropic_quota_class_test.go:143.)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 
 	store1, err := database.Initialize(context.Background())
 	if err != nil {
@@ -234,29 +243,13 @@ func newObsEnv(t *testing.T, withCounter bool) *obsEnv {
 
 	env := &obsEnv{t: t, mgr: mgr, h: h, db: store1.DB, counter: counter, provider: provider}
 
-	// Count the race spawns (the attempt ledger) — a spawn per
-	// upstream attempt.
-	ch, _ := bus.Subscribe()
-	stop := make(chan struct{})
-	env.stopSub = func() { close(stop) }
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			case e, ok := <-ch:
-				if !ok {
-					return
-				}
-				if e.Type == "race_spawn" {
-					env.spawns++
-				}
-			}
-		}
-	}()
+	// S2: the spawn ledger that used to live here was WRITTEN but never
+	// READ — the subscriber goroutine only existed to count race_spawn
+	// events nobody asserted on, and it left a goroutine behind. It is
+	// gone: the event bus is non-blocking (Publish drops on a full
+	// channel), so no drainer is needed for the bus to make progress.
 
 	t.Cleanup(func() {
-		env.stopSub()
 		// The counter's graceful final flush runs BEFORE the store
 		// closes (the production ordering in cmd/main.go is the same:
 		// the counter's Stop defer is registered AFTER dbStore.Close's,
@@ -701,9 +694,6 @@ func TestUpstreamErrorObservability_SuppressionPathIsNotMetered(t *testing.T) {
 	if written := counter.Flush(context.Background()); written != 0 {
 		t.Fatalf("flush wrote %d keys, want 0", written)
 	}
-	if rows, _ := db.Query(`SELECT COUNT(*) FROM model_error_hourly_usage`); rows != nil {
-		rows.Close()
-	}
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM model_error_hourly_usage`).Scan(&n); err != nil {
 		t.Fatalf("count rows: %v", err)
@@ -761,11 +751,16 @@ func TestUpstreamErrorObservability_P5_BehaviorPreserved(t *testing.T) {
 		cfg.MaxGenerationTime = 10 * time.Second
 
 		bus := events.NewBus()
-		spawns := 0
+		// W1: the spawn ledger is WRITTEN by the subscriber goroutine
+		// and READ below. It is an atomic counter and the goroutine is
+		// JOINED before the read (no sleep-sync) — the file must be
+		// -race clean.
+		var spawns atomic.Int32
 		ch, _ := bus.Subscribe()
 		stop := make(chan struct{})
-		defer close(stop)
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			for {
 				select {
 				case <-stop:
@@ -775,11 +770,22 @@ func TestUpstreamErrorObservability_P5_BehaviorPreserved(t *testing.T) {
 						return
 					}
 					if e.Type == "race_spawn" {
-						spawns++
+						spawns.Add(1)
 					}
 				}
 			}
 		}()
+		// stopSpawns closes the subscription and JOINS the goroutine.
+		// It is idempotent, so the deferred call and the explicit call
+		// (before the read) are both safe.
+		var stopOnce sync.Once
+		stopSpawns := func() {
+			stopOnce.Do(func() {
+				close(stop)
+				<-done
+			})
+		}
+		defer stopSpawns()
 
 		modelIDs := []string{"dead-head", "second-model"}
 		rawBody := []byte(`{"model":"dead-head","messages":[{"role":"user","content":"hello"}],"stream":false}`)
@@ -800,11 +806,14 @@ func TestUpstreamErrorObservability_P5_BehaviorPreserved(t *testing.T) {
 		// Give the receipt lane a moment to land (it runs in the
 		// attempt goroutine).
 		time.Sleep(50 * time.Millisecond)
+		// Join the spawn ledger BEFORE reading it — the read is now
+		// deterministic (the sleep no longer serves as its sync).
+		stopSpawns()
 
 		info := coord.GetFinalErrorInfo()
 		return decision{
 			attempts:    provider.callCount(),
-			spawns:      spawns,
+			spawns:      int(spawns.Load()),
 			reason:      coord.FinalFailureReason().String(),
 			httpStatus:  info.HTTPStatus,
 			errorType:   info.ErrorType,
