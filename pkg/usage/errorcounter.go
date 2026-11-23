@@ -35,6 +35,13 @@ const maxPendingErrorKeys = 10000
 // and never reaches the database.
 const maxErrorSampleRunes = 200
 
+// flushWriteTimeout bounds ONE flush's database round-trips.
+//
+// WHY: a stalled database must not wedge the flusher past the next
+// tick — the context deadline makes the write fail (and the
+// observation requeue) instead of blocking the flusher goroutine.
+const flushWriteTimeout = 30 * time.Second
+
 // errorCountKey is the aggregation key of one error observation.
 //
 // The fingerprint is part of the key (not of the value) so that two
@@ -100,12 +107,21 @@ type ErrorCounter struct {
 	db      *sql.DB
 	dialect database.Dialect
 
-	// mu guards the two hot-path maps. It is held ONLY for the
-	// in-memory increment and for the flush hand-off (a map swap) —
-	// never across a database write.
+	// mu guards the two hot-path maps AND the two overflow-log flags.
+	// It is held ONLY for the in-memory increment and for the flush
+	// hand-off (a map swap) — never across a database write.
 	mu      sync.Mutex
 	counts  map[errorCountKey]int
 	samples map[errorCountKey]string
+
+	// dropLoggedRecord / dropLoggedRequeue are the ONCE-PER-FLUSH-WINDOW
+	// guards for the two overflow log lines (the hot-path cap drop in
+	// Record and the cap drop in requeue). The FIRST drop in a window
+	// logs; the rest are silent — a sustained failure storm must not
+	// flood the log with one line per dropped observation. Both flags
+	// are cleared at the flush boundary (Flush) and are guarded by mu.
+	dropLoggedRecord  bool
+	dropLoggedRequeue bool
 
 	// writeMu serializes the UPSERTs (the same rationale as
 	// Counter.writeMu — SQLite is a single writer at the pager level
@@ -188,10 +204,11 @@ func (c *ErrorCounter) now() time.Time {
 // An existing key keeps incrementing (no cap check), so a hot failure
 // shape on a single model never drops observations. A NEW key that
 // arrives while the map is at the cap is dropped (not recorded) and
-// the overflow is logged on a rate-limited single line, so the
+// the overflow is logged ONCE PER FLUSH WINDOW (the first dropped
+// observation in the window logs, the rest are silent), so the
 // process's memory stays flat and the overflow stays visible. The
 // cap is also enforced on the flusher's requeue path
-// (requeue()).
+// (requeue()) — with the same once-per-window log discipline.
 //
 // No-op on a nil receiver, an empty modelID, or a non-error status.
 func (c *ErrorCounter) Record(modelID string, statusCode int, upstreamType, upstreamCode, message string) {
@@ -217,12 +234,16 @@ func (c *ErrorCounter) Record(modelID string, statusCode int, upstreamType, upst
 	}
 	// NEW key: enforce the bound. Drop (do not record) at the cap.
 	if len(c.counts) >= maxPendingErrorKeys {
-		// Rate-limited single log line — the overflow stays visible
-		// without flooding the log (the cap is only reached on a
-		// sustained high-cardinality failure storm or a flusher that
-		// keeps failing).
-		log.Printf("[ERROR-METER] pending key cap (%d) reached — dropping new observation model=%s status=%d fingerprint=%s",
-			maxPendingErrorKeys, modelID, statusCode, key.Fingerprint)
+		// ONCE PER FLUSH WINDOW: the FIRST dropped observation in the
+		// window logs (the overflow stays visible without flooding the
+		// log — the cap is only reached on a sustained high-cardinality
+		// failure storm or a flusher that keeps failing); the rest are
+		// silent. The flag is cleared at the next flush boundary.
+		if !c.dropLoggedRecord {
+			c.dropLoggedRecord = true
+			log.Printf("[ERROR-METER] pending key cap (%d) reached — dropping new observations model=%s status=%d fingerprint=%s",
+				maxPendingErrorKeys, modelID, statusCode, key.Fingerprint)
+		}
 		return
 	}
 	c.counts[key] = 1
@@ -260,6 +281,10 @@ func (c *ErrorCounter) Flush(ctx context.Context) int {
 	samples := c.samples
 	c.counts = make(map[errorCountKey]int)
 	c.samples = make(map[errorCountKey]string)
+	// The FLUSH BOUNDARY: the overflow-log guards are cleared here, so
+	// the NEXT window logs its own first overflow (once per window).
+	c.dropLoggedRecord = false
+	c.dropLoggedRequeue = false
 	c.mu.Unlock()
 
 	if len(batch) == 0 {
@@ -302,6 +327,15 @@ func (c *ErrorCounter) requeue(key errorCountKey, n int, sample string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.counts) >= maxPendingErrorKeys {
+		// ONCE PER FLUSH WINDOW (the same discipline as the Record
+		// drop): the FIRST dropped requeue in the window logs, the rest
+		// are silent. This drop was SILENT before — the observation
+		// loss must stay visible.
+		if !c.dropLoggedRequeue {
+			c.dropLoggedRequeue = true
+			log.Printf("[ERROR-METER] pending key cap (%d) reached — dropping requeued observation model=%s status=%d fingerprint=%s count=%d",
+				maxPendingErrorKeys, key.ModelID, key.StatusCode, key.Fingerprint, n)
+		}
 		return
 	}
 	c.counts[key] += n
@@ -363,7 +397,7 @@ func (c *ErrorCounter) flushSafely() {
 			log.Printf("[WARN] [ERROR-METER] flusher recovered from panic: %v", r)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), flushWriteTimeout)
 	defer cancel()
 	c.Flush(ctx)
 }

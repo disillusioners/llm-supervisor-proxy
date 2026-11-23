@@ -1515,6 +1515,11 @@ func (c *raceCoordinator) GetStreamDeadlineError() *FinalErrorInfo {
 }
 
 // FinalErrorInfo contains information for building the final error response
+//
+// It is an IN-PROCESS CARRIER, not a wire shape: its fields are read
+// one by one and passed as explicit arguments to the relay helpers
+// (pkg/proxy/handler.go) — the struct is never JSON-serialized, so it
+// carries no struct tags by design.
 type FinalErrorInfo struct {
 	HTTPStatus int    // HTTP status code to return
 	ErrorType  string // Error type (e.g., "rate_limit", "upstream_error")

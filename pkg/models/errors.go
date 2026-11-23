@@ -96,7 +96,11 @@ func NewOpenAIError(errorType, code, message string) OpenAIErrorResponse {
 // The Anthropic lane has no equivalent constructor on purpose: that
 // lane does not share the race-coordinator relay path, so an
 // Anthropic-shaped upstream passthrough would be untested surface.
-// See the coverage boundary in the commission's report.
+//
+// The ERROR-METERING coverage boundary is documented in this repo on
+// usage.ErrorCounter (pkg/usage/errorcounter.go, "COVERAGE BOUNDARY"):
+// the OpenAI/race lane only — the Anthropic and the internal lanes
+// are unmetered by design.
 func NewOpenAIErrorWithUpstream(errorType, code, message, upstreamType, upstreamCode string) OpenAIErrorResponse {
 	resp := NewOpenAIError(errorType, code, message)
 	resp.Error.UpstreamErrorType = upstreamType

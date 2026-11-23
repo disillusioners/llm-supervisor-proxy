@@ -134,6 +134,7 @@ func main() {
 	}
 	// Phase 3 / Round 3g — graceful shutdown teardown ordering:
 	//   srv.Shutdown (drains HTTP)
+	//   → errorCounter.Stop (graceful final error-meter flush)
 	//   → credLB.Stop (engine janitor stop)
 	//   → modelsMgr.Close (event-bus unsubscribe + per-instance cleanup)
 	//   → dbStore.Close (closes DB)
@@ -328,8 +329,8 @@ func main() {
 	// in-memory increment under a small mutex and its background
 	// flusher (60s cadence) owns every write.
 	//
-	// LIFECYCLE ORDERING: this defer is registered AFTER
-	// `defer dbStore.Close()` (cmd/main.go:144), so LIFO runs
+	// LIFECYCLE ORDERING: this defer is registered AFTER the
+	// `defer dbStore.Close()` in the teardown block above, so LIFO runs
 	// errorCounter.Stop() BEFORE dbStore.Close() — the graceful final
 	// flush still has a live database.
 	var errorCounter *usage.ErrorCounter
@@ -348,8 +349,12 @@ func main() {
 		log.Fatalf("[oauth2] configuration error: %v", err)
 	}
 
-	// Initialize Proxy Handler (Phase 3 / Task 12) — the engine is the 7th
-	// positional arg. Pass nil for legacy / test paths; the seam is
+	// Initialize Proxy Handler (Phase 3 / Task 12) — the credential
+	// engine is the 7th positional arg and the ERROR COUNTER is the 9th
+	// (the last one):
+	//   proxy.NewHandler(config, bus, store, bufferStore, tokenStore,
+	//                    counter, credEngine, stickyEngine, errorCounter)
+	// Pass nil for legacy / test paths; the seam is
 	// nil-safe and degrades to single-credential resolution via
 	// ResolveInternalConfigWithAffinity's nil-engine branch.
 	proxyHandler := proxy.NewHandler(proxyConfig, bus, reqStore, bufferStore, tokenStore, usageCounter, credLB, stickyEngine, errorCounter)

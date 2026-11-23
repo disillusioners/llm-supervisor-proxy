@@ -37,15 +37,19 @@ func setupErrorTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
-// readErrorRows reads the error table (the raw read — no production
-// helper is involved).
-func readErrorRows(t *testing.T, db *sql.DB) []struct {
+// errRow is ONE model_error_hourly_usage row (the raw read shape —
+// no production helper is involved in the read).
+type errRow struct {
 	ModelID     string
 	HourBucket  string
 	StatusCode  int
 	Fingerprint string
 	Count       int
-} {
+}
+
+// readErrorRows reads the error table (the raw read — no production
+// helper is involved).
+func readErrorRows(t *testing.T, db *sql.DB) []errRow {
 	t.Helper()
 	rows, err := db.Query(`SELECT model_id, hour_bucket, status_code, error_fingerprint, request_count
 		FROM model_error_hourly_usage ORDER BY model_id, hour_bucket, status_code, error_fingerprint`)
@@ -53,21 +57,9 @@ func readErrorRows(t *testing.T, db *sql.DB) []struct {
 		t.Fatalf("query: %v", err)
 	}
 	defer rows.Close()
-	var out []struct {
-		ModelID     string
-		HourBucket  string
-		StatusCode  int
-		Fingerprint string
-		Count       int
-	}
+	var out []errRow
 	for rows.Next() {
-		var r struct {
-			ModelID     string
-			HourBucket  string
-			StatusCode  int
-			Fingerprint string
-			Count       int
-		}
+		var r errRow
 		if err := rows.Scan(&r.ModelID, &r.HourBucket, &r.StatusCode, &r.Fingerprint, &r.Count); err != nil {
 			t.Fatalf("scan: %v", err)
 		}

@@ -39,8 +39,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,7 +158,6 @@ func (p *obsScriptedProvider) IsRetryable(err error) bool { return false }
 // wired) — the P5 reference run.
 type obsEnv struct {
 	t        *testing.T
-	mgr      *database.ModelsManager
 	h        *Handler
 	db       *sql.DB
 	counter  *usage.ErrorCounter
@@ -241,7 +240,7 @@ func newObsEnv(t *testing.T, withCounter bool) *obsEnv {
 		t.Fatalf("AddModel(%s): %v", obsGroupID, err)
 	}
 
-	env := &obsEnv{t: t, mgr: mgr, h: h, db: store1.DB, counter: counter, provider: provider}
+	env := &obsEnv{t: t, h: h, db: store1.DB, counter: counter, provider: provider}
 
 	// S2: the spawn ledger that used to live here was WRITTEN but never
 	// READ — the subscriber goroutine only existed to count race_spawn
@@ -259,7 +258,6 @@ func newObsEnv(t *testing.T, withCounter bool) *obsEnv {
 		}
 		mgr.Close()
 		store1.Close()
-		_ = os.RemoveAll(tmp)
 	})
 	return env
 }
@@ -318,30 +316,8 @@ func (e *obsEnv) obsErrorRows() []obsErrorRow {
 // of the production helper: the hex sha256 of "type|code|status".
 // The message is deliberately absent.
 func obsWantFingerprint(upstreamType, upstreamCode string, status int) string {
-	sum := sha256.Sum256([]byte(upstreamType + "|" + upstreamCode + "|" + itoa(status)))
+	sum := sha256.Sum256([]byte(upstreamType + "|" + upstreamCode + "|" + strconv.Itoa(status)))
 	return hex.EncodeToString(sum[:])
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }
 
 // obsSSEErrorPayload extracts the LAST SSE data payload of a
