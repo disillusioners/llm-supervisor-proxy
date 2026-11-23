@@ -174,7 +174,7 @@ func TestHandlerCounterIntegration(t *testing.T) {
 		t.Fatalf("NewBufferStore: %v", err)
 	}
 
-	h := NewHandler(cfg, bus, reqStore, bufStore, tokenStore, counter, nil, nil)
+	h := NewHandler(cfg, bus, reqStore, bufStore, tokenStore, counter, nil, nil, nil)
 
 	// Execute: Make a request through the handler with the valid API key
 	reqBody := map[string]interface{}{
@@ -333,7 +333,7 @@ func TestHandlerCounterIntegration_MultipleRequests(t *testing.T) {
 		t.Fatalf("NewBufferStore: %v", err)
 	}
 
-	h := NewHandler(cfg, bus, reqStore, bufStore, tokenStore, counter, nil, nil)
+	h := NewHandler(cfg, bus, reqStore, bufStore, tokenStore, counter, nil, nil, nil)
 
 	// Make 3 requests
 	for i := 0; i < 3; i++ {

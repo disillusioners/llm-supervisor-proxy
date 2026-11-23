@@ -201,7 +201,7 @@ func newClaimEnv(t *testing.T, failing ...string) *claimEnv {
 	tokenStore := auth.NewTokenStore(st.DB, st.Dialect)
 	mgrCfg := newTestManagerWithConfig(t, "http://unused")
 	reqStore := store.NewRequestStore(100, store.WithMaxBytes(256<<20))
-	env.h = NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: dec}, bus, reqStore, nil, tokenStore, nil, mgr.Engine(), nil)
+	env.h = NewHandler(&Config{ConfigMgr: mgrCfg, ModelsConfig: dec}, bus, reqStore, nil, tokenStore, nil, mgr.Engine(), nil, nil)
 	return env
 }
 

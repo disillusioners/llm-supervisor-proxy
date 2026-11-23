@@ -156,7 +156,7 @@ func newAnthropicQuotaEnv(t *testing.T, status int, body string) (*Handler, *ant
 		ModelSkipCache:    modelCache,
 	}
 	bus := events.NewBus()
-	h := NewHandler(cfg, bus, store.NewRequestStore(100), nil, nil, nil, engine, nil)
+	h := NewHandler(cfg, bus, store.NewRequestStore(100), nil, nil, nil, engine, nil, nil)
 	return h, env, engine, modelCache, upstream
 }
 

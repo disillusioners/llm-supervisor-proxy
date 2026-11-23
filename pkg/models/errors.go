@@ -44,6 +44,32 @@ type ErrorDetails struct {
 	Type    string `json:"type,omitempty"`
 	Code    string `json:"code,omitempty"`
 	Message string `json:"message"`
+
+	// UpstreamErrorType / UpstreamErrorCode carry the UPSTREAM's OWN
+	// error-envelope type/code alongside the proxy's derived
+	// `type`/`code` (2026-11-23 upstream-error observability).
+	//
+	// WHY ADDITIVE, NOT A REPLACEMENT: the relay DERIVES `type` from
+	// the aggregate failure and (on the SSE path) OVERWRITES it with
+	// the generic "server_error" while DROPPING `code` entirely — so
+	// the upstream's own vocabulary (e.g. z.ai's
+	// type="invalid_request_error" / code="1210") was discarded at the
+	// boundary and an outage was invisible per-provider. These two
+	// fields carry it through WITHOUT touching the existing ones:
+	// `type`/`code` keep today's values and today's omission
+	// semantics byte-for-byte, and the only client-visible delta is
+	// the two NEW keys appearing.
+	//
+	// omitempty: an envelope with no upstream error behind it (the
+	// proxy's own 403/404/502 envelopes, the Anthropic lane's
+	// synthetic errors, every pre-existing call site) serializes
+	// EXACTLY as before — no empty keys, no shape change.
+	//
+	// NEVER the raw upstream message: the message stays in `message`
+	// (today's behaviour) — the metering fingerprint is a separate,
+	// message-free digest (pkg/usage.ErrorFingerprint).
+	UpstreamErrorType string `json:"upstream_error_type,omitempty"`
+	UpstreamErrorCode string `json:"upstream_error_code,omitempty"`
 }
 
 // NewOpenAIError creates a new OpenAI-compatible error response.
@@ -56,6 +82,26 @@ func NewOpenAIError(errorType, code, message string) OpenAIErrorResponse {
 			Message: message,
 		},
 	}
+}
+
+// NewOpenAIErrorWithUpstream creates a new OpenAI-compatible error
+// response that ALSO carries the upstream's own error-envelope
+// type/code (2026-11-23 upstream-error observability).
+//
+// The three EXISTING fields keep the caller's values verbatim — this
+// constructor only ADDS the two upstream keys. Passing empty
+// upstreamType/upstreamCode yields a byte-identical envelope to
+// NewOpenAIError (omitempty drops both keys).
+//
+// The Anthropic lane has no equivalent constructor on purpose: that
+// lane does not share the race-coordinator relay path, so an
+// Anthropic-shaped upstream passthrough would be untested surface.
+// See the coverage boundary in the commission's report.
+func NewOpenAIErrorWithUpstream(errorType, code, message, upstreamType, upstreamCode string) OpenAIErrorResponse {
+	resp := NewOpenAIError(errorType, code, message)
+	resp.Error.UpstreamErrorType = upstreamType
+	resp.Error.UpstreamErrorCode = upstreamCode
+	return resp
 }
 
 // NewAnthropicError creates a new Anthropic-compatible error response.

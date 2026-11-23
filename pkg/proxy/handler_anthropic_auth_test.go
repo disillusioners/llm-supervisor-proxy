@@ -59,7 +59,7 @@ func newAnthropicAuthTestHandler(t *testing.T, hits *atomic.Int64, tokenStore au
 	}
 	bus := events.NewBus()
 	reqStore := store.NewRequestStore(100)
-	h := NewHandler(cfg, bus, reqStore, nil, tokenStore, nil, nil, nil)
+	h := NewHandler(cfg, bus, reqStore, nil, tokenStore, nil, nil, nil, nil)
 
 	t.Cleanup(func() { upstream.Close() })
 	return h

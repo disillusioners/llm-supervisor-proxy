@@ -313,6 +313,32 @@ func main() {
 		log.Printf("Usage counter initialized")
 	}
 
+	// Initialize the ASYNC ERROR METER (2026-11-23 upstream-error
+	// observability).
+	//
+	// WHY: the usage tables are SUCCESS-only (token_hourly_usage /
+	// model_hourly_usage carry no status column), so an upstream
+	// OUTAGE is invisible in the usage data — the 2026-11-23 incident
+	// (a deterministic upstream HTTP 400 on one group member for ~12
+	// minutes) left no trace in any table. Upstream failures are
+	// aggregated per (member model, hour bucket, status, fingerprint)
+	// and flushed to model_error_hourly_usage.
+	//
+	// THE REQUEST PATH NEVER TOUCHES THE DATABASE: the counter does an
+	// in-memory increment under a small mutex and its background
+	// flusher (60s cadence) owns every write.
+	//
+	// LIFECYCLE ORDERING: this defer is registered AFTER
+	// `defer dbStore.Close()` (cmd/main.go:144), so LIFO runs
+	// errorCounter.Stop() BEFORE dbStore.Close() — the graceful final
+	// flush still has a live database.
+	var errorCounter *usage.ErrorCounter
+	if dbStore != nil {
+		errorCounter = usage.NewErrorCounter(dbStore.DB, dbStore.Dialect)
+		defer errorCounter.Stop()
+		log.Printf("Error counter initialized")
+	}
+
 	// Initialize UI Server
 	uiServer := ui.NewServer(bus, configMgr, proxyConfig, modelsConfig, reqStore, bufferStore, tokenStore, dbStore)
 	ui.SetVersion(resolvedVersion())
@@ -326,7 +352,7 @@ func main() {
 	// positional arg. Pass nil for legacy / test paths; the seam is
 	// nil-safe and degrades to single-credential resolution via
 	// ResolveInternalConfigWithAffinity's nil-engine branch.
-	proxyHandler := proxy.NewHandler(proxyConfig, bus, reqStore, bufferStore, tokenStore, usageCounter, credLB, stickyEngine)
+	proxyHandler := proxy.NewHandler(proxyConfig, bus, reqStore, bufferStore, tokenStore, usageCounter, credLB, stickyEngine, errorCounter)
 
 	// Initialize ImgGen Handler (ImgGen Models commission / BE-R3 +
 	// T1.4.8). Constructed next to proxyHandler; production wiring

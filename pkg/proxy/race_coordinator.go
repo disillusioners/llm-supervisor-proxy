@@ -82,6 +82,7 @@ import (
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/providers"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/skipcache"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/stickyorder"
+	"github.com/disillusioners/llm-supervisor-proxy/pkg/usage"
 )
 
 // spawnTrigger indicates why parallel requests are being spawned
@@ -280,6 +281,19 @@ type raceCoordinator struct {
 	// the MAIN attempt so the W-1 publish site can fire
 	// model_member_selected newlyBound-only.
 	groupPick *groupPickInfo
+
+	// errorCounter is the ASYNC ERROR METER (2026-11-23 upstream-error
+	// observability), injected by handler.go right after construction
+	// (the same post-construction injection seam as groupPick above).
+	//
+	// MAY BE NIL: nil is a no-op (every read of it is nil-guarded), so
+	// a legacy/test path that does not wire it keeps today's behavior
+	// exactly — no metering, no goroutine, no database write.
+	//
+	// The counter NEVER writes to the database on the request path:
+	// the attempt-failure receipt records into an in-memory map and a
+	// background flusher owns every write.
+	errorCounter *usage.ErrorCounter
 
 	// wi-7769a812 part 2 — the EXHAUST-ARM FLIP latch (see the gate
 	// comment in manage()): true once the Case-1 site has published
@@ -1340,6 +1354,12 @@ func (c *raceCoordinator) execute(req *upstreamRequest) {
 		failReason := classifyRequestFailure(req)
 		log.Printf("[RACE] Request %d failed: %s", req.id, failReason)
 
+		// 2026-11-23 upstream-error observability — meter the FAILED
+		// ATTEMPT here: this is the one site where the attempted
+		// model id, the upstream HTTP status and the upstream error
+		// envelope are simultaneously known.
+		c.meterAttemptError(req, failReason)
+
 		// Publish race_request_failed event with detailed error info.
 		// Existing keys unchanged (`error` is the same error text, now
 		// bounded + redacted); reason/reason_class/reason_status are
@@ -1356,6 +1376,51 @@ func (c *raceCoordinator) execute(req *upstreamRequest) {
 		req.MarkCompleted()
 		log.Printf("[RACE] Request %d completed successfully", req.id)
 	}
+}
+
+// meterAttemptError records ONE upstream failure observation for the
+// ATTEMPTED MODEL (the group member — never the group alias), keyed by
+// the TRUE UPSTREAM status.
+//
+// 2026-11-23 upstream-error observability. The attempt-failure receipt
+// is the capture point because it is the only site where all three
+// facts are simultaneously known: the attempted model id, the upstream
+// HTTP status, and the upstream error envelope.
+//
+// THE STATUS IS THE UPSTREAM'S, NEVER THE CLIENT'S: it comes from
+// upstreamRequest.GetHTTPStatus() — the value the executor stored via
+// SetHTTPStatus when the provider answered with a non-2xx. The
+// client-facing status (the 200 of an already-committed SSE stream, or
+// the derived envelope status the relay sends) is a DIFFERENT wire and
+// is never recorded here.
+//
+// NOTHING IS WRITTEN ON THIS PATH: the counter aggregates into an
+// in-memory map under a small mutex and its background flusher owns
+// every database write. A synchronous write here would put a database
+// round-trip on the live request path — a standing no-go.
+//
+// ONLY REAL UPSTREAM HTTP FAILURES ARE METERED (status >= 400): a
+// cancelled attempt (the race loser), a connection error and a
+// proxy-side failure carry no upstream status and are not upstream
+// errors.
+func (c *raceCoordinator) meterAttemptError(req *upstreamRequest, fr failureReason) {
+	if c == nil || c.errorCounter == nil || req == nil {
+		return
+	}
+	status := req.GetHTTPStatus()
+	if status < 400 {
+		return
+	}
+	modelID := req.modelID
+	if modelID == "" {
+		return
+	}
+	upstreamType, upstreamCode := upstreamErrorEnvelope(req.GetError())
+	// The SAMPLE is the already-sanitized, already-bounded reason
+	// detail — the same text the [RACE] log line above carries. The
+	// raw upstream body never reaches the counter, and the message is
+	// NEVER part of the fingerprint.
+	c.errorCounter.Record(modelID, status, upstreamType, upstreamCode, fr.Detail)
 }
 
 // GetWinner returns the winner request
@@ -1441,6 +1506,43 @@ type FinalErrorInfo struct {
 	ErrorType  string // Error type (e.g., "rate_limit", "upstream_error")
 	ErrorCode  string // Error code for retry detection (e.g., "rate_limit", "unavailable")
 	Message    string // Human-readable error message
+
+	// UpstreamErrorType / UpstreamErrorCode carry the UPSTREAM's own
+	// error-envelope type/code (2026-11-23 upstream-error
+	// observability). They are ADDITIVE: ErrorType / ErrorCode keep
+	// today's derived values verbatim (including the SSE path's
+	// type-overwrite), and these two fields carry the upstream
+	// vocabulary that used to be discarded at the relay.
+	//
+	// EMPTY when the failure carried no upstream envelope (a
+	// proxy-side failure, a cancelled attempt, a synthetic deadline
+	// error) — the relayed envelope then serializes exactly as it did
+	// before (the two keys are omitempty).
+	UpstreamErrorType string
+	UpstreamErrorCode string
+}
+
+// upstreamErrorEnvelope extracts the UPSTREAM's own error-envelope
+// type/code from a failed attempt's error.
+//
+// The provider layer already decoded them: providers.ProviderError
+// mirrors the upstream body's {error:{type,code}} shape (the
+// openai.go handleError wire-up), so no raw-body re-parse happens here.
+//
+// errors.As (not a type assertion): callers up the stack may wrap the
+// *ProviderError, and the envelope must be found through the wrapping.
+//
+// Returns ("", "") when the error is not a ProviderError or carries no
+// envelope — the relay then omits both keys.
+func upstreamErrorEnvelope(err error) (upstreamType string, upstreamCode string) {
+	if err == nil {
+		return "", ""
+	}
+	var pe *providers.ProviderError
+	if errors.As(err, &pe) && pe != nil {
+		return pe.ErrorType, pe.ErrorCode
+	}
+	return "", ""
 }
 
 // GetFinalErrorInfo builds the final error info based on all failed requests.
@@ -1520,11 +1622,14 @@ func (c *raceCoordinator) GetFinalErrorInfo() FinalErrorInfo {
 	// CRITICAL: Never add rate_limit code to context overflow errors
 	// OpenCode checks context overflow BEFORE retry logic to trigger compaction
 	if hasContextOverflow {
+		upstreamType, upstreamCode := upstreamErrorEnvelope(lastError)
 		return FinalErrorInfo{
-			HTTPStatus: http.StatusBadRequest,
-			ErrorType:  models.ErrorTypeContextOverflow,
-			ErrorCode:  "", // No code - let OpenCode trigger compaction
-			Message:    message,
+			HTTPStatus:        http.StatusBadRequest,
+			ErrorType:         models.ErrorTypeContextOverflow,
+			ErrorCode:         "", // No code - let OpenCode trigger compaction
+			Message:           message,
+			UpstreamErrorType: upstreamType,
+			UpstreamErrorCode: upstreamCode,
 		}
 	}
 
@@ -1574,11 +1679,23 @@ func (c *raceCoordinator) GetFinalErrorInfo() FinalErrorInfo {
 		errCode = ""
 	}
 
+	// The UPSTREAM's own error envelope (2026-11-23 upstream-error
+	// observability) — carried ADDITIVELY beside the derived
+	// ErrorType/ErrorCode, which keep today's values verbatim.
+	//
+	// It describes the SAME error whose message is relayed above
+	// (lastError — the last REAL upstream error, never a synthetic
+	// suppression marker), so the envelope and the message can never
+	// disagree. EMPTY when the failure carried no upstream envelope.
+	upstreamType, upstreamCode := upstreamErrorEnvelope(lastError)
+
 	return FinalErrorInfo{
-		HTTPStatus: httpStatus,
-		ErrorType:  errType,
-		ErrorCode:  errCode,
-		Message:    message,
+		HTTPStatus:        httpStatus,
+		ErrorType:         errType,
+		ErrorCode:         errCode,
+		Message:           message,
+		UpstreamErrorType: upstreamType,
+		UpstreamErrorCode: upstreamCode,
 	}
 }
 
@@ -1645,11 +1762,14 @@ func (c *raceCoordinator) getFinalErrorInfoLocked() FinalErrorInfo {
 	}
 
 	if hasContextOverflow {
+		upstreamType, upstreamCode := upstreamErrorEnvelope(lastError)
 		return FinalErrorInfo{
-			HTTPStatus: http.StatusBadRequest,
-			ErrorType:  models.ErrorTypeContextOverflow,
-			ErrorCode:  "",
-			Message:    message,
+			HTTPStatus:        http.StatusBadRequest,
+			ErrorType:         models.ErrorTypeContextOverflow,
+			ErrorCode:         "",
+			Message:           message,
+			UpstreamErrorType: upstreamType,
+			UpstreamErrorCode: upstreamCode,
 		}
 	}
 
@@ -1694,11 +1814,23 @@ func (c *raceCoordinator) getFinalErrorInfoLocked() FinalErrorInfo {
 		errCode = ""
 	}
 
+	// The UPSTREAM's own error envelope (2026-11-23 upstream-error
+	// observability) — carried ADDITIVELY beside the derived
+	// ErrorType/ErrorCode, which keep today's values verbatim.
+	//
+	// It describes the SAME error whose message is relayed above
+	// (lastError — the last REAL upstream error, never a synthetic
+	// suppression marker), so the envelope and the message can never
+	// disagree. EMPTY when the failure carried no upstream envelope.
+	upstreamType, upstreamCode := upstreamErrorEnvelope(lastError)
+
 	return FinalErrorInfo{
-		HTTPStatus: httpStatus,
-		ErrorType:  errType,
-		ErrorCode:  errCode,
-		Message:    message,
+		HTTPStatus:        httpStatus,
+		ErrorType:         errType,
+		ErrorCode:         errCode,
+		Message:           message,
+		UpstreamErrorType: upstreamType,
+		UpstreamErrorCode: upstreamCode,
 	}
 }
 
