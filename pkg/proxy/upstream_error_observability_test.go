@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/events"
+	"github.com/disillusioners/llm-supervisor-proxy/pkg/modelcache"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/models"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/providers"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/store"
@@ -617,7 +618,100 @@ func TestUpstreamErrorObservability_P4_FingerprintExcludesMessage(t *testing.T) 
 	}
 }
 
-// ── P5: the behaviour is PRESERVED ────────────────────────────────────────
+// TestUpstreamErrorObservability_SuppressionPathIsNotMetered — the F1
+// pin: the MODEL-LAYER suppression path (race_executor.go:507)
+// fabricates a 429 — it sets SetHTTPStatus(429) and returns a
+// *suppressedAttemptError, but there is NO upstream HTTP response behind
+// it. meterAttemptError must EXCLUDE it: NO metering row may be
+// produced.
+//
+// D1 PIN: if the exclusion (isSuppressedAttempt) is removed, the
+// fabricated 429 is recorded as (model, 429, "", "") and the test goes
+// RED — proving the exclusion is the only thing keeping the synthetic
+// status out of the signal.
+//
+// The exclusion is OBSERVATION-ONLY: it does not change suppression,
+// classification, rotation or advance semantics (P5 proves those are
+// untouched).
+func TestUpstreamErrorObservability_SuppressionPathIsNotMetered(t *testing.T) {
+	provider := &obsScriptedProvider{messages: []string{obsUpstreamMsg}}
+	origNew := newProviderClient
+	newProviderClient = func(providerType, apiKey, baseURL string) (providers.Provider, error) {
+		return provider, nil
+	}
+	t.Cleanup(func() { newProviderClient = origNew })
+
+	mock := &mockModelsConfig{}
+	mock.AddCredential(models.CredentialConfig{ID: "cred-m", Provider: "openai", APIKey: "k", BaseURL: "http://up"})
+	mock.AddModel(models.ModelConfig{
+		ID: "m1", Name: "m1", Enabled: true, Internal: true,
+		InternalModel: "internal-m1",
+		Credentials:   models.TestRefs("cred-m"),
+	})
+
+	cfg := newTestConfigSnapshot("m1")
+	cfg.ModelsConfig = mock
+	// Mark the model as a model-attributable wall: the suppression
+	// path fires on the next attempt (a synthetic 429, no upstream
+	// call).
+	cfg.ModelSkipCache = modelcache.New()
+	cfg.ModelSkipCache.Mark("m1", time.Hour)
+	cfg.StreamDeadline = 5 * time.Second
+	cfg.MaxGenerationTime = 10 * time.Second
+
+	// Real SQLite with the migration-035 table shape.
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS model_error_hourly_usage (
+		model_id TEXT NOT NULL, hour_bucket TEXT NOT NULL, status_code INTEGER NOT NULL,
+		error_fingerprint TEXT NOT NULL, request_count INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (model_id, hour_bucket, status_code, error_fingerprint))`); err != nil {
+		t.Fatal(err)
+	}
+	counter := usage.NewErrorCounterWithInterval(db, database.SQLite, time.Hour)
+	t.Cleanup(counter.Stop)
+
+	bus := events.NewBus()
+	modelIDs := []string{"m1"}
+	rawBody := []byte(`{"model":"m1","messages":[{"role":"user","content":"hello"}],"stream":false}`)
+	coord, err := newRaceCoordinatorWithEvents(context.Background(), cfg, newTestRequest(), rawBody, modelIDs, bus, "obs-supp", false, nil, "", false, nil)
+	if err != nil {
+		t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
+	}
+	coord.errorCounter = counter
+	coord.Start()
+	winner := coord.WaitForWinner()
+	if winner != nil {
+		t.Fatalf("the suppressed attempt must not produce a winner")
+	}
+	// The suppression path never calls the provider (zero upstream
+	// calls) — that is the definition of a synthetic failure.
+	if provider.callCount() != 0 {
+		t.Fatalf("provider calls = %d, want 0 (suppression must not touch the upstream)", provider.callCount())
+	}
+	// The receipt lane still runs (the attempt fails synthetically),
+	// so the counter's pending map would hold the fabricated 429
+	// UNLESS the exclusion fires.
+	if pending := counter.PendingCount(); pending != 0 {
+		t.Fatalf("pending observations = %d, want 0 (the fabricated 429 must NOT be metered)", pending)
+	}
+	if written := counter.Flush(context.Background()); written != 0 {
+		t.Fatalf("flush wrote %d keys, want 0", written)
+	}
+	if rows, _ := db.Query(`SELECT COUNT(*) FROM model_error_hourly_usage`); rows != nil {
+		rows.Close()
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM model_error_hourly_usage`).Scan(&n); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("model_error_hourly_usage has %d row(s), want 0 (the fabricated 429 must never reach the meter)", n)
+	}
+}
 
 // TestUpstreamErrorObservability_P5_BehaviorPreserved — the
 // classification, the TERMINAL ADVANCE and the rotation decisions must

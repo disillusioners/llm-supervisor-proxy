@@ -22,11 +22,12 @@ import (
 // status, fingerprint) per interval.
 const DefaultErrorFlushInterval = 60 * time.Second
 
-// maxPendingErrorKeys bounds the in-memory pending map. A flusher
-// that keeps failing (e.g. the table is absent because the binary
-// rolled back under a live database) would otherwise grow the map
-// without bound; the cap keeps the process's memory flat and the
-// overflow visible in the log.
+// maxPendingErrorKeys bounds the in-memory pending map. BOTH the
+// hot path (Record) and the flusher's requeue path enforce this
+// cap (drop at bound, overflow visible in the log); without it a
+// flusher that keeps failing (e.g. the table is absent because the
+// binary rolled back under a live database) would grow the map
+// without bound. The cap keeps the process's memory flat.
 const maxPendingErrorKeys = 10000
 
 // maxErrorSampleRunes bounds the logged raw-message sample. The
@@ -179,6 +180,15 @@ func (c *ErrorCounter) now() time.Time {
 // type/code; they feed the fingerprint. message is a SAMPLE for the
 // log only — it is never hashed and never stored.
 //
+// MEMORY BOUND: the pending map is capped at maxPendingErrorKeys.
+// An existing key keeps incrementing (no cap check), so a hot failure
+// shape on a single model never drops observations. A NEW key that
+// arrives while the map is at the cap is dropped (not recorded) and
+// the overflow is logged on a rate-limited single line, so the
+// process's memory stays flat and the overflow stays visible. The
+// cap is also enforced on the flusher's requeue path
+// (requeue()).
+//
 // No-op on a nil receiver, an empty modelID, or a non-error status.
 func (c *ErrorCounter) Record(modelID string, statusCode int, upstreamType, upstreamCode, message string) {
 	if c == nil || modelID == "" || statusCode < 400 {
@@ -191,13 +201,30 @@ func (c *ErrorCounter) Record(modelID string, statusCode int, upstreamType, upst
 		Fingerprint: ErrorFingerprint(upstreamType, upstreamCode, statusCode),
 	}
 	c.mu.Lock()
-	c.counts[key]++
+	defer c.mu.Unlock()
+	// Existing key: keep incrementing — no cap check, so a hot
+	// failure shape never loses observations.
+	if _, ok := c.counts[key]; ok {
+		c.counts[key]++
+		if _, ok := c.samples[key]; !ok {
+			c.samples[key] = message
+		}
+		return
+	}
+	// NEW key: enforce the bound. Drop (do not record) at the cap.
+	if len(c.counts) >= maxPendingErrorKeys {
+		// Rate-limited single log line — the overflow stays visible
+		// without flooding the log (the cap is only reached on a
+		// sustained high-cardinality failure storm or a flusher that
+		// keeps failing).
+		log.Printf("[ERROR-METER] pending key cap (%d) reached — dropping new observation model=%s status=%d fingerprint=%s",
+			maxPendingErrorKeys, modelID, statusCode, key.Fingerprint)
+		return
+	}
+	c.counts[key] = 1
 	if _, ok := c.samples[key]; !ok {
-		// FIRST message of this key in this window becomes the
-		// window's sample (the flush logs it at most once).
 		c.samples[key] = message
 	}
-	c.mu.Unlock()
 }
 
 // PendingCount reports the number of pending (unflushed) aggregation

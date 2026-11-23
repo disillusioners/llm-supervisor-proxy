@@ -1399,12 +1399,47 @@ func (c *raceCoordinator) execute(req *upstreamRequest) {
 // every database write. A synchronous write here would put a database
 // round-trip on the live request path — a standing no-go.
 //
+// meterAttemptError records ONE upstream failure observation for the
+// ATTEMPTED MODEL (the group member — never the group alias), keyed by
+// the TRUE UPSTREAM status.
+//
+// 2026-11-23 upstream-error observability. The attempt-failure receipt
+// is the capture point because it is the only site where all three
+// facts are simultaneously known: the attempted model id, the upstream
+// HTTP status, and the upstream error envelope.
+//
+// THE STATUS IS THE UPSTREAM'S, NEVER THE CLIENT'S: it comes from
+// upstreamRequest.GetHTTPStatus() — the value the executor stored via
+// SetHTTPStatus when the provider answered with a non-2xx. The
+// client-facing status (the 200 of an already-committed SSE stream, or
+// the derived envelope status the relay sends) is a DIFFERENT wire and
+// is never recorded here.
+//
+// NOTHING IS WRITTEN ON THIS PATH: the counter aggregates into an
+// in-memory map under a small mutex and its background flusher owns
+// every database write. A synchronous write here would put a database
+// round-trip on the live request path — a standing no-go.
+//
 // ONLY REAL UPSTREAM HTTP FAILURES ARE METERED (status >= 400): a
 // cancelled attempt (the race loser), a connection error and a
 // proxy-side failure carry no upstream status and are not upstream
 // errors.
+//
+// F1 (FIX ITERATION 1): the MODEL-LAYER suppression path
+// (race_executor.go:507) fabricates a 429 — it sets
+// SetHTTPStatus(429) and returns a *suppressedAttemptError, but
+// there is NO upstream HTTP response behind it. isSuppressedAttempt
+// is the PRECISE discriminator: it is true ONLY for that synthetic
+// error (created at that single site and nowhere else), so no real
+// upstream failure is excluded and no fabricated status is recorded.
+// The exclusion is OBSERVATION-ONLY: it does not change suppression,
+// classification, rotation or advance semantics.
 func (c *raceCoordinator) meterAttemptError(req *upstreamRequest, fr failureReason) {
 	if c == nil || c.errorCounter == nil || req == nil {
+		return
+	}
+	// F1: the suppression path fabricates a 429 — never meter it.
+	if isSuppressedAttempt(req.GetError()) {
 		return
 	}
 	status := req.GetHTTPStatus()
