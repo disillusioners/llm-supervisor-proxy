@@ -3112,6 +3112,8 @@ func classifyAnthropicFailure(arc *anthropicRequestContext) failureReason {
 		return failureReason{Class: reasonClassRateLimit, Status: status}
 	case status >= 500:
 		return failureReason{Class: reasonClassUpstream5xx, Status: status}
+	case isModelNotInPlanBytes(status, arc.lastError):
+		return failureReason{Class: reasonClassModelNotInPlan, Status: status}
 	case status >= 400:
 		return failureReason{Class: reasonClassUpstream4xx, Status: status}
 	}

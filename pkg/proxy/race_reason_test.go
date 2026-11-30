@@ -667,3 +667,50 @@ func TestRaceSpawnEvent_ReasonAdditiveOnly(t *testing.T) {
 
 	joinSpawnedExecutors(coord) // keep spawned executors inside this test (race gate)
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// model-not-in-plan 400 — the provider-side entitlement rejection is
+// its OWN reason class (not the generic upstream_4xx family).
+//
+// The class is what the P2 advance predicate reads
+// (memberAdvanceBlocked), so pinning it here pins the decision the
+// whole carve-out hangs on.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// TestClassifyAttemptFailure_ModelNotInPlan400_IsItsOwnClass — the
+// incident's 400 classifies as reasonClassModelNotInPlan; the
+// malformed-request 400 keeps the generic upstream_4xx class and stays
+// client-attributable.
+func TestClassifyAttemptFailure_ModelNotInPlan400_IsItsOwnClass(t *testing.T) {
+	incident := &providers.ProviderError{
+		Provider:   "openai",
+		StatusCode: http.StatusBadRequest,
+		Message:    notInPlanIncidentBody,
+	}
+	fr := classifyAttemptFailure(incident, http.StatusBadRequest)
+	if fr.Class != reasonClassModelNotInPlan {
+		t.Errorf("incident class = %q, want %q", fr.Class, reasonClassModelNotInPlan)
+	}
+	if fr.Status != http.StatusBadRequest {
+		t.Errorf("incident status = %d, want %d", fr.Status, http.StatusBadRequest)
+	}
+	if memberAdvanceBlocked(fr) {
+		t.Errorf("memberAdvanceBlocked = true, want false (the not-in-plan 400 ADVANCES)")
+	}
+
+	malformed := &providers.ProviderError{
+		Provider:   "openai",
+		StatusCode: http.StatusBadRequest,
+		Message:    "Invalid API parameter",
+	}
+	frMalformed := classifyAttemptFailure(malformed, http.StatusBadRequest)
+	if frMalformed.Class != reasonClassUpstream4xx {
+		t.Errorf("malformed class = %q, want %q (the malformed-request 400 keeps the generic family)", frMalformed.Class, reasonClassUpstream4xx)
+	}
+	if frMalformed.Status != http.StatusBadRequest {
+		t.Errorf("malformed status = %d, want %d", frMalformed.Status, http.StatusBadRequest)
+	}
+	if !memberAdvanceBlocked(frMalformed) {
+		t.Errorf("memberAdvanceBlocked = false, want true (the malformed-request 400 stays client-attributable)")
+	}
+}

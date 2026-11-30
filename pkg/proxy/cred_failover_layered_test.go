@@ -1051,3 +1051,157 @@ func TestCoordinator_LayeredChain_IdleTimeout_PreservesLegacyAdvanceTarget(t *te
 		"fallback:m2", // …and the fallback row — empty triggerInfo.modelID ⇒ legacy c.models[1]
 	})
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// model-not-in-plan 400 — the ADVANCE-ONLY carve-out inside the P2
+// client-attributable fail-fast.
+//
+// THE INCIDENT (2026-11-30): OpenCode Go answered a real HTTP 400 whose
+// body carried "Model <id> isn't included in OpenCode Go." — a
+// PROVIDER-side entitlement rejection. The P2 fail-fast filed EVERY 400
+// as the client's fault, so the fallback never fired and the upstream's
+// rejection reached the ensemble (killing the worker twice).
+//
+// The carve-out is ADVANCE-ONLY (ruling 1): the not-in-plan 400 is
+// MEMBER-DEPENDENT (the plan belongs to the credential/provider, not to
+// the client's bytes) so it ADVANCES — and it stays ROTATION-INELIGIBLE
+// (rotationEligible / classifyCredFailure are untouched).
+// ─────────────────────────────────────────────────────────────────────────────
+
+// notInPlanIncidentBody is the incident's upstream text — the exact
+// message the OpenCode Go gateway carried on 2026-11-30.
+const notInPlanIncidentBody = "Model hy4-flash-free isn't included in OpenCode Go.\n" +
+	"See the models it includes at https://opencode.ai/console/go."
+
+// TestMemberAdvance_ModelNotInPlan400_BothContractionsMatch — the
+// family's TWO spellings both match, and each one is its OWN class.
+//
+// The CONTRACTION TRAP is pinned here: "isn't included in" does NOT
+// contain "is not included in" (nor the reverse) — a single-marker
+// list would silently miss half the family.
+func TestMemberAdvance_ModelNotInPlan400_BothContractionsMatch(t *testing.T) {
+	const contractionA = "isn't included in"
+	const contractionB = "is not included in"
+
+	if strings.Contains(contractionA, contractionB) {
+		t.Fatalf("contraction %q contains %q — the two spellings must be listed explicitly (the contraction trap)", contractionA, contractionB)
+	}
+	if strings.Contains(contractionB, contractionA) {
+		t.Fatalf("contraction %q contains %q — the two spellings must be listed explicitly (the contraction trap)", contractionB, contractionA)
+	}
+
+	for _, marker := range []string{contractionA, contractionB} {
+		t.Run(marker, func(t *testing.T) {
+			body := "Model hy4-flash-free " + marker + " OpenCode Go.\nSee the models it includes at https://opencode.ai/console/go."
+
+			if !isModelNotInPlanBody(http.StatusBadRequest, body) {
+				t.Fatalf("isModelNotInPlanBody(400, %q) = false, want true (the %q spelling belongs to the family)", body, marker)
+			}
+			if isModelNotInPlanBody(http.StatusBadRequest, "") {
+				t.Errorf("isModelNotInPlanBody(400, \"\") = true, want false (an empty body carries no vocabulary)")
+			}
+
+			pe := &providers.ProviderError{Provider: "openai", StatusCode: http.StatusBadRequest, Message: body}
+
+			fr := classifyAttemptFailure(pe, http.StatusBadRequest)
+			if fr.Class != reasonClassModelNotInPlan {
+				t.Errorf("classifyAttemptFailure class = %q, want %q", fr.Class, reasonClassModelNotInPlan)
+			}
+			if fr.Status != http.StatusBadRequest {
+				t.Errorf("classifyAttemptFailure status = %d, want %d", fr.Status, http.StatusBadRequest)
+			}
+			if memberAdvanceBlocked(fr) {
+				t.Errorf("memberAdvanceBlocked = true, want false (the provider-side plan rejection is member-dependent — it ADVANCES)")
+			}
+
+			// RULING 1 — ADVANCE-ONLY: the rotation predicate and the
+			// credential-failover classifier are NOT widened.
+			if rotationEligible(pe, http.StatusBadRequest) {
+				t.Errorf("rotationEligible = true, want false (ruling 1 — the carve-out is ADVANCE-only; rotation is untouched)")
+			}
+			if got := classifyCredFailure(pe); got != credFailoverNone {
+				t.Errorf("classifyCredFailure = %q, want %q (ruling 1 — classifyCredFailure is untouched)", got, credFailoverNone)
+			}
+		})
+	}
+}
+
+// TestMemberAdvance_NotInPlanPredicate_NonMatchFamily — the family
+// BOUNDARY, pinned row by row.
+//
+// Every row must be a NON-match of the predicate: the malformed-request
+// 400 (the 2026-11-23 glm-5.3 shape), the generic stub body, the
+// plan-SALES message (a DIFFERENT family), a missing-parameter body,
+// an empty body — and the SAME phrase at a status that is not 400 (the
+// AND-gate on 400 keeps it in that status's own family).
+func TestMemberAdvance_NotInPlanPredicate_NonMatchFamily(t *testing.T) {
+	type notInPlanCase struct {
+		name       string
+		status     int
+		body       string
+		wantClass  string
+		wantStatus int
+		wantBlock  bool
+	}
+	cases := []notInPlanCase{
+		// The 2026-11-23 glm-5.3 malformed-request shape — the
+		// neighbour the carve-out must NOT swallow.
+		{"malformed_400", http.StatusBadRequest, "Invalid API parameter", reasonClassUpstream4xx, 400, true},
+		{"stub_exhaust_400", http.StatusBadRequest, "stub exhaust", reasonClassUpstream4xx, 400, true},
+		// A plan-SALES message — "is not available in your plan" is a
+		// DIFFERENT family and must NOT match.
+		{"plan_unavailable_400", http.StatusBadRequest, "Model X is not available in your plan. Upgrade your plan.", reasonClassUpstream4xx, 400, true},
+		{"missing_parameter_400", http.StatusBadRequest, "Missing required parameter: messages", reasonClassUpstream4xx, 400, true},
+		{"empty_400", http.StatusBadRequest, "", reasonClassUpstream4xx, 400, true},
+		// The SAME phrase at another status belongs to THAT status's
+		// own family — the AND-gate on 400 keeps it there.
+		{"phrase_at_401", http.StatusUnauthorized, notInPlanIncidentBody, reasonClassAuth, 401, false},
+		{"phrase_at_402", http.StatusPaymentRequired, notInPlanIncidentBody, reasonClassUpstream4xx, 402, false},
+		{"phrase_at_429", http.StatusTooManyRequests, notInPlanIncidentBody, reasonClassRateLimit, 429, false},
+		{"phrase_at_403", http.StatusForbidden, notInPlanIncidentBody, reasonClassAuth, 403, false},
+		{"phrase_at_409", http.StatusConflict, notInPlanIncidentBody, reasonClassConflict, 409, false},
+		{"phrase_at_503", http.StatusServiceUnavailable, notInPlanIncidentBody, reasonClassUpstream5xx, 503, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if isModelNotInPlanBody(tc.status, tc.body) {
+				t.Fatalf("isModelNotInPlanBody(%d, %q) = true, want false (the family boundary)", tc.status, tc.body)
+			}
+			pe := &providers.ProviderError{Provider: "openai", StatusCode: tc.status, Message: tc.body}
+			fr := classifyAttemptFailure(pe, tc.status)
+			if fr.Class != tc.wantClass {
+				t.Errorf("classifyAttemptFailure class = %q, want %q", fr.Class, tc.wantClass)
+			}
+			if fr.Status != tc.wantStatus {
+				t.Errorf("classifyAttemptFailure status = %d, want %d", fr.Status, tc.wantStatus)
+			}
+			if got := memberAdvanceBlocked(fr); got != tc.wantBlock {
+				t.Errorf("memberAdvanceBlocked = %v, want %v", got, tc.wantBlock)
+			}
+		})
+	}
+}
+
+// TestMemberAdvance_NotInPlanBytes_AdapterAgreesWithErrorAdapter —
+// the Anthropic lane's byte-shaped adapter and the race lane's
+// error-shaped adapter must reach the SAME verdict for the SAME text
+// (the Anthropic lane stores []byte, the race lane an error).
+func TestMemberAdvance_NotInPlanBytes_AdapterAgreesWithErrorAdapter(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"incident", notInPlanIncidentBody},
+		{"malformed", "Invalid API parameter"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pe := &providers.ProviderError{Provider: "openai", StatusCode: http.StatusBadRequest, Message: tc.body}
+			want := isModelNotInPlanRejection(pe, http.StatusBadRequest)
+			got := isModelNotInPlanBytes(http.StatusBadRequest, []byte(pe.Error()))
+			if got != want {
+				t.Errorf("isModelNotInPlanBytes(400, pe.Error()) = %v, want %v (the byte adapter and the error adapter must agree)", got, want)
+			}
+		})
+	}
+}
