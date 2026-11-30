@@ -487,3 +487,305 @@ func TestGroupFallbackWindow_PayloadCommits(t *testing.T) {
 		t.Fatal("the first forwarded payload frame must SET the commit flag and CLOSE the member-advance gate")
 	}
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// model-not-in-plan 400 — the END-TO-END advance proof (OpenAI route).
+//
+// The unit pins (cred_failover_layered_test.go) prove the PREDICATE;
+// these prove the BEHAVIOUR the Emperor asked for: when the upstream
+// answers the provider-side "model not in plan" 400, the fallback logic
+// activates and the error does NOT reach our side.
+//
+// The wire shape is the incident's: an OpenAI-shaped error envelope
+// carrying "Model <id> isn't included in OpenCode Go." — the proxy
+// surfaces it as "openai: " + the upstream's own message.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// notInPlanIncidentJSON is the upstream's error envelope carrying the
+// incident message (the JSON escape of the newline is intentional).
+const notInPlanIncidentJSON = `{"error":{"type":"invalid_request_error","message":"Model hy4-flash-free isn't included in OpenCode Go.\nSee the models it includes at https://opencode.ai/console/go."}}`
+
+// notInPlanStub is the SELECTIVE upstream: it fails the FIRST attempt
+// (failFirst) and/or every attempt of one wire model (failModel) with
+// the scripted status + body, and serves every other attempt with a
+// normal OpenAI chat completion (a JSON body on the non-stream lane, an
+// SSE stream on the stream lane). It records the wire model per call so
+// a test can prove WHICH candidate was attempted.
+type notInPlanStub struct {
+	mu        sync.Mutex
+	calls     int
+	models    []string
+	failModel string
+	failFirst bool
+	status    int
+	body      string
+}
+
+func (s *notInPlanStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var reqBody struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&reqBody)
+
+	s.mu.Lock()
+	s.calls++
+	s.models = append(s.models, reqBody.Model)
+	call := s.calls
+	s.mu.Unlock()
+
+	fail := (s.failModel != "" && reqBody.Model == s.failModel) || (s.failFirst && call == 1)
+	if fail {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(s.status)
+		_, _ = w.Write([]byte(s.body))
+		return
+	}
+
+	if reqBody.Stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-nip\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fallback-served\"},\"finish_reason\":null}]}\n\n", reqBody.Model)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(stubUpstreamBody(reqBody.Model, "fallback-served")))
+}
+
+func (s *notInPlanStub) snapshot() (int, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.models))
+	copy(out, s.models)
+	return s.calls, out
+}
+
+// seedNotInPlanChain seeds a two-candidate CHAIN: the entry model
+// (wire model "nip-fail") carries a FallbackChain to the next candidate
+// (wire model "nip-next"). Both members share the harness credential, so
+// the stub sees ONE upstream URL and tells the candidates apart by their
+// wire model.
+func seedNotInPlanChain(t *testing.T, h *groupHarness, entryID, nextID string) {
+	t.Helper()
+	if err := h.mgr.AddModel(models.ModelConfig{
+		ID: entryID, Name: entryID, Enabled: true, Kind: models.KindChat,
+		Internal: true, InternalModel: "nip-fail",
+		Credentials:   models.TestRefs(p5FixtureCredID),
+		FallbackChain: []string{nextID},
+	}); err != nil {
+		t.Fatalf("AddModel(%s): %v", entryID, err)
+	}
+	if err := h.mgr.AddModel(models.ModelConfig{
+		ID: nextID, Name: nextID, Enabled: true, Kind: models.KindChat,
+		Internal: true, InternalModel: "nip-next",
+		Credentials: models.TestRefs(p5FixtureCredID),
+	}); err != nil {
+		t.Fatalf("AddModel(%s): %v", nextID, err)
+	}
+}
+
+// TestMemberAdvance_ModelNotInPlan400_AdvancesToNextCandidate_Chain —
+// the CHAIN leg: the provider-side plan rejection on the entry model
+// ADVANCES to the chain's next candidate, which serves the caller. The
+// upstream's rejection NEVER reaches the caller, and the failing
+// candidate is attempted EXACTLY ONCE (no thrash).
+func TestMemberAdvance_ModelNotInPlan400_AdvancesToNextCandidate_Chain(t *testing.T) {
+	h := newGroupHarness(t)
+	defer h.close()
+	seedNotInPlanChain(t, h, "nip-entry", "nip-next-model")
+
+	st := &notInPlanStub{
+		failModel: "nip-fail",
+		status:    http.StatusBadRequest,
+		body:      notInPlanIncidentJSON,
+	}
+	h.up.Close()
+	h.up = httptest.NewServer(st)
+	h.rebuildHandler(t)
+
+	rec := httptest.NewRecorder()
+	req := makeChatRequest(t, map[string]interface{}{
+		"model": "nip-entry",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+		},
+		"stream": false,
+	})
+	h.h.HandleChatCompletions(rec, req)
+
+	calls, attempted := st.snapshot()
+	if calls != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (the failing candidate + the chain's next candidate); attempted: %v", calls, attempted)
+	}
+	failCalls := 0
+	for _, m := range attempted {
+		if m == "nip-fail" {
+			failCalls++
+		}
+	}
+	if failCalls != 1 {
+		t.Errorf("failing candidate attempted %d times, want exactly 1 (the failing candidate must not be re-served); attempted: %v", failCalls, attempted)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("caller status = %d, want %d (the provider-side plan rejection must not reach the caller); body: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "isn't included in OpenCode Go") {
+		t.Errorf("the upstream's rejection REACHED the caller: %s", body)
+	}
+	if !strings.Contains(body, "fallback-served") {
+		t.Errorf("caller body does not carry the next candidate's content: %s", body)
+	}
+}
+
+// TestMemberAdvance_ModelNotInPlan400_AdvancesToNextCandidate_Stream —
+// the STREAM leg: the same rejection on the streaming lane advances to
+// the next candidate, and the caller receives a clean 200 SSE stream —
+// NO error event, and no trace of the upstream's rejection.
+func TestMemberAdvance_ModelNotInPlan400_AdvancesToNextCandidate_Stream(t *testing.T) {
+	h := newGroupHarness(t)
+	defer h.close()
+	seedNotInPlanChain(t, h, "nip-entry", "nip-next-model")
+
+	st := &notInPlanStub{
+		failModel: "nip-fail",
+		status:    http.StatusBadRequest,
+		body:      notInPlanIncidentJSON,
+	}
+	h.up.Close()
+	h.up = httptest.NewServer(st)
+	h.rebuildHandler(t)
+
+	rec := httptest.NewRecorder()
+	req := makeChatRequest(t, map[string]interface{}{
+		"model": "nip-entry",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+		},
+		"stream": true,
+	})
+	h.h.HandleChatCompletions(rec, req)
+
+	calls, attempted := st.snapshot()
+	if calls != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (the failing candidate + the chain's next candidate); attempted: %v", calls, attempted)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("caller status = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Errorf("caller Content-Type = %q, want text/event-stream", ct)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, `data: {"error"`) {
+		t.Errorf("the stream carries an SSE error event: %s", body)
+	}
+	if strings.Contains(body, "isn't included in OpenCode Go") {
+		t.Errorf("the upstream's rejection REACHED the caller inside the stream: %s", body)
+	}
+	if !strings.Contains(body, "fallback-served") {
+		t.Errorf("caller stream does not carry the next candidate's content: %s", body)
+	}
+}
+
+// TestMemberAdvance_ModelNotInPlan400_AdvancesToNextCandidate_GroupMemberWalk
+// — the GROUP leg: the client asks for a group alias; the member the
+// pool picked is rejected by the provider-side plan check; the member
+// walk ADVANCES to another member, which serves the caller. (The stub
+// fails the FIRST attempt whatever member it is — the pool order is not
+// deterministic, so the failure is bound to the attempt, not to a name.)
+func TestMemberAdvance_ModelNotInPlan400_AdvancesToNextCandidate_GroupMemberWalk(t *testing.T) {
+	h := newGroupHarness(t)
+	defer h.close()
+	seedExhaustGroup(t, h, "g-nip")
+
+	st := &notInPlanStub{
+		failFirst: true,
+		status:    http.StatusBadRequest,
+		body:      notInPlanIncidentJSON,
+	}
+	h.up.Close()
+	h.up = httptest.NewServer(st)
+	h.rebuildHandler(t)
+
+	rec := httptest.NewRecorder()
+	req := makeChatRequest(t, map[string]interface{}{
+		"model": "g-nip",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+		},
+	})
+	h.h.HandleChatCompletions(rec, req)
+
+	calls, attempted := st.snapshot()
+	if calls != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (the rejected member + the member the walk advanced to); attempted: %v", calls, attempted)
+	}
+	if attempted[0] == attempted[1] {
+		t.Errorf("the SAME member was re-served (%v) — the walk must advance to a DIFFERENT member", attempted)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("caller status = %d, want %d (the provider-side plan rejection must not reach the caller); body: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "isn't included in OpenCode Go") {
+		t.Errorf("the upstream's rejection REACHED the caller: %s", body)
+	}
+	if !strings.Contains(body, "fallback-served") {
+		t.Errorf("caller body does not carry the serving member's content: %s", body)
+	}
+}
+
+// TestMemberAdvance_Malformed400_StillFailsFast_Chain — the
+// must-not-swallow neighbour: a MALFORMED-request 400 (the 2026-11-23
+// glm-5.3 shape) stays client-attributable — the chain does NOT
+// advance, the failing candidate is attempted EXACTLY ONCE, and the
+// error REACHES the caller.
+func TestMemberAdvance_Malformed400_StillFailsFast_Chain(t *testing.T) {
+	h := newGroupHarness(t)
+	defer h.close()
+	seedNotInPlanChain(t, h, "nip-entry", "nip-next-model")
+
+	st := &notInPlanStub{
+		failModel: "nip-fail",
+		status:    http.StatusBadRequest,
+		body:      `{"error":{"type":"invalid_request_error","message":"Invalid API parameter"}}`,
+	}
+	h.up.Close()
+	h.up = httptest.NewServer(st)
+	h.rebuildHandler(t)
+
+	rec := httptest.NewRecorder()
+	req := makeChatRequest(t, map[string]interface{}{
+		"model": "nip-entry",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+		},
+	})
+	h.h.HandleChatCompletions(rec, req)
+
+	calls, attempted := st.snapshot()
+	if calls != 1 {
+		t.Fatalf("upstream calls = %d, want exactly 1 (a client-attributable 400 must not thrash the pool); attempted: %v", calls, attempted)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("caller status = %d, want %d (the malformed request's error must reach the caller); body: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Invalid API parameter") {
+		t.Errorf("caller body does not carry the upstream's message: %s", body)
+	}
+	if strings.Contains(body, "fallback-served") {
+		t.Errorf("the chain advanced on a malformed-request 400 — it must fail fast: %s", body)
+	}
+}

@@ -22,6 +22,8 @@ package proxy
 
 import (
 	"errors"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/credentiallb"
@@ -128,7 +130,10 @@ func classifyCredFailure(err error) credFailoverClass {
 //	    never reaches this layer, it is answered at handler entry).
 //	memberAdvanceBlocked(fr)   — P2 "must we STOP advancing past
 //	    this member?" — the client-attributable fail-fast: 400 /
-//	    413 / 415 / 422 / client-cancelled context. Everything else
+//	    413 / 415 / 422 / client-cancelled context — EXCEPT the
+//	    provider-side "model not in plan" 400, which is
+//	    member-dependent (the plan belongs to the credential, not to
+//	    the client's bytes) and therefore ADVANCES. Everything else
 //	    (5xx, timeouts, connection errors, limit classes, upstream
 //	    auth) ADVANCES — including 5xx/timeout, which stay
 //	    rotation-INELIGIBLE (P1 false) yet advance-worthy (P2 false):
@@ -168,7 +173,9 @@ func rotationEligible(err error, storedStatus int) bool {
 // type (415), unprocessable content (422). Retrying the same bytes on
 // another member is guaranteed thrash: the request body does not
 // change between members, so the failure is attributable to the
-// CLIENT payload, not the member's health. (401/403 deliberately
+// CLIENT payload, not the member's health. (EXCEPTION: the provider-side
+// model-not-in-plan 400 is member-dependent — see isModelNotInPlanBody
+// and the memberAdvanceBlocked short-circuit.) (401/403 deliberately
 // ABSENT — upstream auth failures rotate+advance per ruling #6; 429
 // is limit-class and feeds the skip cache instead.)
 var clientAttributableStatuses = map[int]bool{
@@ -185,13 +192,83 @@ var clientAttributableStatuses = map[int]bool{
 // classes, connection errors, proxy-internal failures, and upstream
 // 401/403 all return FALSE — advance.
 //
+// The provider-side "model not in plan" 400 is the ONE carve-out
+// inside the client-attributable family: it is MEMBER-dependent (the
+// plan belongs to the credential/provider, not to the client's bytes),
+// so it ADVANCES.
+//
 // fr is the classified failureReason (race_reason.go vocabulary);
 // Status carries the upstream HTTP status when one is known.
 func memberAdvanceBlocked(fr failureReason) bool {
 	if fr.Class == reasonClassCancelled {
 		return true
 	}
+	if fr.Class == reasonClassModelNotInPlan {
+		return false
+	}
 	return clientAttributableStatuses[fr.Status]
+}
+
+// notInPlanMarkers — the OpenCode Go entitlement family: the upstream
+// answered HTTP 400 because the WIRE model is not part of the
+// credential's plan. It is MEMBER-dependent (the plan belongs to the
+// credential/provider, not to the client's bytes), so the failure must
+// ADVANCE to the next candidate instead of failing fast.
+//
+// CONTRACTION TRAP: "isn't included in" does NOT contain "not included
+// in" (nor the reverse) — both spellings are listed EXPLICITLY, because
+// a single-marker list would silently miss half the family.
+//
+// FAMILY BOUNDARY: "is not available in your plan" / "Upgrade your
+// plan" are a DIFFERENT family (a plan-sales message) and are NOT
+// matched here — no quota / auth / malformed vocabulary is touched by
+// this carve-out.
+var notInPlanMarkers = []string{"isn't included in", "is not included in"}
+
+// isModelNotInPlanBody reports whether a 400 body carries the OpenCode
+// Go "model not included in the plan" entitlement vocabulary. The
+// AND-gate on status 400 is deliberate: the same phrase at another
+// status (401 / 402 / 429) belongs to its own family and must keep its
+// own classification.
+func isModelNotInPlanBody(status int, text string) bool {
+	if status != http.StatusBadRequest || text == "" {
+		return false
+	}
+	lowered := strings.ToLower(text)
+	for _, marker := range notInPlanMarkers {
+		if strings.Contains(lowered, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// isModelNotInPlanRejection is the ERROR-shaped adapter (the race /
+// coordinator lane): the stored attempt status wins, then the
+// ProviderError's own status. The ProviderError's Message carries the
+// upstream's own text — for an OpenAI-shaped body the decoded message,
+// for any other body shape the raw body.
+func isModelNotInPlanRejection(err error, storedStatus int) bool {
+	if err == nil {
+		return false
+	}
+	var pe *providers.ProviderError
+	if !errors.As(err, &pe) || pe == nil {
+		return false
+	}
+	status := storedStatus
+	if status == 0 {
+		status = pe.StatusCode
+	}
+	return isModelNotInPlanBody(status, pe.Message)
+}
+
+// isModelNotInPlanBytes is the BYTE-shaped adapter (the Anthropic
+// lane, whose stored failure body is []byte): err.Error() bytes on the
+// internal path (anthropicStoreUpstreamFailure) and the raw body bytes
+// on the passthrough path — both carry the phrase.
+func isModelNotInPlanBytes(status int, body []byte) bool {
+	return isModelNotInPlanBody(status, string(body))
 }
 
 // effectiveCooldown returns the cooldown duration the engine will seed
