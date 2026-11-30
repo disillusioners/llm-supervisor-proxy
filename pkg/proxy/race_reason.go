@@ -73,16 +73,17 @@ import (
 // that land in event payloads and the `reason=<class>` segment of log
 // lines — treat them as a public vocabulary (grep-able, FE-renderable).
 const (
-	reasonClassRateLimit     = "rate_limit"     // 429 or rate-limit error-body vocabulary
-	reasonClassAuth          = "auth"           // 401 / 403
-	reasonClassConflict      = "conflict"       // 409
-	reasonClassUpstream4xx   = "upstream_4xx"   // other 4xx (status emitted alongside)
-	reasonClassUpstream5xx   = "upstream_5xx"   // 5xx (status emitted alongside)
-	reasonClassTimeout       = "timeout"        // deadlines, idle timeouts, net timeouts
-	reasonClassConnection    = "connection"     // dial/DNS/reset/closed-connection errors
-	reasonClassProxyInternal = "proxy_internal" // proxy-side: resolution, no-credential, provider build, buffer cap
-	reasonClassCancelled     = "cancelled"      // context cancelled (race teardown — loser of the race)
-	reasonClassUnknown       = "unknown"        // nothing matched
+	reasonClassRateLimit      = "rate_limit"        // 429 or rate-limit error-body vocabulary
+	reasonClassAuth           = "auth"              // 401 / 403
+	reasonClassConflict       = "conflict"          // 409
+	reasonClassUpstream4xx    = "upstream_4xx"      // other 4xx (status emitted alongside)
+	reasonClassUpstream5xx    = "upstream_5xx"      // 5xx (status emitted alongside)
+	reasonClassTimeout        = "timeout"           // deadlines, idle timeouts, net timeouts
+	reasonClassConnection     = "connection"        // dial/DNS/reset/closed-connection errors
+	reasonClassProxyInternal  = "proxy_internal"    // proxy-side: resolution, no-credential, provider build, buffer cap
+	reasonClassCancelled      = "cancelled"         // context cancelled (race teardown — loser of the race)
+	reasonClassModelNotInPlan = "model_not_in_plan" // provider-side "model not in plan" 400 — member-dependent, ADVANCES
+	reasonClassUnknown        = "unknown"           // nothing matched
 )
 
 // maxReasonDetailRunes caps the free-text `detail` segment. 160 was
@@ -168,7 +169,9 @@ func appendReasonFields(m map[string]interface{}, fr failureReason) {
 //  2. rate-limit vocabulary (IsRateLimitError sees 503+rate-limit-body
 //     as rate limit, per the Round-3b matrix — kept)
 //  3. HTTP status family (from stored status, ProviderError, or the
-//     executor's "upstream returned error: %d" string shape)
+//     executor's "upstream returned error: %d" string shape); the
+//     provider-side "model not in plan" 400 is its OWN class inside
+//     that family (reasonClassModelNotInPlan)
 //  4. timeout family (net.Error.Timeout, DeadlineExceeded, idle-timeout strings)
 //  5. connection family (dial/DNS/reset/closed-connection shapes)
 //  6. proxy-internal shapes (resolution, provider build, buffer cap)
@@ -222,6 +225,8 @@ func classifyAttemptFailure(err error, storedStatus int) failureReason {
 			fr.Class = reasonClassConflict
 		case status >= 500:
 			fr.Class = reasonClassUpstream5xx
+		case status == http.StatusBadRequest && isModelNotInPlanRejection(err, status):
+			fr.Class = reasonClassModelNotInPlan
 		case status >= 400:
 			fr.Class = reasonClassUpstream4xx
 		default:
