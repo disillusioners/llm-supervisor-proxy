@@ -5,6 +5,7 @@ import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 
 import type { RequestDetail as RequestDetailType } from '../types';
+import { downloadRequestAsJson } from '../utils/exportRequest';
 import { escapeHtml, escapeHtmlLight, generateCurlCommand, parseThinkTags } from '../utils/helpers';
 import { buildOffsets, computeWindowedRange, isPinnedToBottom } from '../utils/windowing';
 
@@ -721,6 +722,20 @@ export function RequestDetail({ detail, loading }: RequestDetailProps) {
   const [expandedThoughts, setExpandedThoughts] = useState<Set<number | string>>(new Set());
   const [showModal, setShowModal] = useState(false);
   const [showCurlModal, setShowCurlModal] = useState(false);
+  // Local export-failure status (house idiom: MCPServersTab's setStatus
+  // shape). Rendered inline as a role="alert" block — there is no global
+  // toast provider. Cleared at the START of each attempt.
+  const [exportError, setExportError] = useState<string | null>(null);
+  const handleExport = () => {
+    setExportError(null);
+    try {
+      // downloadRequestAsJson serialises BEFORE creating any Blob, so a bad
+      // record throws before anything can reach disk (fail-closed).
+      downloadRequestAsJson(detail);
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : 'Failed to export request');
+    }
+  };
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const totalMessages = detail?.messages?.length ?? 0;
   // Per-message measured height map. Index → height-in-px. Populated by
@@ -908,8 +923,24 @@ export function RequestDetail({ detail, loading }: RequestDetailProps) {
             >
               ℹ️
             </button>
+            <button
+              onClick={handleExport}
+              class="text-gray-400 hover:text-white transition-colors p-2 hover:bg-gray-700 rounded"
+              title="Download request as JSON"
+              aria-label="Download request as JSON"
+            >
+              ⬇️
+            </button>
           </div>
         </div>
+
+        {/* Export failure — local, inline alert (no global toast provider). */}
+        {exportError && (
+          <div class="mt-3 bg-red-900/30 border border-red-500/50 rounded p-3" role="alert">
+            <span class="text-red-400 font-semibold">Export failed: </span>
+            <span class="text-red-300">{escapeHtml(exportError)}</span>
+          </div>
+        )}
 
         {/* Error Box */}
         {detail.error && (
