@@ -1,0 +1,229 @@
+# Plan Overview: `/v1/responses` Upstream Protocol Adapter + FE Protocol Selector
+
+**Date:** 2026-12-09
+**Commission:** wi-ac82df5d — LLMProxy `/v1/responses` upstream protocol adapter + FE protocol selector
+**Worktree:** `/home/nea/Code/opensource-projects/llm-supervisor-proxy-wt-responses-api-adapter` (branch `feature/responses-api-adapter`, base `latest@298d1c7a`)
+**Author:** plan-creation worker (planner[v2])
+**Status:** Draft — ready for review once sibling `decisions.md` (D-1..D-11) and `requirements.md` (AC matrix incl. real-leg rows) land. This plan references those by ID/pointer and does not duplicate them.
+**Authoritative research (read in full, file:line verified in THIS worktree):** `research-backend-binding.md`, `research-provider-reasoning.md`, `research-frontend.md` (same directory).
+
+> **Precedence note.** Where the `plan-creation` template and this commission's dispatcher contract disagree, the dispatcher contract wins: the five required files and their required sections are preserved verbatim below.
+
+---
+
+## Objective
+
+Let a model's **secondary upstream binding** speak the OpenAI **`/v1/responses`** wire protocol instead of `/chat/completions`, selectable per model in the admin FE, **without** changing the proxy's client-facing surface (`/v1/chat/completions` stays Chat-Completions in and out) and **without** changing the primary path by a single byte.
+
+When true, the feature is complete: a chat model whose `api_type = "responses"` produces a correct `/responses` request upstream, correctly translates Responses SSE/JSON/errors/usage back into the CC shapes the existing pipeline already renders, the FE persists and round-trips the selection, and the default (`api_type` absent / `chat_completions`) is byte-identical to today.
+
+---
+
+## Scope
+
+### In Scope
+- **Backend flag** `api_type` on the `models` row beside `secondary_upstream_model`: migration 036 (sqlite+postgres up+down), `ModelConfig` field, validation, `Copy()`, store plumbing (21→22 columns), admin DTO + POST/PUT/copy mappings + gates. (Source: `research-backend-binding.md` §1–§5, §8.)
+- **Responses wire adapter, provider-internal** (D-2): a provider in `pkg/providers` that implements the existing `Provider` interface (`interface.go:13-26`) and translates CC request ⇄ Responses wire, SSE ⇄ `StreamEvent`, error ⇄ `ProviderError`, usage ⇄ `providers.Usage`. (Source: `research-provider-reasoning.md` §1–§9.)
+- **Executor seam** (D-1): read `api_type` in the secondary branch at `race_executor.go:536-563` and construct the Responses provider at the `:606-617` construction seam **only** when the secondary attempt is in play.
+- **FE reusable control** (ADDENDUM 1 A1–A4): a net-new radio group under `src/components/config/`, placed directly under the Secondary Upstream Model input, wired to both payload-type enumerations, hydration default, write normalisation, and component tests.
+- **Verification** (ADDENDUM 2): Leg A (mocked `/v1/responses` suite + full gate) and Leg B (real upstream dev leg), reported **separately**.
+- **Ship**: merge latest→master, CI, digest verify, deploy **backup daoduc first**, probe, daoduc dcs pin — **primary held**.
+
+### Out of Scope (with reason)
+- **Primary placement of the flag.** The adapter parameterises the SECONDARY binding only (`research-backend-binding.md` §1, §10.6). Applying `api_type=responses` to the primary upstream is a **one-line follow-up awaiting the Emperor's ruling**; the schema and seam leave room for it but this commission does not flip a primary lane.
+- **Anthropic lane (`/v1/messages`, `handler_anthropic.go:91`).** A separate walk and a `directGetModel` consumer (`handler_groups.go:813`); whether `api_type` should apply there is **D-8, decided excluded**. The lane stays byte-identical.
+- **`previous_response_id` continuity / server-side response store.** The proxy is stateless per request; continuity is client-owned (`research-provider-reasoning.md` §4). The adapter always sends full `input` and `store:false`.
+- **Reasoning-detail token sub-objects** (`cached_tokens`, `reasoning_tokens`). The single internal `providers.Usage` holds three ints (`interface.go:143-147`); details are dropped by default (additive extension noted, not built) — see D-6.
+- **Per-secondary credential / base URL / weight / enabled.** Not in the shipped schema (only the model name exists; `research-backend-binding.md` §1, §10.6). Inheriting the primary credential pool is the contract.
+- **Raw-body / list-row request export, and any other `RequestDetail` surface change.** Unrelated lane.
+- **Any live production model flip, any live-store config mutation, any paid upstream spend.**
+
+### Runtime test-only scope (Leg B, explicitly bounded)
+- Dev instance against an **isolated dev store** with a **copied** credential; `/v1/responses` wire-shape verified **first**; if the upstream does not serve `/v1/responses`, Leg B degrades to a **parity/baseline** leg and says so plainly (ADDENDUM 2 B3).
+
+---
+
+## Architecture Summary (D-2: provider-internal translation)
+
+The translation lives **inside the provider**, not in a new adapter registry or a new client route. This reuses the existing pipeline: the coordinator only knows `Provider`; `handleInternalStream` already renders `StreamEvent` into CC SSE; `handleInternalNonStream` already consumes CC-shaped output; `streamResult`/`handleNonStreamResult` already relay CC bytes. Only the **secondary attempt's provider construction** changes — **coordinator / buffer / relay untouched; the executor gets exactly ONE additive emission in `handleInternalStream`'s done arm** (a dedicated `delta.reasoning_details` chunk before the finish chunk, per D-3 streaming encrypted continuity; details ride inside `Response.Message.ReasoningDetails`, D2 pin intact, no new `StreamEvent` field). (Source: `research-provider-reasoning.md` §1 line 49, §3 line 91, §6 lines 151-153, cross-cutting note 1; `decisions.md` D-3.)
+
+```
+ OpenAI CC client
+   │  POST /v1/chat/completions  (CC JSON / CC SSE)
+   ▼
+ proxy.Handler.HandleChatCompletions  (handler.go:661)
+   │  modelList build + group rewrite (:957) + reach filter (:1132) + sticky reorder (:1133-1134)
+   ▼
+ raceCoordinator  (handler.go:1182 / :1214)
+   ├─ modelTypeMain   → c.models[0]  (race_coordinator.go:438-444)         [CHAT wire — unchanged]
+   └─ modelTypeSecond → idle hedge   (race_coordinator.go:935-971)
+         spawn → req.SetUseSecondaryUpstream(true)  (race_coordinator.go:514-517)
+   ▼
+ executeInternalRequest  (race_executor.go:496-714)
+   │  SECONDARY branch (race_executor.go:536-563):
+   │     internalModel = modelConfig.SecondaryUpstreamModel        (:545)
+   │     apiType       = modelConfig.APIType                       ← NEW read (D-1)
+   │     provider / apiKey / baseURL stay PRIMARY                   (:606-611)
+   ▼
+ provider construction seam  (race_executor.go:606-617; pkg var :45)
+   │  apiType == "responses" → Responses provider  (pkg/providers; D-2)
+   │      CC request   ──translate──▶  POST {baseURL}/responses
+   │      Responses SSE/JSON ──translate──▶ StreamEvent / ChatCompletionResponse (CC-shaped)
+   │      Responses error    ──translate──▶ *ProviderError            (D-9)
+   │      Responses usage    ──translate──▶ providers.Usage           (D-6)
+   ▼
+ handleInternalStream (:692-698)  /  handleInternalNonStream (:713-725)
+   │  builds CC SSE lines into streamBuffer  /  decodes CC JSON
+   │  [D-3] handleInternalStream done arm (:1082-1156): ONE additive emission —
+   │        a delta.reasoning_details chunk BEFORE the finish chunk when
+   │        Response.Message.ReasoningDetails is non-empty; else unchanged
+   ▼
+ streamResult (handler.go:1619+)  /  handleNonStreamResult (handler.go:2085-2214)   [UNCHANGED]
+   ▼
+ OpenAI CC client receives CC SSE  /  CC JSON
+```
+
+**Key property:** with `api_type` absent or `chat_completions`, the construction seam calls the *same* `newProviderClient` (`race_executor.go:45`, `:614`) that it calls today — the primary path and every non-responses secondary path are byte-identical.
+
+### Component map (component → file:line → change)
+
+| # | Component | Location (file:line in worktree) | Change |
+|---|-----------|----------------------------------|--------|
+| C1 | Migration 036 SQL (both dialects) | new: `pkg/store/database/migrations/{sqlite,postgres}/036_add_api_type.{up,down}.sql` | Add `api_type TEXT NOT NULL DEFAULT ''` (021 precedent, `research-backend-binding.md` §2 lines 63-73); `.down` drops the column (031 down precedent, §2 lines 68-70) |
+| C2 | Migration registry | `pkg/store/database/migrate.go:24-109` (append after `:108`) | Append `{"036", "036_add_api_type.up"}` — **Amendment-1 trap**, ref §2 lines 58-61 |
+| C3 | `ModelConfig` + constants | `pkg/models/config.go:388-389` (sibling); `:350-405` struct | Add `APIType string \`json:"api_type,omitempty"\``; consts `APITypeChatCompletions`/`APITypeResponses`; `NormalizeAPIType()` |
+| C4 | Validation | `pkg/models/config.go:1129-1134` (secondary gate); `:217` `ValidateKindRules` (image-gen `:260-261`, decision `:309-310`, group `group.go:78-79`) | Rule below (D-1). Unknown rejected; non-default requires secondary; absent/'' ⇒ chat_completions; kind rejections |
+| C5 | `Copy()` | `pkg/models/copy.go:140` (sibling of `SecondaryUpstreamModel`) | Carry `APIType` |
+| C6 | Store plumbing | `pkg/store/database/store.go`: `dbModelRow:543-544`; `scanModelsContext:1025`/`:1048`; `dbModelRowToConfig:1388`; `getModelStrict:1434`; `AddModel` bind `:1674` + dummy `:1636`; `UpdateModel` bind `:1820` + dummy `:1784`; `RemoveModel` dummy `:1862`; full-row scans `GetTruncateParams`/`GetFallbackChain:1490+`; mirror `:2089-2094` | 21→22 columns everywhere, **three** dummy scans grow to 22 |
+| C7 | Query builder | `pkg/store/database/querybuilder.go`: `InsertModel:92-126` (`:97`/`:115`/`:124`), `UpdateModel:134-181` (`:152`/`:175`), selects `:192-285` (coalesce `:200`/`:210`/`:224`/`:234`/`:248`/`:258`/`:272`/`:282`) | Add column to INSERT/UPDATE/4 SELECTs |
+| C8 | Admin DTO | `pkg/ui/server.go:47-79` (`SecondaryUpstreamModel:73`) | Add `APIType string \`json:"api_type,omitempty"\`` |
+| C9 | Admin decode (silent-drop hazard) | `pkg/ui/server.go:1067-1077` (POST), `:1611-1621` (PUT) | No `DisallowUnknownFields` — DTO must gain the field or FE writes are dropped (§5 lines 139-141) |
+| C10 | Admin gates + mappings | POST gate `:1259-1267`, mapping `:1528`; PUT gate `:1817-1825`, mapping `:2037`; copy `:2303`; `modelConfigToDTO:2285-2307` | Gate api_type; map field in every DTO↔config direction |
+| C11 | Responses provider | new `pkg/providers/responses*.go` | Implement `Provider` (`interface.go:13-26`): request translation, non-stream, SSE, errors, usage (D-2) |
+| C12 | Construction knob | `pkg/providers/factory.go:52-166` | Add `NewProviderWithAPIType(providerType, apiKey, baseURL, apiType)`; `apiType!="responses"` delegates to `NewProvider` |
+| C13 | Executor seam | `pkg/proxy/race_executor.go:536-563` (read), `:606-617` (construct), `:45` (seam var) | Capture `apiType` in secondary branch; add typed seam var; choose typed constructor only for responses secondaries |
+| C14 | FE type | `pkg/ui/frontend/src/types.ts:170` (adjacent) | `api_type?: 'chat_completions' \| 'responses'` |
+| C15 | FE reusable control | new `pkg/ui/frontend/src/components/config/ApiTypeRadioGroup.tsx` | fieldset/legend + labelled radios, keyboard-operable, no colour-only state, purple theme, data-testids (A1) |
+| C16 | FE wiring | `ModelForm.tsx` onSave type `:99-116`, insert `:699-700` (after secondary input `:682-699`, before peak divider `:701`), hydration `:233-249`, add-mode `:252-268`, payload `:421` | Render control; default; payload |
+| C17 | FE second payload enumeration | `ModelsTab.tsx`: data type `:86-99`; payload sites `:115`, `:131`; optional badge `:407-421` | Add `api_type` to both payload types + both write sites |
+| C18 | Tests | see `phase1-plan.md`, `phase2-plan.md`, `phase3-plan.md` | Go unit/integration + vitest + gate |
+| C19 | Gate | `.agents/tester/phase2-gate.sh` (`research-frontend.md` §8) | Run with GATE_TREE = worktree |
+
+---
+
+## Phases
+
+| Phase | Name | Objective | Exit criteria | Depends on |
+|-------|------|-----------|---------------|------------|
+| **P1** | Backend: flag end-to-end + `/v1/responses` wire adapter + unit tests | `api_type` persists and round-trips; Responses provider translates request/non-stream/SSE/errors/usage; absent/'' is byte-identical | `go build ./cmd`, `go vet ./...`, `go test ./...` green; outbound-body goldens (store:false + include + tool flatten + reasoning ordering) pass; 22-col matrix + DTO silent-drop regression pass; primary byte-identical pin passes | — (self-contained) |
+| **P2** | FE: reusable radio group + wiring + component tests | Operator can select Responses for a model's secondary binding; persists; legacy rows show Chat Completions | `vitest run` green from `pkg/ui/frontend`; `npx tsc --noEmit` EXACT parity with `tsc-baseline.txt`; `package.json` diff empty | P1 (DTO/JSON key + payload types) |
+| **P3** | Verification: Leg A (mocked) + Leg B (real dev), reported separately | Full AC coverage under mocks; real upstream wire behaviour established or parity proven; rollback anchor recorded | `phase2-gate.sh` green on worktree; two separate evidence reports; wire-shape outcome stated plainly | P1 + P2 + isolated dev store + credential copy |
+| **P4** | Ship: latest→master→CI→daoduc deploy→dcs pin; primary held | Backup host serves the new version; primary untouched | CI digest verified registry-side; daoduc healthy + probe green; primary hold reported; anchor recorded | P3 (gate green) |
+
+---
+
+## Dependency / Coupling Map
+
+| | P1 | P2 | P3 | P4 | Real leg |
+|---|---|---|---|---|---|
+| **P1** | — | **tight** — `api_type` JSON key shared (DTO ↔ `types.ts` ↔ both payload types); P1 tests and P2 tests both pin the key | tight — P3 runs P1's suite in the gate | loose — P4 ships whatever P1+P2 produced | — |
+| **P2** | tight | — | tight — P3 runs vitest + tsc parity | loose | — |
+| **P3** | tight | tight | — | **gate is P4's prerequisite** | **tight** — Leg B consumes P1's provider + P2's wiring |
+| **P4** | loose | loose | gate | — | — |
+
+- **P1 ↔ P2 (tight):** the wire key `api_type` must be identical across **five** places — migration column (C1), `ModelConfig` json tag (C3), admin DTO json tag (C8), `types.ts` (C14), and both payload-type enumerations (C16/C17). A rename in any one place silently breaks round-trip (DTO decode drops unknown fields, `server.go:1067-1077`). Mitigation: one constant + a DTO round-trip test + a silent-drop regression test + a vitest payload assertion.
+- **P1 internal (tight cluster):** migration ↔ `ModelConfig` ↔ store (21→22) ↔ admin DTO are one lock-step unit; the three dummy scans (`store.go:1636`/`:1784`/`:1862`) must all grow together or AddModel/UpdateModel/RemoveModel fail at runtime.
+- **P1 ↔ P3 (tight):** Leg A is P1's own suite plus the gate; P3 adds golden/parity pins and the real leg.
+- **P2 ↔ P3 (tight):** vitest + tsc parity are gate steps.
+- **P3 → P4 (gate):** P4 must not start until `phase2-gate.sh` is green on the worktree.
+- **Real leg ← P1 + P2 (tight) and ← external (isolated dev store + credential copy):** owner devops/tester on the EXPERT team; blocked on a working `/v1/responses` upstream or degrades to parity (B3).
+- **Cross-phase risks of the coupling:** an `api_type` key rename ripples into FE payload types + tests (P1→P2→P3); a DTO omission silently drops FE writes (P1 only, invisible until round-trip); the 21→22 lock-step failure is invisible until a write (P1).
+
+---
+
+## Cross-Phase Risks
+
+| # | Risk | Impact | Likelihood | Mitigation (phase) |
+|---|------|--------|------------|--------------------|
+| R1 | `api_type` key drift between DTO / types.ts / payload types → FE writes silently dropped (no `DisallowUnknownFields`, `server.go:1071-1077`) | High | Medium | Single constant; DTO round-trip + silent-drop regression (P1); vitest payload assertion (P2); AC row (P3) |
+| R2 | 21→22 column lock-step miss (one of three dummy scans or a SELECT) → runtime scan/arg mismatch on writes | High | Medium | 22-col matrix test extending `database_test.go:1860-2140` (P1); reviewer checklist |
+| R3 | Migration registry append forgotten → 036 SQL silently inert (Amendment-1 trap, `migrate.go:53-57`…) | High | Low | Explicit registry test + dev-store boot smoke (P1/P3) |
+| R4 | Provider-internal translation bypasses `ProviderError` → failover/quota/advance/async-meter degrade | High | Medium | Error goldens reuse `ProviderError`; existing `upstream_error_observability_test.go` + `model_not_in_plan_repro_test.go` stay green (P1/P3) |
+| R5 | SSE dispatch on `event:` names instead of the JSON `type` → Responses stream never parses (Responses is pure `data:`) | High | Medium | Golden SSE tests; explicit "dispatch on JSON type" note (P1) |
+| R6 | Reasoning replay ordering wrong (reasoning item after assistant output) → tool loops lose reasoning | Medium | Medium | Ordering golden per D-3 (P1); multi-turn tool-loop SSE script (P1) |
+| R7 | Primary path byte-regression from a stray `api_type` read | High | Low | Primary byte-identical pin (P1); `api_type` absent vs `chat_completions` byte-equality pin (P3) |
+| R8 | FE control leaks into non-chat lanes (image-gen/decision/group) | Medium | Low | Kind-scoping exclusion test mirroring `ImgGenModelForm.test.tsx:304-313` (P2) |
+| R9 | Real leg unverifiable — upstream does not serve `/v1/responses` | Medium | Medium | B3 wire-shape gate first; degrade to parity/baseline and state plainly (P3) |
+| R10 | Credential leakage during the real leg | Critical | Low | Credential hygiene hard constraints; report only sha256[:12]+len+provider+base_url (P3) |
+| R11 | tsc baseline drift from new FE surface | Medium | Low | Exact-parity tsc step (P2/P3) |
+| R12 | Authoring `api_type` as nullable-`NULL` instead of `''` complicates scans | Low | Low | Choose `NOT NULL DEFAULT ''` (021 precedent), plain-string scan (P1) |
+
+---
+
+## Success Criteria
+
+| # | Criterion | How to measure | Threshold |
+|---|-----------|----------------|-----------|
+| SC1 | `api_type` round-trips DB → GET → FE → PUT → DB | store round-trip test + DTO round-trip test + vitest persistence test | `responses` survives all hops; absent ⇒ `chat_completions` |
+| SC2 | Default is byte-identical to today | outbound-body byte pin: absent vs `chat_completions` | marshaled bytes `==` |
+| SC3 | Responses non-stream → CC JSON | unit test on canned Responses JSON | `choices[0].message` content/tool_calls/reasoning_content; `finish_reason` tool_calls/length/stop |
+| SC4 | Responses SSE → CC SSE ending `data: [DONE]` | golden SSE incl. tool loop + reasoning + encrypted replay | events map to content/tool_call/thinking/done; terminates `[DONE]` |
+| SC5 | Errors stay classified | 4xx/5xx + in-stream `response.failed` tests | `ProviderError` with status/message; 429 retryable; 400/413/415/422 advance-blocked; model-not-in-plan vocabulary reachable |
+| SC6 | Usage mapped and metered | non-stream + stream usage tests | prompt/completion/total populated; metering rows appear |
+| SC7 | Request hygiene | outbound-body golden | `store:false` always; `include:["reasoning.encrypted_content"]` when reasoning active; **never** `previous_response_id`; `n`/`logprobs`/`stream_options` stripped |
+| SC8 | FE: create default + persist + legacy + law-scoped | vitest | default `chat_completions`; select `responses` persists; absent shows `chat_completions`; other lanes send no `api_type` |
+| SC9 | Zero new FE deps | `package.json` diff | empty |
+| SC10 | Gate green on worktree | `phase2-gate.sh <worktree>` | all steps pass; tsc parity exact |
+| SC11 | Two-leg evidence reported separately | P3 report | Leg A and Leg B on separate sections; wire-shape stated plainly |
+| SC12 | Rollback anchor recorded; primary untouched | P3/P4 report | anchor image/digest recorded; `llm.ensem.dev` not deployed |
+
+---
+
+## Hard Constraints (operational fences + ADDENDUM 2, restated)
+
+1. **MARKDOWN ONLY** for this planning worker: no implementation, no code edits, no builds/tests/npm, no commits (the planner commits the corpus).
+2. **Read code only in the worktree**; never the stale main checkout (POK `main-checkout-stale-tree-trap`). Cite research file:line; do not invent line numbers.
+3. **No live-store config writes** (models/credentials/tokens rows) at any phase; code fixes only.
+4. **No paid upstream spend**; no 429 retry-storm.
+5. **No primary deploy** — `llm.ensem.dev` is the live ensemble lane; this commission ships to **backup daoduc only** and reports the primary hold.
+6. **Credential hygiene (Leg B):** never echo secret VALUES; never place credentials in repo/worktree files, committed config, fixtures, logs, or transcripts; report only `sha256(api_key)[:12]` + length + provider + base_url + dev credential id.
+7. **ADDENDUM 2 rule 7:** Leg A (mocked) and Leg B (real) reported **separately**; never report a responses-path pass the upstream did not accept (B3).
+8. **Real leg is bounded:** isolated dev store (`HOME=$(mktemp -d)` and/or `DATABASE_URL=sqlite:<tmp>`), few calls, short `max_output_tokens`, hard timeout, observed-flakiness reporting.
+9. **Rollback posture:** flag absent ⇒ `chat_completions`; migration 036 additive ⇒ **image-only** rollback (store 035→036; Go fields untouched).
+
+---
+
+## Research Insights (what shaped this plan)
+
+- **The flag attaches to the secondary binding, which is ONE string column** — no per-secondary credential/baseURL/weight exists; the secondary inherits the primary pool and swaps only the model name (`research-backend-binding.md` §1 lines 27-41; §6 lines 176-187). `api_type` is a sibling column.
+- **Provider-internal translation is the established depth** (D2 precedent): the coordinator only knows `Provider`; a Responses-speaking provider keeps **coordinator / buffer / relay untouched**, and the executor gets **one additive emission** in `handleInternalStream`'s done arm (D-3) (`research-provider-reasoning.md` §1 line 49, §3 line 90-91, cross-cutting note 1; `decisions.md` D-3).
+- **The precise seam** is `race_executor.go:606-617` (after provider/baseURL/internalModel are final), reached by both primary and secondary; the secondary branch mutates only `internalModel` at `:545` (`research-backend-binding.md` §6 line 187).
+- **The three 21-arg dummy scans** at `store.go:1636`/`:1784`/`:1862` are the single most failure-prone touchpoint for a new column (`research-backend-binding.md` §3, §10.2).
+- **Admin decode silently drops unknown fields** (`server.go:1067-1077`) — the DTO must gain `api_type` before the FE can persist it (`research-backend-binding.md` §5 line 141).
+- **Responses is pure `data:` framing with a JSON `type` discriminator** — the adapter must dispatch on `type`, never `event:` names (`research-provider-reasoning.md`, cross-cutting note 6).
+- **Error classification must stay reachable via `ProviderError`** or the whole failover/advance/metering machinery degrades (`research-provider-reasoning.md` §7 lines 172; cross-cutting note 5).
+- **No radio precedent exists in the FE** — the reusable control is net-new, needs zero new deps (`research-frontend.md` §5 line 77; §1 line 18). Both payload-type enumerations (`ModelForm.tsx:99-116`, `ModelsTab.tsx:86-99`) must gain the field or tsc breaks (`research-frontend.md` gotcha 1).
+- **The gate runs vitest only from `pkg/ui/frontend`** and judges tsc by exact parity with `tsc-baseline.txt` (`research-frontend.md` §8 lines 101-127).
+
+---
+
+## Pointers (do not duplicate)
+
+- **`decisions.md`** (sibling worker) — evidence-based **D-1..D-11**. This plan executes: **D-1** (construction knob + executor read), **D-2** (provider-internal translation), **D-3** (reasoning item before assistant output **+ streaming encrypted continuity — the ONE additive emission in `handleInternalStream`'s done arm, `phase1-plan.md` E6 / T1.18b**), **D-4** (routing via the secondary hedge), **D-6** (usage mapping), **D-8** (Anthropic lane excluded), **D-9** (error mapping). D-5/D-7/D-10/D-11 are cited by ID only; see `decisions.md` for their content.
+- **`requirements.md`** (sibling worker) — AC traceability matrix **including the real-leg rows (REAL-1..7)**. `phase3-plan.md` executes against it.
+- **`research-backend-binding.md`**, **`research-provider-reasoning.md`**, **`research-frontend.md`** — authoritative file:line sources.
+- Prior plan `.agents/shared/planning/secondary-upstream-model/` — its claims were re-verified in `research-backend-binding.md` §10; use it only for shape, not line numbers.
+
+---
+
+## Open Questions
+
+1. **Resolved:** A1 option labels/helper texts are carried verbatim in phase2-plan.md (source: ADDENDUM 1 A1, Emperor 2026-12-09).
+2. **Go field name** (`APIType` vs `SecondaryUpstreamAPIType`, `research-backend-binding.md` §3 line 89 suggested the latter): the **wire key `api_type` is binding**; the Go identifier is an implementation detail. Recommend `APIType` for symmetry with `Kind`, but `decisions.md` may settle it.
+3. **Real-leg upstream capability** (`/v1/responses` for `subq-savant-1.4-free`): unknown until B3 runs; the plan degrades gracefully to parity if unsupported.
+
+---
+
+## Source brief
+
+The governing brief (main + ADDENDUM 1 + ADDENDUM 2) was supplied **in the dispatch**, not as a file in this plan directory. Its binding rules are restated in-repo so a reader can see where each requirement came from: **§Hard Constraints** (operational fences + ADDENDUM 2 rules), the **A1 option table in `phase2-plan.md` §Components** (verbatim option labels/helper texts + the two A1 rules), and **`phase3-plan.md` Leg B** (ADDENDUM 2 B1–B7 real-leg protocol).

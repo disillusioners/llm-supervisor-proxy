@@ -1,0 +1,912 @@
+# Decisions — `/v1/responses` Upstream Protocol Adapter + FE Protocol Selector
+
+Commission: **wi-ac82df5d** · worktree `llm-supervisor-proxy-wt-responses-api-adapter`
+(branch `feature/responses-api-adapter`, base `latest@298d1c7a`) · 2026-12-09.
+Author: planning WORKER (skill `technical-analysis`) · Status: **Draft — Ready for planner review**.
+Basis: the three authoritative research files in this plan dir
+(`research-backend-binding.md`, `research-provider-reasoning.md`, `research-frontend.md`) plus
+read-only WORKTREE verification of every load-bearing line (main checkout is stale — never used).
+No builds/tests/git run; MARKDOWN ONLY.
+
+---
+
+## 0. Context summary
+
+The commission adds a second upstream wire protocol — OpenAI **`/v1/responses`** — as an alternative
+to `/chat/completions` for a model's **secondary upstream binding**, plus a FE control to select it.
+The shipped secondary binding is a single `models.secondary_upstream_model` TEXT column (migration
+021); at request time the executor inherits the primary credential pool + base URL and swaps only the
+model name in the `modelTypeSecond` idle hedge (`race_executor.go:536-563`, `race_coordinator.go:445-459`).
+The protocol choice therefore attaches to that same row, beside `secondary_upstream_model`.
+
+The proxy's internal contract is Chat-Completions-shaped end to end: `providers.Provider` emits
+`StreamEvent`/`ChatCompletionResponse` (interface.go:13-158), `handleInternalStream` renders CC SSE
+(`race_executor.go:863-1196`), the buffer/relay/masker are protocol-opaque but CC-shaped by
+construction, and error classification consumes `*providers.ProviderError` (interface.go:179-190).
+The adapter's job is a **wire swap under a fixed internal contract**: speak Responses upstream,
+translate to/from the existing CC internal shapes, and leave the coordinator/executor/buffer/relay
+untouched (D2 precedent — the MiniMax translator gate is the closest analogue).
+
+Two evidence legs are required (ADDENDUM 2, binding): (i) the mocked `/v1/responses` suite in CI, and
+(ii) a bounded REAL-upstream dev leg against the primary's `coding-free2` model
+(`opencode` / `subq-savant-1.4-free`, free tier), reported separately. Wire-shape is verified FIRST;
+a 404/405 makes it a parity/baseline leg only, said plainly.
+
+---
+
+## D-1. Primary-path scope — secondary-only vs primary `api_type`
+
+### Question
+Does the backend need `api_type` on the PRIMARY binding/path for correct routing, or is
+secondary-only sufficient for this commission?
+
+### Evidence (worktree-verified)
+- The per-attempt wire seam is **`race_executor.go:606-617`**: after `resolved` (provider/apiKey/
+  baseURL) and `internalModel` are final (`provider := resolved.Provider; … if internalModel == ""
+  { internalModel = resolved.InternalModel }` :606-611), the client is constructed at
+  **`:613-617`** (`providerClient, err := newProviderClient(provider, apiKey, baseURL)`). This seam is
+  reached by **BOTH** the primary resolution and the secondary override — the secondary branch
+  (`:536-563`) only mutates `internalModel` at **`:545`** before this point.
+- The secondary branch is gated by **`useSecondary := req.UseSecondaryUpstream()` (`:514-515`)**.
+  That flag is set **only** on `modelTypeSecond` spawns: `race_coordinator.go:514-517`
+  (`if mType == modelTypeSecond { req.SetUseSecondaryUpstream(true) }`); `modelTypeSecond` maps to
+  `c.models[0]` (`:445-459`) and is spawned only from the idle hedge (`:969-971`).
+- Therefore on the **primary** path `useSecondary == false`, the `:536-563` branch is skipped, and
+  `internalModel == ""` until `:609` — the primary attempt is today **structurally identical** to
+  pre-feature behaviour. The `api_type` flag can only be *read* inside the secondary branch, because
+  that is the only place the binding identity (`modelConfig`) is re-fetched
+  (`directGetModel`, `:540`) and the model name substituted.
+- `directGetModel` is the execution-resolution read (`handler_groups.go:818`, row-identity, bypasses
+  claims) — the same read a future primary placement would use.
+
+### Options
+1. **Secondary-only (recommended).** `api_type` is a property of the secondary binding; read at
+   `:541`/`:545` inside the `useSecondary` branch; passed into provider construction at `:613`.
+   Primary path untouched.
+2. **Primary + secondary (column on the model row read unconditionally at `:606-611`).** Larger
+   surface: every model row would carry an `api_type` that the primary path honours; more blast
+   radius, changes primary behaviour for any model whose flag is set.
+3. **Both via a per-binding struct** (over-engineering for v1 — the schema has no structured binding
+   today; research-backend §1 shows the secondary binding is one string).
+
+### Recommendation
+**Option 1 — secondary-only.** Ship `api_type` as a property of the secondary binding only.
+
+**(i) Primary behaviour stays byte-for-byte unchanged, pinned by:**
+- the code path (`useSecondary=false` ⇒ `:536-563` skipped; `internalModel` falls through `:609`);
+- the existing coordinator spawn/flag matrix (`race_coordinator_test.go:1290-1300`,
+  `handler_lb_phase5_test.go:837-968`) which pins that only `modelTypeSecond` sets the flag;
+- a **new regression test** on the primary attempt asserting it constructs the chat-completions
+  provider and posts `{baseURL}/chat/completions` (the `newProviderClient` seam stub already exists
+  at `race_executor.go:45`, swarmed in `cache_layer_separation_test.go:419-423` et al.);
+- the streaming golden/parity harness (`real_streaming_golden_test.go`, `real_streaming_parity_test.go`)
+  re-run to prove no CC-wire drift.
+
+**(ii) A future Primary placement would need:** (a) a new column on `models` (e.g. `upstream_api_type`,
+  or reuse the same column semantics if the Emperor later says the flag is row-wide), (b) one read of
+  it at **`:606-611`** (unconditional, from the same `directGetModel` row), (c) passing it into
+  `newProviderClient` at `:613`. That is the documented one-line follow-up — no coordinator or
+  executor restructuring.
+
+**(iii) Exact sentence the delivery report must carry (ADDENDUM 1 A3):**
+> "The backend treats `api_type` as a property of the **secondary upstream binding only**; the primary
+> path is unchanged and constructs the chat-completions provider exactly as today (byte-for-byte,
+> pinned by the primary-attempt regression + streaming golden tests). If the primary binding must also
+> speak `/v1/responses`, that requires a new column and a single read at `race_executor.go:606-611` —
+> a one-line follow-up, not a redesign."
+
+### Consequences & risks
+- The Responses adapter is reachable **only** when the secondary hedge fires (idle timeout). This is
+  the honest v1 scope; D-4 explains how the dev leg exercises it deterministically.
+- Requires the D-4 knob understanding (the hedge is the only trigger) — coupled decision.
+
+### What would change the recommendation
+If the brief (main body; §3 was supplied verbatim in the follow-up and concerns the streaming wire, not
+the primary path) requires the **primary** upstream itself to speak Responses (e.g. a model whose
+primary is responses-only), Option 1 is insufficient and Option 2 (primary column + `:606-611` read)
+becomes mandatory. Flag for confirmation (see §Emperor-confirm 2).
+
+---
+
+## D-2. Insertion depth — provider-internal vs ProtocolAdapter vs hybrid
+
+### Question
+Where does the CC↔Responses translation live: inside a Responses-speaking `Provider` (D2 precedent),
+at the `ProtocolAdapter` layer, or a hybrid?
+
+### Evidence
+- **Provider interface** (interface.go:13-26): `Name/ChatCompletion/StreamChatCompletion/IsRetryable`.
+  A Responses provider implements it and emits the SAME `StreamEvent` vocabulary (content/tool_call/
+  thinking/done/error) and the SAME `ChatCompletionResponse` — translation is internal (research-prov §1).
+- **Coordinator/executor know only `Provider`** (`race_executor.go:613-617` constructs it; the call
+  sites `:717-725`/`:692-698` call `ChatCompletion`/`StreamChatCompletion`). Nothing above the
+  provider is protocol-aware.
+- **No adapter registry exists**: `NewOpenAIAdapter()`/`NewAnthropicAdapter()` have ZERO production
+  construction sites; the two client lanes are **route-keyed** (`/v1/chat/completions` → handler.go:661;
+  `/v1/messages` → handler_anthropic.go:91). The only production `ProtocolAdapter` use is
+  `ToStoreMessages` (handler_functions.go:107). A Responses adapter at that layer would need a NEW
+  registry/selection mechanism invented (research-prov §5, cross-cutting note 1).
+- **R3 layering**: `pkg/providers` must not import `pkg/proxy/translator` *types* (interface.go:53-58);
+  provider→translator import is HELPER-ONLY (`openai.go:20-31`). A Responses provider inside
+  `pkg/providers` must mirror its own entry types locally (the `ReasoningDetailEntry` precedent,
+  interface.go:59-65).
+- **Factory/knob precedent**: `NewProvider(providerType, apiKey, baseURL)` (factory.go:52-166); flavour
+  flags `openCodeGo`/`openCodeZen` (openai.go:44-48, factory.go:101-135) are struct fields gated per
+  request. The base-URL path is composed INSIDE the provider (`openai.go:126`/`:221`), never by the
+  caller (research-backend §7).
+- **Testability**: httptest at the provider layer is the established harness (`lightllm_test.go:74/155/206`,
+  `openai_reasoning_test.go:233-273`); the `newProviderClient` seam (`race_executor.go:45`) is the
+  established stub point for executor-level tests.
+- **Anthropic-lane analogy**: the Anthropic lane translates in the `translator` package + handler
+  (`translator/response.go`, `incremental_stream.go`) — but that is a full CLIENT-protocol lane
+  (Anthropic clients in, CC up), whereas this commission swaps the UPSTREAM protocol under a CC client
+  protocol. The provider seam is the analogue of the MiniMax repair/translate gate
+  (`race_executor.go:642-690`), not of the Anthropic lane.
+
+### Options
+1. **Provider-internal Responses-speaking `Provider`** — a new file `pkg/providers/responses.go`
+   implementing `Provider`; request translation, SSE→`StreamEvent`, error→`ProviderError`,
+   usage→`Usage` all inside `pkg/providers`. Coordinator/executor/buffer/relay untouched.
+2. **`ProtocolAdapter`-level translator** — invent a ResponsesAdapter + registry/selection; replicate
+   the raw-relay lane behaviour; large blast radius, no precedent.
+3. **Hybrid** — new factory entry `responses` that returns a variant of `OpenAIProvider` (a
+   `responsesWire` flag like `openCodeGo`) whose `ChatCompletion`/`StreamChatCompletion` append
+   `+"/responses"` and whose body/parse paths translate. Keeps the shared header/error/HTTP plumbing.
+
+### Recommendation
+**Option 1, constructed via Option 3's mechanism.** Concretely:
+- Implement a **`ResponsesProvider`** in `pkg/providers/responses.go` implementing `Provider` (D2
+  precedent), reusing the shared HTTP/header plumbing patterns from `openai.go` (setHeaders
+  openai.go:288-299, handleError shape :310-367) but with its own `/responses` path and its own
+  request/response/SSE translation.
+- Construct it from a **new factory function** `NewProviderWithAPIType(providerType, apiKey, baseURL,
+  apiType string)` (or `NewProvider` gains a trailing `apiType` arg — prefer the new function to keep
+  `NewProvider` byte-stable for ~10 test files). `apiType ∈ {"", "chat_completions"}` ⇒ delegate to
+  `NewProvider`; `"responses"` ⇒ build `ResponsesProvider` with the base provider's flavour flags
+  (opencode UA attribution preserved).
+- Add a **package-var seam** `newProviderClientWithAPIType` next to `newProviderClient`
+  (race_executor.go:45) so tests stub it; call it at `:613-617` with the api_type read at `:541-545`.
+- Keep `pkg/providers` self-contained (mirror any entry types locally; no translator type imports).
+
+### Consequences & risks
+- Blast radius: one new provider file (~600-800 lines) + a factory function + the executor seam read
+  + additive interface fields (D-6/D-3) + tests. Coordinator/executor/buffer/relay/relay-masker untouched.
+- The route-keyed lanes mean the Responses adapter needs no new dispatch branch (it rides the existing
+  race lane under a swapped provider).
+- Testability: httptest at the provider (canned Responses JSON + Responses SSE) + the
+  `newProviderClientWithAPIType` stub at the executor. Both established.
+
+### What would change the recommendation
+If a future requirement needs CLIENT-facing Responses support (clients POSTing `/v1/responses` to the
+proxy), that is a client-lane concern requiring a route + adapter — out of scope here (the brief is an
+*upstream* adapter + a protocol SELECTOR, not a new inbound route).
+
+---
+
+## D-3. Encrypted-reasoning passthrough
+
+### Question
+Where exactly does encrypted reasoning live, how is it surfaced to the client, how does it replay, and
+how does it stay consistent with the single-winner reasoning rule and the MiniMax translator?
+
+### Evidence
+- **Typed carrier precedent**: `providers.ChatMessage` carries `ReasoningContent string`
+  (interface.go:74) + `ReasoningDetails []ReasoningDetailEntry` (interface.go:81, request-side carry);
+  `ReasoningDetailEntry{Type,ID,Format,Index,Text}` (interface.go:59-65) is a local mirror (R3,
+  interface.go:53-58). `ChatCompletionRequest.ReasoningSplit *bool` (interface.go:49) is the additive-
+  field precedent for a typed optional flag.
+- **Client→upstream replay**: `parseOpenAIMessages` extracts `reasoning_content` into
+  `store.Message.Thinking` (adapter_helpers.go:68-71) — store-side is text-only; `store.Message`
+  carries only `Thinking` (memory.go:97-104). The race-lane request hydration goes through
+  `convertToProviderRequest` (race_executor.go:1199) which hydrates `chatMsg.ReasoningContent` (:1267-1270)
+  and `chatMsg.ReasoningDetails = providers.HydrateReasoningDetails(msg)` (:1279; helper openai.go:996+).
+- **Single-winner rule** (openai.go:189-201): on the RESPONSE side, `reasoning_details` non-empty WINS
+  and `reasoning_content` is ignored; details nilled for omitempty (no leak).
+- **MiniMax translator** strips `reasoning_content` → `reasoning_details` with Type `"reasoning.text"`
+  (`minimax.go:105-133`), gated by `raceIntProviderIsMiniMax(cfg, req.modelID)`
+  (race_executor.go:82/:660). A Responses provider (opencode) is NOT MiniMax, so the gate does not fire
+  on the responses lane — but a client could still send BOTH fields.
+- **thinkingSink invariant** (internal_handler.go:32-41, capture :98-100, enforced :379-396): thinking
+  bytes NEVER go to the client `ResponseWriter` as raw CC chunks on the internal lane — they ride
+  `delta.reasoning_content`, captured by the buffer.
+- **`handleInternalStream` thinking arm** (race_executor.go:1054-1080): emits ONLY `delta.reasoning_content`
+  — there is no `reasoning_details` streaming rail today (D-3's recommendation adds ONE: a dedicated
+  CC chunk before the finish chunk in the done arm :1082-1156, riding `Response.Message.ReasoningDetails`).
+- **Responses wire**: encrypted reasoning arrives as an `output` item of `type:"reasoning"` carrying
+  `encrypted_content` (and `id`); requires `include:["reasoning.encrypted_content"]` in the request and
+  is typically paired with `store:false`.
+
+### Options
+1. **Typed additive field(s) on `ReasoningDetailEntry` (recommended)** — add `Data string
+   json:"data,omitempty"` to the local mirror; represent encrypted reasoning as a
+   `reasoning_details` entry with `type:"reasoning.encrypted"`, `id:"rs_…"`, `data:"<base64>"`.
+   Client-facing CC key: **`reasoning_details`** (NOT `reasoning_content` — that is text-only).
+2. `provider_specific_fields` key — extra nesting, no typed precedent, ignored by the single-winner rule.
+3. Drop encrypted reasoning entirely (text-only) — loses Responses continuity; the brief explicitly
+   asks for passthrough.
+
+### Recommendation
+**Option 1.** Exact wire shapes:
+- **Client-facing assistant message (CC JSON):**
+  `{"role":"assistant","content":"…","tool_calls":[…],"reasoning_details":[{"type":"reasoning.encrypted","id":"rs_abc","data":"<base64>"}]}`
+  — an additive entry type in the EXISTING `reasoning_details` array; `Data` is a new omitempty field on
+  `ReasoningDetailEntry` (local mirror, R3-safe; the typed openai marshaler already emits
+  `reasoning_details` on the wire, openai.go:1272-1276 context).
+- **Outbound Responses input item** (replay): when the client echoes the assistant message, the
+  Responses request translator emits a **`reasoning`** input item BEFORE the assistant message /
+  tool-call items:
+  `{"type":"reasoning","id":"rs_abc","encrypted_content":"<base64>"}` (plus `summary:[]` if the
+  upstream requires it). `store:false` is set always (privacy — no server-side state). `include:
+  ["reasoning.encrypted_content"]` is set when the client opted into reasoning (a `reasoning` field
+  present, or the interleaved-thinking header) — without `include` the upstream omits
+  `encrypted_content` and continuity **degrades gracefully** (text/summary still flows).
+- **Replay path:** client echo → `parseOpenAIMessages`/`convertToProviderRequest` hydrates
+  `ChatMessage.ReasoningDetails` (each entry's `Type`/`ID`/`Data`) → the ResponsesProvider's request
+  translator emits `reasoning` items for `reasoning.encrypted` entries (single-winner: the FIRST
+  encrypted entry wins if several; matching the single-winner spirit) and **drops `reasoning_content`
+  text** (Responses has no plain-text reasoning input channel — only `summary`).
+- **Consistency with the single-winner rule (openai.go:189-201):** the parser-side winner rule is about
+  response extraction; the encrypted entry lives in `reasoning_details`, so it is governed by the same
+  "details win" rule (a `reasoning_content` string is never parsed into encrypted form). On the request
+  side there is no winner rule today (`HydrateReasoningDetails` hydrates unconditionally); the
+  Responses translator applies its own first-encrypted-wins selection to avoid duplicate reasoning items.
+- **MiniMax interaction:** none on the responses lane (gate is MiniMax-only). On a MiniMax model a
+  `reasoning.encrypted` entry would be inert (the MiniMax translator emits `reasoning.text` entries and
+  ignores unknown types) — document that `api_type=responses` is only meaningful for
+  OpenAI-compatible providers (opencode/…), never MiniMax.
+- **Store persistence:** `store.Message` carries only `Thinking` (memory.go:97-104) — recommend
+  **client-owned pass-through, NOT persisted** in v1 (mirrors today's reasoning continuity: the proxy
+  never re-injects reasoning into a fresh upstream request; the client owns it). The request log keeps
+  the text `thinking`; the encrypted blob is not stored. Document this in the plan.
+- **thinkingSink invariant preserved:** the encrypted blob is captured from `response.output_item.done`
+  (`type:"reasoning"`) into the typed `ReasoningDetails` entry on the assembled response — it is NEVER
+  emitted as a `thinking` StreamEvent (opaque bytes on the text channel would corrupt
+  `delta.reasoning_content`). On the streaming wire it surfaces ONLY as the dedicated
+  `delta.reasoning_details` chunk described below, never as reasoning_content text.
+- **Streaming encrypted continuity (REQUIRED — brief §3, binding):** `store:false` means a STREAMING
+  multi-turn tool loop cannot keep reasoning continuity without the encrypted blob, so non-stream-only
+  would fail backend AC 3 for streaming clients — it is NOT an acceptable v1 limitation. The mechanism
+  is small because the `done` StreamEvent already carries `Response *ChatCompletionResponse`
+  (interface.go:157):
+  1. The ResponsesProvider captures the encrypted entry from `response.output_item.done`
+     (`item.type=="reasoning"`, `encrypted_content`, `id`) into
+     `Response.Choices[0].Message.ReasoningDetails` — entry `type:"reasoning.encrypted"`, `id`,
+     `data` (the `Data` field from Option 1).
+  2. `handleInternalStream`'s done arm (race_executor.go:1082-1156) gains **ONE additive emission**:
+     when `event.Response.Choices[0].Message.ReasoningDetails` is non-empty, emit a **dedicated CC chunk
+     immediately BEFORE the finish chunk** (chosen over folding into the finish chunk's `delta` — the
+     finish chunk's `delta` is `{}` today and folding details there would couple two concerns and
+     perturb that chunk's shape for every path). Exact client-facing chunk JSON:
+     ```json
+     data: {"id":"chatcmpl-<id>","object":"chat.completion.chunk","created":<unix>,"model":"<model>","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","id":"rs_abc","data":"<base64>"}]},"finish_reason":null}]}
+     ```
+     followed by the unchanged finish chunk (`delta:{}` + `finish_reason` + optional `usage`,
+     :1115-1145), then `data: [DONE]\n\n`.
+  3. **D2 pin stays satisfied:** interface_test.go:159 ("StreamEvent carries no details") holds because
+     the details ride inside `Response.Message`, NOT a new `StreamEvent` field — no interface change.
+  4. **Relay unchanged:** `streamResult` (handler.go:1619+) is protocol-opaque — it writes buffered
+     chunks verbatim (per-event group `sseMasker` touches only `model`); NO relay change.
+  5. **Not persisted:** `extractStreamChunkContent` (handler_helpers.go:500-543) ignores
+     `delta.reasoning_details`, so the request log does not store the blob — consistent with
+     "client-owned, not persisted".
+  6. **Replay:** the client assembles `delta.reasoning_details` into its assistant message and echoes it
+     back → `HydrateReasoningDetails` (openai.go:996+) → the Responses request translator emits the
+     `reasoning` input item (see the replay bullet above).
+  7. **Unit pin:** a golden SSE test for the dedicated reasoning_details chunk (exact bytes) + the
+     existing `real_streaming_golden_test.go` harness re-run to prove no drift on the non-responses path.
+
+### Consequences & risks
+- Additive `Data` field + new entry type; nil/empty ⇒ byte-identical CC for every existing client
+  (omitempty). The dedicated pre-finish chunk only appears when encrypted details exist (responses lane).
+- Streaming encrypted continuity is delivered via the additive `delta.reasoning_details` emission — no
+  relay change, no new `StreamEvent` field (D2 pin intact).
+- If the upstream insists on `summary` on the reasoning item, the translator must include it
+  (verified at the dev leg).
+
+### What would change the recommendation
+If the Emperor prefers folding `reasoning_details` into the finish chunk's `delta` (rather than a
+dedicated preceding chunk), that is a one-line placement change inside the same `handleInternalStream`
+done arm — no architectural difference. If streaming `reasoning_details` proves to need per-delta
+emission (not just the final capture), the provider would emit them from `output_item.done` mid-stream
+— still inside `handleInternalStream`'s existing chunk-render loop, still no relay change.
+
+---
+
+## D-4. Forcing the secondary path — MOCK and REAL
+
+### Question
+How is the secondary path forced in mocks and in the real dev leg, and what exactly does each layer
+prove?
+
+### Evidence (worktree-verified)
+- **The hedge trigger** (race_coordinator.go): Case 2 fires iff
+  `!shouldSpawn && !spawnedCredFailover && c.cfg.RaceParallelOnIdle && len(c.requests) == 1` (`:935`);
+  then, if the main request is `statusRunning` with no first byte for `> c.cfg.IdleTimeout` (`:942`), or
+  `statusStreaming` and `IsIdle(c.cfg.IdleTimeout)` (`:950`), it sets `shouldSpawn`, and on
+  `triggerIdleTimeout` spawns **BOTH** `modelTypeSecond` and (if `len(c.models) > 1`) `modelTypeFallback`
+  (`:969-974`).
+- **The knobs**: `race_parallel_on_idle` (default **true**, config.go:301; env `RACE_PARALLEL_ON_IDLE`
+  at :646) and `idle_timeout` (default **60s**, config.go:266; env `IDLE_TIMEOUT` at :617-622; min 1s
+  at :359-360). Both ride the **ConfigSnapshot**, which is rebuilt per request from `ConfigMgr.Get()`
+  (`handler.go:129-131` `Clone()` → `c.ConfigMgr.Get()`; `Clone` called per request at `handler.go:423`).
+  Therefore both are **HOT — `PUT /fe/api/config` applies without a restart** (the HOT-knob contract
+  documented at config.go:114/131/181/229; the coordinator's `c.cfg` is the per-request snapshot,
+  passed at `handler.go:1182`).
+- **The flag**: `SetUseSecondaryUpstream(true)` only at spawn (`race_coordinator.go:514-517`); read at
+  `race_executor.go:515`; the branch swaps `internalModel` (`:545`) and publishes
+  `race_secondary_model_used` (`:549-561`).
+- **The construction seam**: `newProviderClient(provider, apiKey, baseURL)` (:613-617; package var
+  `= providers.NewProvider` :45, test-stubbable).
+
+### Options
+1. **Env-gated Go integration test executing the secondary branch directly** — build a request with
+   `useSecondaryUpstream=true` (or drive a 1-model coordinator through a stubbed `newProviderClient`
+   that returns a real httptest-backed Responses provider) and call `executeInternalRequest`. For the
+   REAL leg, the same harness reads model+credential from the isolated dev store in-process.
+2. **Coordinator-level test via the `newProviderClientWithAPIType` seam** — set
+   `RaceParallelOnIdle=true`, `IdleTimeout=1s` in the test ConfigSnapshot (test precedent:
+   `race_coordinator_test.go:25`), stub a provider that sleeps > idle, assert `modelTypeSecond` spawn +
+   `UseSecondaryUpstream` + `race_secondary_model_used`.
+3. **Dev-instance end-to-end with the idle knob lowered** so the hedge fires against the real upstream.
+
+### Recommendation (layered — each layer proves a different thing)
+- **Layer 1 — provider unit + executor seam (CI, deterministic).** httptest Responses server (canned
+  JSON + SSE) → `ResponsesProvider` unit tests (non-stream, stream-to-`[DONE]`, tool-call round-trip,
+  error mapping). Then an executor test at `newProviderClientWithAPIType` proving
+  `executeInternalRequest` with `useSecondaryUpstream=true` reads the secondary model + api_type and
+  posts `/responses`. **Proves:** translation fidelity + the secondary branch wiring. **Cannot prove:**
+  real upstream acceptance, or the idle hedge firing.
+- **Layer 2 — coordinator hedge (CI, mocked).** `RaceParallelOnIdle=true` + `IdleTimeout=1s` +
+  stub slow provider → assert `modelTypeSecond` spawns, flag set, event published. **Proves:** the idle
+  hedge → secondary spawn chain. **Cannot prove:** translation (stubbed) or real upstream.
+- **Layer 3 — REAL dev leg (ADDENDUM 2, bounded).** Preferred real-leg trigger = **Option 1 against
+  the real dev store** (an env-gated integration test / `go run` harness that sets
+  `useSecondaryUpstream=true` and executes `executeInternalRequest`), because the real upstream is
+  FAST and a 60s (or even 3s) idle wait races a swift main attempt — the main would usually WIN, and
+  the secondary would never run. A deterministic real run therefore drives the secondary branch
+  directly; the *production* hedge is proven by Layer 2. If the team still wants the coordinator hedge
+  live, lower `idle_timeout` to 2-3s via env/PUT and accept flakiness + two concurrent calls per
+  request.
+
+**Exact real-leg flow (dev model `coding-free2-responses-test`: credential = copied opencode
+credential, `internal_model` = `subq-savant-1.4-free`, `secondary_upstream_model` =
+`subq-savant-1.4-free`, `api_type` = `responses` (or the Emperor-chosen name per D-5)):**
+1. `executeInternalRequest` enters, `useSecondary=true` (:515).
+2. Secondary branch (:536-563): `directGetModel` (:540) fetches the row; guard requires BOTH
+   `SecondaryUpstreamModel != ""` AND `InternalModel != ""` (:541) — both set.
+3. `ResolveInternalConfigWithAffinity(req.modelID, req.conversationKey)` (:543) — the SAME primary-pool
+   resolution (credential inherited, base URL inherited).
+4. `internalModel = modelConfig.SecondaryUpstreamModel` (:545) — `subq-savant-1.4-free`.
+5. Read `modelConfig.APIType` ("responses") at the seam; `:606-611` finalizes provider/
+   apiKey/baseURL/internalModel; `newProviderClientWithAPIType(..., "responses")` (:613) builds the
+   ResponsesProvider; the request translator POSTs `{baseURL}/responses`.
+- **What races in the real dev model (if the coordinator hedge is used):** the main attempt (chat wire,
+  `internal_model=subq-savant-1.4-free`, SAME credential/base URL) runs concurrently with the secondary
+  (responses wire, same model). That is **two concurrent calls to one free-tier account per request** —
+  rate-limit/quota interaction is likely; bound to one request, expect a 429. The Layer-1 harness
+  (secondary-only) avoids this entirely.
+- **Observables proving the responses attempt was ACCEPTED by the upstream:**
+  - attempt log `[SECONDARY] Using secondary upstream model … for model …` (`:546-547`);
+  - `race_secondary_model_used` event (`:549-561`);
+  - `[DEBUG] Race attempt N calling internal provider: opencode (model=subq-savant-1.4-free, baseURL=…)`
+    (`:628`);
+  - request-log entry status `success` with HTTP 200;
+  - ACCEPTED = the POST `/responses` returns 200 + a stream that reaches `response.completed` (or a
+    `data: [DONE]`-equivalent terminal). A 404/405 = the upstream does not serve `/responses` (parity leg).
+
+### Consequences & risks
+- The real leg proves the wire path end-to-end; the production trigger (idle hedge) is proven only by
+  mocks — state this plainly in the RESULTS doc (ADDENDUM 2 rules 4 and 7).
+- Two concurrent calls if the hedge is used live — rate-limit caveat.
+
+### What would change the recommendation
+If the Emperor insists the real leg exercise the coordinator hedge (not the direct executor), Layer 3
+uses Option 3 (idle knob), accepting flakiness and the 2-call interaction; the mocked Layer 2 still
+carries the deterministic hedge proof.
+
+---
+
+## D-5. Schema placement + migration shape
+
+### Question
+Where does the flag live (column vs JSON), what is it named, and what is the migration shape?
+
+### Evidence
+- The secondary binding is the single column `models.secondary_upstream_model` (021,
+  `sqlite/021_…up.sql:1`, `postgres/…:1`; Go `config.go:388-389`). An `api_type` attaches as a sibling
+  TEXT column (research-backend §1/§8a).
+- **Migration house styles**: `TEXT NOT NULL DEFAULT ''` (021/027) vs nullable TEXT + `coalesce`
+  (031; `sqlite/031_…up.sql:6-15,39-40`, `postgres/031_…:6-11`). Both satisfy A2 (absent/null/empty ⇒
+  default chat_completions; no rewrite on read; additive).
+- **Latest migration = 035** (both dialects, `migrate.go:108`). Next = **036**. Registry append is
+  MANDATORY — the slice `migrations` at `migrate.go:24-109` is NOT a directory scanner; seven comments
+  document the trap (`:53-89`, `:96-102`). File pair in BOTH dialect dirs; down files exist from 022
+  onward (`031` precedent: down is a MANUAL artifact, not auto-run).
+- **DTO silent-drop**: `server.go` decodes with plain `json.NewDecoder` (POST :1071-1077, PUT :1614-1621)
+  — no `DisallowUnknownFields`. An `api_type` absent from the `Model` DTO (`server.go:47-79`) is
+  silently dropped (the struct doc :40-46 even documents this).
+- **21→22 lists**: THREE dummy scans carry 21 args today (`store.go:1636` AddModel, `:1784` UpdateModel,
+  `:1862` RemoveModel); the models SELECT list, `scanModelsContext` (:1007-1029), `dbModelRowToConfig`
+  (:1388), `getModelRowByID`/`getModelByName` scans (:1152/:1236/:1434/:1517/:1567), INSERT/UPDATE binds
+  (:1674/:1820), and `querybuilder.go` (`:97/:115/:124/:152/:175/:200…`) must all grow in lock-step.
+- **Validation pattern**: the secondary gate already requires `internal=true` (`config.go:1129-1134`,
+  store mirror `store.go:2089-2094`, POST `server.go:1259-1267`, PUT `:1817-1825`) and is rejected on
+  image-gen/decision/group (`config.go:260-261/:309-310`, `group.go:78-79`, POST `server.go:1131-1134`).
+- **FE**: the literal brief says persisted `api_type`; the FE control binds to an `api_type` form
+  control and the FE `Model` type is flat (`types.ts:140-189`, secondary at :170). The kind precedent
+  (`types.ts:155`, absent ⇒ `'chat'`) is the additivity template.
+
+### Options
+1. **Literal `api_type`** for both column and JSON/DTO key (recommended default; consistent with the
+   phased plan and ADDENDUM 1 A1/A3, which literally name a persisted `api_type` and an `api_type` form
+   control; the FE `Model` type is flat so no form-control↔model-field mapping is forced).
+2. **`secondary_upstream_api_type`** (alternative; mirrors the sibling `secondary_upstream_model`, leaves
+   the `api_type` key free for a future Primary placement per D-1/A3 — but a differing JSON key forces an
+   FE mapping between the `api_type` control and the `secondary_upstream_api_type` model field, an extra
+   drift point; needs the Emperor's nod).
+3. JSON blob on the model row (no precedent; the schema is flat-TEXT; over-engineering).
+
+### Recommendation
+**Option 1 — literal `api_type TEXT NOT NULL DEFAULT ''`** (column AND JSON/DTO key), with:
+- Values: `""` | `"chat_completions"` | `"responses"` (`""` ⇒ `chat_completions`, A2).
+- Consistent with the phased plan (`plan-overview.md` / `phase1-plan.md`, which plan against `api_type`)
+  and the brief's literal wording; the FE radio group binds directly to an `api_type` form control with
+  no mapping layer.
+- Migration **036** in BOTH dialects: `ALTER TABLE models ADD COLUMN api_type TEXT NOT NULL DEFAULT '';`
+  (021 house style — no `coalesce` needed; '' is the default). Down file =
+  `ALTER TABLE models DROP COLUMN api_type;` (manual artifact, `DELETE FROM schema_migrations WHERE
+  version='036'` between down/up).
+- Registry: append `{"036", "036_add_api_type.up"}` to `migrate.go`.
+- Plumbing: `dbModelRow` field; all SELECT/scan/mapping sites; INSERT/UPDATE binds; THREE dummy scans
+  21→22; `querybuilder.go` column/placeholder/`coalesce` (or plain, since NOT NULL DEFAULT '').
+- Admin: add `APIType string` (JSON `api_type,omitempty`) to the `Model` DTO (`server.go:47-79`), POST
+  mapping (`:1511-1531`), PUT mapping (`:2037`), copy (`:2303`), `modelConfigToDTO` (`:2285-2307`); FE
+  `types.ts` sibling to :170 + `ModelForm` state/hydration/payload + `ModelsTab.handleSaveModel` data
+  type (both payload types must enumerate it or tsc breaks — research-frontend §Gotcha 1).
+- Validation: `api_type` only meaningful when `secondary_upstream_model` non-empty (reject unknown enum
+  values); mirror in `models.Validate` (§:1129-1134 neighbourhood) + `ValidateKindRules` kind rejections
+  (inherits image-gen/decision/group gates) + store mirror (`store.go:2089-2094`) + server POST/PUT gates
+  (:1259-1267/:1817-1825 twins). Unknown values ⇒ 400 `{error: …}` (house style).
+- Rollback: additive column ⇒ **image-only rollback**; down file is a manual operator artifact.
+- **Alternative (Option 2)** — if the Emperor prefers `secondary_upstream_api_type`, it is a single-token
+  rename across the FIVE coupling points (migration column, `ModelConfig` json tag, DTO json tag,
+  `types.ts`, both FE payload types); the additivity/default/validation rules are IDENTICAL either way.
+
+### Consequences & risks
+- Three dummy scans + full SELECT list must move in lock-step or store reads break (HIGH risk — see §Risks).
+- The DTO must gain the field FIRST or the FE value is silently dropped (HIGH risk).
+- The literal `api_type` name consumes the natural key for a future Primary placement; if that lands,
+  D-1/A3 uses a differently-named column (e.g. `upstream_api_type`) — document at that time.
+
+### What would change the recommendation
+If the Emperor prefers the sibling name `secondary_upstream_api_type` (to keep `api_type` free for a
+future Primary column), apply the five-point single-token rename above; the additivity/default/validation
+rules are unchanged.
+
+---
+
+## D-6. Usage detail tokens
+
+### Question
+Should `cached_tokens`/`reasoning_tokens` detail breakdowns be mapped, and how, without breaking the
+chat_completions byte-compat?
+
+### Evidence
+- `providers.Usage` = 3 ints (`interface.go:143-147`); `store.Usage` = 3 ints (`memory.go:107-111`);
+  `TokenUsage` = 3 ints (race_request.go:34-38 via `SetUsage` :334-347).
+- Consumers of `Usage` (must stay byte-compatible):
+  - final-chunk injection `race_executor.go:1130-1145` (reads only the 3 ints; writes CC-keyed
+    `prompt_tokens/completion_tokens/total_tokens`);
+  - non-stream map re-extraction `handler.go:2162-2177` (reads only the 3 CC keys);
+  - `store.Usage` persistence (memory.go:107-111);
+  - async error meter (does NOT consume usage — upstream_error_observability pins);
+  - FE display types (`types.ts`).
+- Responses reports `input_tokens`/`output_tokens` (+ `input_tokens_details.cached_tokens`,
+  `output_tokens_details.reasoning_tokens`, `total_tokens`) (research-prov §8).
+
+### Options
+1. **Additive `omitempty` fields on `providers.Usage`** — `PromptTokensDetails *{CachedTokens int}` /
+   `CompletionTokensDetails *{ReasoningTokens int}`, emitted CC-keyed
+   (`prompt_tokens_details.cached_tokens` / `completion_tokens_details.reasoning_tokens`) on the
+   translated CC response. nil ⇒ byte-identical (omitempty).
+2. Drop detail tokens (lose the brief-required breakdown).
+3. Extend `store.Usage` + metering (bigger, persists new columns — out of scope).
+
+### Recommendation
+**Option 1.** Add the two `omitempty` pointer fields to `providers.Usage`; the ResponsesProvider fills
+them from `*_tokens_details` when present; the 3 ints stay the source of truth for meter/store/final-chunk
+(the additive fields are client-facing only, never persisted in v1). Byte-compat for chat_completions:
+when nil the marshaled JSON is identical (`interface_test.go:16` CC round-trip pin re-run).
+
+### Consequences & risks
+- One additive struct change; all existing consumers ignore the new fields (they read the 3 ints).
+- Detail tokens are not stored/metered in v1 — document (a follow-up could extend `store.Usage`).
+
+### What would change the recommendation
+If metering must account for cached/reasoning tokens, extend `store.Usage` + a migration (out of scope;
+re-plan).
+
+---
+
+## D-7. `model` field in translated responses
+
+### Question
+Should the translated CC response echo the upstream `response.model` or mask to the client-requested
+model, and how does the group `sseMasker` interact?
+
+### Evidence
+- OpenAI chat lane non-stream: `patchTopLevelModelField(finalBody, groupMaskTarget(rc))` at
+  `handler.go:2141-2146` — masks the top-level `model` to the CLIENT-REQUESTED string ONLY for GROUP
+  requests; non-group requests are byte-identical to upstream (the upstream echo survives).
+- OpenAI chat lane streaming: `sseMasker := newSSEModelMasker(groupMaskTarget(rc))` at `handler.go:1660`
+  — per-complete-event mask, group-only; non-group = unchanged (comment :1651-1660).
+- Anthropic lane: `anthropicResp["model"] = originalModel` (`translator/response.go:38`) — ALWAYS masks.
+- `ChatCompletionResponse.Model` (interface.go:125-132) is what the provider decodes; the OpenAI provider
+  decodes the upstream `model` verbatim.
+
+### Options
+1. **Echo `response.model`** (mirror the OpenAI provider's verbatim decode) — group requests still masked
+   by the existing masker.
+2. Always mask to the client-requested model (Anthropic-lane rule) — breaks the OpenAI-lane convention.
+3. Drop the field — no.
+
+### Recommendation
+**Option 1 — echo `response.model` into `ChatCompletionResponse.Model`.** The Responses upstream returns
+`response.model` (the model it served); setting it verbatim mirrors the OpenAI lane's decode and lets the
+existing group `sseMasker`/`patchTopLevelModelField` mask group traffic to the client string exactly as
+today. Non-group chat clients see the upstream echo (same semantics as the chat lane). The Anthropic-lane
+always-mask rule does NOT apply (different lane).
+
+### Consequences & risks
+- The upstream `response.model` may be the upstream internal name (`subq-savant-1.4-free`) rather than the
+  client-requested id — acceptable and consistent with the chat lane; groups are masked.
+- If clients depend on seeing the requested model string, they rely on the group mask (which is why groups
+  exist); document.
+
+### What would change the recommendation
+If the Emperor wants non-group responses always to show the client-requested model (a stronger contract
+than today's chat lane), switch to a client-requested mask — but that diverges from the chat lane and
+should be a deliberate, whole-proxy change, not adapter-local.
+
+---
+
+## D-8. Lane scope — Anthropic / decision / imggen vs `api_type`
+
+### Question
+Do the Anthropic (/v1/messages), decision, or imggen lanes consume the secondary binding / api_type, and
+what happens when a model with `api_type=responses` is requested via those lanes?
+
+### Evidence (worktree-verified — grep `UseSecondaryUpstream|SecondaryUpstreamModel|SetUseSecondaryUpstream`
+across `pkg/proxy pkg/decision pkg/imggen pkg/models pkg/store/database`, non-test)
+- The ONLY consumers are in the race lane: `race_coordinator.go:516` (set), `race_executor.go:515/:541/:545/:558`
+  (read + swap + event), `race_request.go:368-380` (accessors).
+- **Zero** matches in `handler_anthropic.go`, `pkg/decision`, `pkg/imggen`.
+- The Anthropic lane's internal requests go through `InternalHandler.executeWithResolved`
+  (`internal_handler.go:~360-400`), which builds the provider DIRECTLY at `providers.NewProvider`
+  (`:378`, verified) — no secondary flag, no api_type, no coordinator. `attemptAnthropicModel`
+  (`handler_anthropic.go:959`) is a sequential model loop with no race coordinator / `modelTypeSecond`.
+- Decision (`pkg/decision/*`) and imggen build their own upstream HTTP clients / handlers (research-backend §7,
+  factory.go:155-162 notes the decision handler builds its own client).
+
+### Options
+1. **v1: Anthropic/decision/imggen IGNORE `api_type`** (chat-only); document the behaviour. The Responses
+   adapter is reachable ONLY via the race lane's secondary hedge.
+2. Extend the Anthropic lane to honour the secondary binding + api_type (bigger: the lane has no secondary
+   hedge; would need the same flag plumbing + a coordinator-equivalent).
+3. Block `api_type=responses` on models reachable by those lanes (over-restrictive; a model can be both).
+
+### Recommendation
+**Option 1.** A model with `api_type=responses` requested via `/v1/messages` (or decision/imggen) is served
+`chat_completions` against `internal_model` — `api_type` is ignored on those lanes (it only parameterizes the
+SECONDARY binding, which those lanes never consume). Document this explicitly in the plan and the delivery
+report. Flag for Emperor confirmation (see §Emperor-confirm 4).
+
+### Consequences & risks
+- Users who set `api_type=responses` and call the model via `/v1/messages` get chat_completions behaviour —
+  surfaced in the FE helper text (the control lives in the secondary-upstream section, which is chat-lane).
+- Extending the Anthropic lane is a separate commission.
+
+### What would change the recommendation
+If the Emperor requires Responses support on the Anthropic (or decision/imggen) lane, expand scope; the
+Anthropic lane needs its own secondary-binding plumbing (it has none today).
+
+---
+
+## D-9. Error + advance-block mapping table
+
+### Question
+How do Responses HTTP statuses / in-stream events map through `ProviderError` → CC error envelope →
+advance-block → async meter?
+
+### Evidence
+- `ProviderError{Provider,StatusCode,Message,Retryable,BufferID + RetryAfter/ErrorType/ErrorCode}`
+  (interface.go:179-190); OpenAI `handleError` decodes `{error:{message,type,code}}` only
+  (openai.go:314-321), retryable = 429/500/502/503/504 (:329-335), Retry-After parsed (:352-354).
+- Error envelope writers: `sendErrorUpstream` (handler.go:623-627, v208 passthrough) and
+  `sendSSEErrorUpstream` (handler.go:650-658, post-commit SSE error event).
+- Advance block: `clientAttributableStatuses = {400,413,415,422}` (cred_failover_class.go:181-186);
+  `memberAdvanceBlocked` (cred_failover_class.go:202-210): cancelled ⇒ true; `reasonClassModelNotInPlan`
+  ⇒ false (:206-208 carve-out); else status-in-set. 401/403 deliberately absent (rotate+advance);
+  429 is limit-class (skip cache).
+- Async error meter fingerprint = `sha256(type|code|status)` (excludes message).
+
+### Recommendation — the MAPPING TABLE
+
+| Responses source | ProviderError {StatusCode, Message, Retryable, ErrorType, ErrorCode, RetryAfter} | CC envelope | Advance-block | Async meter |
+|---|---|---|---|---|
+| Non-stream HTTP 4xx/5xx `{"error":{code,message,type}}` or `{"code","message"}` | StatusCode=status; Message=error.message else RAW body; Retryable=status∈{429,500,502,503,504}; ErrorType/ErrorCode from body; RetryAfter from header | pre-first-byte → `sendErrorUpstream` (status + upstream type/code) | 400/413/415/422 ⇒ BLOCK (except model-not-in-plan 400 ⇒ advance); 401/403 ⇒ advance; 429 ⇒ limit-class (skip cache, advance); 5xx ⇒ advance | feeds `sha256(type\|code\|status)` |
+| In-stream `response.failed` (payload `response.error{code,message}` / `response.status`) | same mapping from `response.error` (Message fallback = event JSON) | post-commit → `sendSSEErrorUpstream` (200 already sent; error inside stream) | same as status | same |
+| In-stream `error` event (`{type:"error", code, message, param}`) | StatusCode = event-implied (use 502 default unless `code` maps); Message=message; Retryable by class | post-commit → `sendSSEErrorUpstream` | same | same |
+| `response.incomplete` (`status:"incomplete"`, `reason:"max_output_tokens"`) | **NOT an error** — map to `finish_reason:"length"` with the content/usage received | normal 200 / finish chunk | — (success semantics) | — |
+| `response.completed` | success — usage captured (D-6) | normal | — | — |
+
+- **Pre-first-byte vs post-commit:** before the first client byte, a failure takes the HTTP-status path
+  (`sendErrorUpstream`, handler.go:623-627); after content has started, it rides the stream as a
+  `data: {error…}` event (`sendSSEErrorUpstream`, handler.go:650-658 — the 2026-11-23 incident shape).
+  The provider returns a `ProviderError` for both; `handleInternalStream` surfaces it (:1184-1190) and the
+  caller chooses the writer by commit state.
+- **Retryable set:** `{429,500,502,503,504}` with `Retry-After` parsed (reuse `parseRetryAfter`, openai.go:730-753).
+- **Decode caution:** the Responses error decode needs its OWN branch (the CC-only decode at openai.go:314-321
+  would miss `response.failed`); the `isModelNotInPlanBody`/vocabulary checks run over `ProviderError.Message`
+  (raw body fallback) so message-carried classification keeps working (research-prov §7).
+
+### Consequences & risks
+- Mis-mapping `response.incomplete` as an error would break finish-reason semantics — keep it success.
+- The model-not-in-plan carve-out is message-based — ensure the raw body reaches `ProviderError.Message`
+  for the opencode 400 family (v209 precedent).
+
+### What would change the recommendation
+If the Responses upstream surfaces quota in a nested JSON string (the 9router img-gen POK precedent), the
+classifier needs the nested-JSON parse — verify at the dev leg and extend `ClassifyQuotaBody` if needed.
+
+---
+
+## D-10. Reasoning delta + tool-call index mapping
+
+### Question
+How do Responses stream events map to the internal `StreamEvent`/CC delta shapes?
+
+### Evidence
+- CC delta keys the relay/accumulator understand: `delta.content` (handler_helpers.go:518-524),
+  `delta.reasoning_content|reasoning|thinking` (:525-543), `delta.tool_calls[].{index,id,type,function}`
+  (:546-570).
+- `handleInternalStream` renders: content (:925-975), tool_call (:977-1052, provider index preserved
+  :984-992), thinking → `delta.reasoning_content` (:1054-1080), done + usage injection (:1082-1156,
+  usage :1130-1145), finish_reason validated against {stop,tool_calls,length,content_filter} (:1109-1113).
+- Tool-call first-delta rule: id accumulates only when non-empty (openai.go:645-647), name when non-empty
+  (:650-652); arguments concatenated via `argumentsBuilders` (:653-665); done assembly sorted by index
+  (:424-453).
+- `SeenToolCallIDs map[string]int` (normalizers/interface.go:13-16) is the in-tree id→index precedent.
+- openai.go stream tolerance: finish-without-`[DONE]` treated complete (:695-703); unknown lines skipped.
+
+### Recommendation — the MAPPING TABLE
+
+| Responses event | Internal output |
+|---|---|
+| `response.output_text.delta` | `delta.content` (string delta) |
+| `response.reasoning_summary_text.delta` **and** `response.reasoning_text.delta` | `delta.reasoning_content` (thinking StreamEvent) |
+| `response.output_item.added` (`type:"function_call"`, `item_id`, `call_id`, `name`) | assign monotonic positional `index` N on FIRST sight of `item_id` (SeenToolCallIDs precedent); emit `delta.tool_calls:[{index:N, id:call_id, type:"function", function:{name, arguments:""}}]` — **id+name ride the FIRST delta** (openai.go:645-652) |
+| `response.function_call_arguments.delta` (`item_id`, `delta`) | `delta.tool_calls:[{index:N, function:{arguments:<verbatim string delta>}}]` (arguments concatenated verbatim, kept a JSON string) |
+| `response.function_call_arguments.done` | no-op (args already concatenated; done assembly reads the builder) |
+| `response.output_item.done` (`type:"function_call"`) | assembly source for the done-response `Message.ToolCalls` (openai.go:424-453 handles once deltas flow) |
+| `response.output_item.done` (`type:"reasoning"`) | capture `encrypted_content`+`id` into `Response.Choices[0].Message.ReasoningDetails` (entry `type:"reasoning.encrypted"`); surfaced to the client as a dedicated `delta.reasoning_details` CC chunk immediately before the finish chunk (D-3), then replayed as a `reasoning` input item on the next turn |
+| `response.completed` | `StreamEvent{Type:"done", Response}` carrying usage (input/output/total → 3 ints; details → D-6 omitempty), `finish_reason` = "stop" (unless status incomplete) |
+| `response.incomplete` (max_output_tokens) | done with `finish_reason` = "length" (semantic success) |
+| `response.failed` / `error` | `StreamEvent{Type:"error", Error: ProviderError}` (D-9) |
+| malformed / unknown event type | **forward-skip** with a WARN (do NOT error) — tolerance precedent openai.go:695-703 |
+| `stream_options.include_usage` | Responses has NO such field — usage always rides `response.completed`; the translator always captures it (map to the existing final-chunk injection :1130-1145). Treat `include_usage` as effectively ignored/always-on. |
+
+- `response.output_item.added` for `type:"message"` items → ignore (text flows via `output_text.delta`).
+- Parallel tool calls: assign indices by first-sight order; out-of-order `output_index` is tolerated
+  (first-sight wins). Pin with a parallel-call golden test.
+
+### Consequences & risks
+- Argument-string concatenation and index assignment are the highest-fidelity risks (see §Risks 1-2).
+- Finish-reason must stay within the validated set (:1109-1113) or the chunk is rejected.
+
+### What would change the recommendation
+If the upstream emits `event:` lines (it should not — Responses is pure `data:` framing, research-prov
+cross-cutting 6), the parser must key on the JSON `type` field of `data:` payloads, not `event:` names
+(the OpenAI lane ignores `event:` upstream, openai.go:525-532).
+
+---
+
+## D-11. REAL-upstream dev leg (ADDENDUM 2)
+
+### Question
+What is the exact mechanism for the isolated dev store, the credential copy, the wire-shape check, the
+bounding, the tool-support caveat, and separate reporting?
+
+### Evidence (worktree-verified)
+- **Store selection**: `DATABASE_URL` decides (connection.go:69-95). Unset ⇒ SQLite at
+  `os.UserConfigDir()/llm-supervisor-proxy/config.db` (:92-99, honors `$HOME/.config` under HOME
+  quarantine). `sqlite:<path>` prefix ⇒ SQLite at an ARBITRARY path (:80-86). PostgreSQL otherwise (the
+  live cluster path). Therefore an isolated dev store = `DATABASE_URL=sqlite:/tmp/<session>/dev.db`
+  (explicit) **and** `HOME=$(mktemp -d)` (hermetic; POK `gate-01-hermetic-home-quarantine`).
+- **Credentials are ENCRYPTED AT REST**: `crypto.InitEncryption()` (encryption.go:50-52; key from the
+  `INTERNAL_ENCRYPTION_KEY` env var — `EnvEncryptionKey`, encryption.go:17 — or the `.encryption_key` key
+  file, encryption.go:19, checked AFTER the env var), `crypto.Encrypt/Decrypt` (:99/:131); the store
+  decrypts in process (`store.go:2299/:2338/:2394/:2441`). The admin GET MASKS the key (`maskAPIKey`
+  server.go:2943/:2960/:3061/:3130).
+  So the secret cannot be transferred via the admin GET (masked) — this dictates the copy mechanism.
+- **Admin surfaces**: `GET/POST /fe/api/credentials` (server.go:2951), credential detail (:3040);
+  `GET/POST /fe/api/models` (server.go:1004-1554), model detail PUT (:1574+). Pod-direct `/fe/api/*`
+  bypasses the edge oauth2-proxy, and the in-binary OAuth2 gate is dormant by default (blueprint
+  Auth topology) — so a dev instance's own `/fe/api/*` is reachable pod-direct/localhost.
+
+### Recommendation
+**Isolated dev store (mechanism):** start the dev proxy with
+`DATABASE_URL=sqlite:/tmp/<session>/dev-config.db`, `HOME=$(mktemp -d)`, an explicit `PORT` (never
+9797), and the SAME `INTERNAL_ENCRYPTION_KEY` as the source (delivered per the no-echo hand-off below).
+NEVER the real `~/.config` DB, NEVER the live `DATABASE_URL`.
+
+**Credential copy (mechanism — recommend A):**
+- **(A) Ciphertext + shared key (RECOMMENDED).** Read the PRIMARY credential row's **at-rest ciphertext**
+  (`api_key` column) via the **proxy's OWN store package** — a throwaway Go program OUTSIDE the repo
+  using `pkg/store/database` read-only against the live `DATABASE_URL` (or an in-pod exec using the
+  proxy's tooling); a read-only `psql SELECT` piped without echo is an acceptable fallback. The output is
+  piped straight into a `sqlite3` INSERT against the dev DB. The dev proxy decrypts in-process because it
+  holds the same key (`store.go:2297-2299`). **No plaintext ever exists outside process memory.**
+  NEVER a write to primary. This satisfies ADDENDUM 2 rule 2 (truncated sha256 prefix + length only if
+  observation is unavoidable).
+- **MASTER-KEY HYGIENE (`INTERNAL_ENCRYPTION_KEY` is a master secret — identical constraints to the
+  credential):** never echoed, logged, written to any file, captured in a shell variable with `set -x`/
+  history on, or present in a transcript; **preferably never observed at all** (sha256-prefix+length only
+  if truly unavoidable). Specify the **no-echo hand-off**: `kubectl exec … -- printenv
+  INTERNAL_ENCRYPTION_KEY | <dev launcher reading stdin>` — pipe straight into the dev process environment
+  (the launcher exports it to the child's env from the piped stdin, never printing it); `set +x` and
+  history disabled for the session; no `env`/`printenv` output to the terminal. Note the source is the
+  env var (encryption.go:52-56 — the env var is checked FIRST, key file only as fallback :40-47; unset ⇒
+  encryption disabled/plaintext passthrough :49-50), so piping the env var is the natural route and no
+  key file need be written to disk on the dev host.
+- **PRIMARY with NO key configured:** if the PRIMARY runs WITHOUT any key (env unset and no
+  `.encryption_key` file ⇒ plaintext at rest, encryption.go:49-50), the at-rest value IS the plaintext —
+  mechanism A still applies unchanged (copy the at-rest value without echo; never materialize it in a
+  shell variable, file, log, or transcript), and the dev proxy needs no key.
+- **(B) Plaintext re-entry via POST `/fe/api/credentials`** (server.go:2951) — requires materializing the
+  plaintext in a shell variable (the exact env-capture pattern the house has been burned by 3×). Use ONLY
+  if (A) is impossible; never echo; never log.
+- **Credential id REMAP**: the dev model's credentials list references the NEW dev credential id (assigned
+  by the dev store on insert), NOT the primary id.
+
+**Model copy:** create the dev model `coding-free2-responses-test` on the DEV proxy (POST `/fe/api/models`
+or a store insert): `internal=true`, provider/credential = the copied opencode credential,
+`internal_model=subq-savant-1.4-free`, `secondary_upstream_model=subq-savant-1.4-free`,
+`api_type=responses` (or the Emperor-chosen name per D-5). **WRITE ONLY TO DEV** — the
+live-store-mutation fence stands (never touch the primary/live model or credential rows).
+
+**Owner:** devops/tester on the EXPERT team (per project `team_routing`).
+
+**Wire-shape verification FIRST:** issue ONE probe `POST {baseURL}/responses` (via the provider or a
+piped curl with the dev credential). Observe `ProviderError.StatusCode` (404/405 ⇒ chat-only) in the attempt
+log / request log. **ACCEPTED = HTTP 200 + a stream reaching `response.completed`.** On 404/405: switch to
+the **parity/baseline leg** — prove `api_type=chat_completions` is byte-unchanged against the SAME real
+upstream — and say so PLAINLY in the report (never report a responses-path pass if `/responses` was never
+accepted).
+
+**Bounding:** ≤3-4 calls total; small `max_output_tokens` (e.g. 32-64); a hard context deadline (e.g.
+60-90s) independent of the 5-min client default; **no retry-storm on 429** (single attempt, report the
+observed rate rather than a clean-looking pass).
+
+**Tool-support caveat (backend AC #2):** if `subq-savant-1.4-free` lacks function calling, state it
+explicitly; backend AC #2 (multi-turn tool calling) is proven by the MOCKED suite; the real leg covers
+(a) plain non-streaming completion, (b) streaming to `data: [DONE]`, (c) tool round-trip IF supported. Do
+NOT fabricate a tool leg.
+
+**Separate reporting:** a RESULTS doc separating the mocked suite from the real-request test, naming: the
+wire path actually exercised, the provider/model used, and what the real run proved that the mocks could
+not (ADDENDUM 2 rule 7). Include observed rate/status for any flakiness.
+
+### Consequences & risks
+- The credential-hygiene mechanism (ciphertext via the proxy's own store package + shared key) is the
+  ONLY safe route given at-rest encryption + masked GET; it must be followed exactly. The
+  `INTERNAL_ENCRYPTION_KEY` is a MASTER secret handled with identical hygiene (no echo/log/file/transcript).
+- The real leg may land on the parity path (fine — report it honestly).
+
+### What would change the recommendation
+If the encryption key differs per host or is not extractable, (B) becomes necessary (with stricter env
+discipline) — but prefer (A) and escalate if blocked.
+
+---
+
+## RISKS (top 12)
+
+| # | Risk | Severity | Mitigation | Owning phase |
+|---|------|----------|------------|--------------|
+| 1 | Tool-call **argument-string concatenation** fidelity (Responses per-`item_id` deltas vs CC positional index) | HIGH | Monotonic index on first sight; concatenate verbatim; golden SSE pins | Backend adapter (D-2/D-10) |
+| 2 | **Index collisions** on parallel/out-of-order tool calls | HIGH | First-sight assignment (SeenToolCallIDs precedent); parallel-call golden test | Backend adapter (D-10) |
+| 3 | **Encrypted replay ordering** (reasoning item must precede assistant/tool items) | MEDIUM | Emit `reasoning` item BEFORE assistant; golden pin | Backend adapter (D-3) |
+| 4 | **Reasoning single-winner** interplay (`reasoning_details` vs `reasoning_content`) | MEDIUM | Encrypted entry type distinct; drop text on responses lane; document | Backend adapter (D-3) |
+| 5 | **Race interaction** on the real dev model (2 concurrent calls/request, free-tier 429) | MEDIUM | Layer-1 secondary-only harness for the wire proof; bound to 1 request if hedge used | Dev leg (D-4/D-11) |
+| 6 | **DTO silent-drop** (`api_type` dropped by server.go decoder if not in `Model`) | HIGH | Add field to DTO + mappings + copy + FE types + payload types; tsc parity | Admin/FE (D-5) |
+| 7 | **Migration registry trap** (036 files inert without `migrate.go` append) | HIGH | Append `{"036", …}`; test schema_migrations records 036 + column exists | Schema (D-5) |
+| 8 | **21→22 scan/SELECT drift** (THREE dummy scans + querybuilder + scan/mapping) | HIGH | Update all in lock-step; store matrix test | Schema (D-5) |
+| 9 | **FE payload-type drift** (`ModelForm.onSave` + `ModelsTab.handleSaveModel` data type both enumerate fields) | MEDIUM | Add in both; tsc parity gate | FE (D-5) |
+| 10 | **Gate determinism** (vitest from `pkg/ui/frontend`; tsc baseline exact parity; double-build determinism) | MEDIUM | Follow `phase2-gate.sh` steps 4/5/7 exactly | Verification |
+| 11 | **Held-primary ship risk** (primary rollout may be held by the known Hetzner node outage) | LOW/MED | Backup-first deploy + health gate; document any hold | Deploy |
+| 12 | **Credential-hygiene** on the real leg (live credential → transcript) | CRITICAL | Ciphertext fetched via the proxy's own store package + shared-key mechanism; no plaintext materialization; sha256 prefix + length only; **master `INTERNAL_ENCRYPTION_KEY` handled with identical hygiene (no echo/log/file/transcript; piped-stdin hand-off; `set +x`)** | Dev leg (D-11) |
+
+Bonus (LOW): MiniMax gate interaction — `api_type=responses` only meaningful for OpenAI-compatible
+providers; document, never attach responses to MiniMax.
+
+---
+
+## Rollback / compatibility posture
+
+- **Schema**: `ADD COLUMN api_type … TEXT NOT NULL DEFAULT ''` is purely additive ⇒ **image-only
+  rollback**; the down file is a MANUAL operator artifact (`DELETE FROM schema_migrations WHERE
+  version='036'` between down/up). No data rewrite; every legacy row reads `''` ⇒ `chat_completions`
+  (A2). (If the Emperor chooses the `secondary_upstream_api_type` rename per D-5, the column name in
+  this paragraph changes; the rollback posture is identical.)
+- **Wire**: absent/`''`/`chat_completions` ⇒ the chat path is byte-identical (nil additive fields,
+  omitempty). The primary path is untouched (D-1).
+- **FE**: absent ⇒ default `chat_completions` (kind precedent); `useApi.updateModel` merge carries the
+  field once it is in `Model` + payload types.
+- **Store**: retired/new columns must not break strict-fill reads (whole-`ModelConfig` cache values; strict
+  reads treat any error as "snapshot unusable" — store.go:1464-1467). Additive column is safe.
+
+---
+
+## Decisions the Emperor must confirm
+
+1. **D-5 naming** — confirm the literal **`api_type`** (recommended default: column AND JSON/DTO key,
+   consistent with the phased plan and ADDENDUM 1 A1/A3), **OR** approve the alternative
+   `secondary_upstream_api_type` rename (keeps `api_type` free for a future Primary column; a five-point
+   single-token rename: migration column, `ModelConfig` json tag, DTO json tag, `types.ts`, both FE
+   payload types).
+2. **D-1 report sentence (ADDENDUM 1 A3)** — confirm the exact sentence in §D-1 recommendation is what the
+   delivery report should carry ("secondary-only; primary byte-for-byte; future Primary = column + read at
+   `race_executor.go:606-611`").
+3. **D-3 streaming encrypted continuity** — delivered via an additive `delta.reasoning_details` emission
+   on a dedicated CC chunk immediately BEFORE the finish chunk (details ride `Response.Message`; no relay
+   change, no new `StreamEvent` field). Confirm the chunk placement (dedicated preceding chunk vs folding
+   into the finish chunk's `delta`).
+4. **D-8 Anthropic-lane behaviour** — confirm that `/v1/messages` (and decision/imggen) IGNORE `api_type`
+   (chat-only) in v1, so the Responses adapter is reachable only via the race lane's secondary hedge.
+5. **Live-smoke question** — the real leg is DEV-only (isolated dev store); confirm NO live-smoke against
+   the primary store is required for this commission.
+
+---
+
+## Anything I could not verify
+
+- The **brief §3 streaming requirement** was supplied verbatim in the follow-up (initial role chunk,
+  text/reasoning/tool-call deltas, completion capture incl. `encrypted_content`, error mapping) and is
+  now reflected in **D-3 (streaming encrypted continuity via a dedicated `delta.reasoning_details`
+  chunk)** and **D-10 (the full streaming event→delta mapping table)**.
+- The **actual upstream wire behaviour** of opencode `POST /responses` for `subq-savant-1.4-free`
+  (accept/reject; `summary` requirement; encrypted-content shape; tool support) is UNVERIFIED — that is
+  precisely the dev leg's job (D-11), and the reconciliation must not assume a pass.
+- Exact **encryption-key provisioning** on both hosts (whether `INTERNAL_ENCRYPTION_KEY` is identical or
+  key-file based) was not inspected beyond the mechanism (encryption.go:40-97 — env var checked FIRST
+  :52-56, key file `.encryption_key` only as fallback :40-47, unset ⇒ plaintext passthrough :49-50); the
+  dev leg's operator must confirm the key-extraction route before the ciphertext copy, and whether the
+  dev proxy can be started with the key from **piped stdin → child env** without it touching disk (the
+  env-first precedence at :52-56 means YES provided the launcher exports it to the child's environment
+  rather than writing a key file).
+- No builds/tests/git were run (contract); all citations are read-only worktree reads.
+
+---
+
+## References
+
+- `research-backend-binding.md` — secondary binding schema (§1), migrations/registry trap (§2), store CRUD
+  21→22 (§3), validation (§4), admin DTO silent-drop (§5), request-path seam (§6), factory (§7), add-a-flag
+  precedent (§8), deltas vs prior plan (§10).
+- `research-provider-reasoning.md` — Provider interface (§1), openai.go parser/stream/error (§2), factory
+  (§3), reasoning machinery (§4), adapters/no-registry (§5), SSE seam (§6), error path/advance-block (§7),
+  usage (§8), tool calls (§9), tests (§10), cross-cutting notes.
+- `research-frontend.md` — FE stack (§1), ModelForm secondary section (§2), types (§3), API client (§4),
+  form-control conventions/no-radio precedent (§5), test setup (§6), defaults precedent (§7), gates (§8).
+- Worktree lines verified: `race_coordinator.go:430-539, 880-985`; `race_executor.go:496-621, 620-730,
+  725-790, 1130-1146, 1260-1280, 1199`; `handler.go:100-185, 1168-1190, 1648-1662, 2131-2150, 2160-2180`;
+  `internal_handler.go:30-42, 360-400`; `handler_anthropic.go:505-560, 959`; `openai.go:124-128, 186-210,
+  219-223, 310-336, 424-456, 640-656, 996+`; `adapter_helpers.go:60-75`; `cred_failover_class.go:178-212`;
+  `interface.go:141-158`; `memory.go:93-115`; `connection.go:60-110`; `config.go:55-80, 260, 266, 301,
+  359-360, 610-630`; `server.go:1067-1078, 1611-1622, 2941-2962, 2950-3130`; `store.go:1630-1640,
+  1674, 1820, 2089-2094`; `migrate.go:98-108`; `normalizers/interface.go:1-17`; `translator/response.go:30-45`;
+  `crypto/encryption.go:17-19,40-97` (env var `INTERNAL_ENCRYPTION_KEY` :17 checked FIRST :52-56, key
+  file `.encryption_key` :19 only as fallback :40-47, unset⇒plaintext :49-50).
+- Prior plan precedent: `.agents/shared/planning/secondary-upstream-model/`,
+  `.agents/shared/planning/minimax-reasoning-details/`, `.agents/shared/planning/opencode-go-provider/`,
+  `.agents/shared/planning/real-streaming-default/`.
