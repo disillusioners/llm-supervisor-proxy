@@ -398,8 +398,11 @@ func TestResponsesLane_5xx_Advances(t *testing.T) {
 // CC-lane twins + usage twins + typed in-stream error tests
 // ---------------------------------------------------------------------------
 
-// TestCCLane_RoleChunkByteIdentical — a thinking-first stream on the CC lane
-// must NOT gain a role chunk (byte-identical to today).
+// TestCCLane_RoleChunkByteIdentical — a masked (id/created normalized)
+// full-byte golden of the CC renderer for a thinking-first stream: the
+// reasoning_content chunk carries NO role, the content arm keeps its normal
+// role+content chunk, then the finish chunk, then [DONE]. The GAP-1 guard
+// must not change a single byte on the CC lane.
 func TestCCLane_RoleChunkByteIdentical(t *testing.T) {
 	events := []providers.StreamEvent{
 		{Type: "thinking", ReasoningContent: "hmm"},
@@ -410,8 +413,17 @@ func TestCCLane_RoleChunkByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleInternalStream: %v", err)
 	}
-	if role, _ := firstChunkDeltaRole(req.buffer.GetAllRawBytes()); role != "" {
-		t.Fatalf("CC lane emitted a role on a thinking-first stream (role=%q); must be byte-identical", role)
+	got := maskStreamIDs(string(req.buffer.GetAllRawBytes()))
+	// Full-byte golden (id/created masked): the thinking-first CC stream
+	// emits the reasoning_content chunk with NO role, then the content arm's
+	// normal role+content chunk, then the finish chunk, then [DONE]. The
+	// GAP-1 guard must not add a role to the thinking arm on this lane.
+	const want = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"},\"index\":0}],\"created\":0,\"id\":\"chatcmpl-X\",\"model\":\"internal-model\",\"object\":\"chat.completion.chunk\"}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"answer\",\"role\":\"assistant\"},\"index\":0}],\"created\":0,\"id\":\"chatcmpl-X\",\"model\":\"internal-model\",\"object\":\"chat.completion.chunk\"}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0}],\"created\":0,\"id\":\"chatcmpl-X\",\"model\":\"internal-model\",\"object\":\"chat.completion.chunk\"}\n\n" +
+		"data: [DONE]\n\n"
+	if got != want {
+		t.Fatalf("CC lane role-chunk golden drift:\nGOT=%q\nWANT=%q", got, want)
 	}
 }
 
@@ -683,21 +695,29 @@ func TestResponsesLane_SeamCleanup(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestExecutorTouchBudget pins the four lane-guarded stream-renderer touches
-// structurally. Every useResponses-conditioned block inside handleInternalStream
-// must sit inside a region opened by a `// responses-lane touch #N` marker;
-// exactly four DISTINCT marker numbers exist; each marker region owns exactly
-// one useResponses occurrence (so touch #2, which owns the thinking AND tool
-// arms, must place a marker before EACH arm). Non-vacuity: a fifth guarded
-// block (a new marker number, or an extra occurrence under an existing
-// marker) turns this test RED.
+// structurally (AC-TOUCH-1).
 //
-// Counting rule (reported): markers dedupe by NUMBER → {1,2,3,4}; the total
-// number of marker-bearing REGIONS is 5 (touch #2 appears twice); the
-// prologue (before the first marker) carries zero useResponses occurrences.
+// Rules enforced:
+//   - useResponses appears inside handleInternalStream ONLY as the function
+//     parameter and on the five documented guard lines (touch #2 owns two
+//     regions). Comments are stripped before counting so a comment mentioning
+//     useResponses cannot flip the result.
+//   - every guard sits inside a region opened by a `// responses-lane touch #N`
+//     marker; exactly four DISTINCT marker numbers exist ({1,2,3,4}); each
+//     region owns exactly one useResponses occurrence; the prologue is empty.
+//   - no inline lane-guard conjunction (models.APITypeResponses / useSecondary
+//     / apiType) exists inside the function — that shape would evade the count.
+//
+// Non-vacuity: a fifth numbered marker ⇒ RED; an inline conjunction guard ⇒
+// RED; an extra comment mentioning useResponses inside a region ⇒ still GREEN.
 func TestExecutorTouchBudget(t *testing.T) {
 	const srcFile = "race_executor.go"
+	src, err := os.ReadFile(srcFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", srcFile, err)
+	}
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, srcFile, nil, parser.ParseComments)
+	file, err := parser.ParseFile(fset, srcFile, src, parser.ParseComments)
 	if err != nil {
 		t.Fatalf("parse %s: %v", srcFile, err)
 	}
@@ -711,31 +731,54 @@ func TestExecutorTouchBudget(t *testing.T) {
 	if fn == nil {
 		t.Fatal("handleInternalStream not found in race_executor.go")
 	}
-	src, err := os.ReadFile(srcFile)
-	if err != nil {
-		t.Fatalf("read %s: %v", srcFile, err)
+
+	// (b) useResponses must be a function parameter, exactly once.
+	paramFound := 0
+	for _, field := range fn.Type.Params.List {
+		for _, name := range field.Names {
+			if name.Name == "useResponses" {
+				paramFound++
+			}
+		}
 	}
-	all := strings.Split(string(src), "\n")
-	start := fset.Position(fn.Pos()).Line
+	if paramFound != 1 {
+		t.Fatalf("handleInternalStream exposes useResponses as a parameter %d times, want exactly 1", paramFound)
+	}
+
+	// Slice the function by line. The signature line is skipped in the region
+	// scan (it holds the parameter, not a guard).
+	start := fset.Position(fn.Pos()).Line // 1-based line of `func`
 	end := fset.Position(fn.End()).Line
-	// Skip the signature line (it names the useResponses parameter).
-	body := all[start:end] // 0-based slice: start line index +1 .. end line index
+	origLines := strings.Split(string(src), "\n")
+	codeLines := strings.Split(stripGoComments(string(src)), "\n")
 
+	// Whole-function occurrence budget: 1 parameter + 5 guards = 6.
+	if got := strings.Count(strings.Join(codeLines[start-1:end], "\n"), "useResponses"); got != 6 {
+		t.Fatalf("useResponses appears %d times in handleInternalStream, want 6 (1 parameter + 5 guard lines)", got)
+	}
+
+	// Markers are comments (detect on the ORIGINAL lines); guard occurrences
+	// are counted on the COMMENT-STRIPPED lines.
 	markerRe := regexp.MustCompile(`//\s*responses-lane touch #(\d+)`)
-
 	type region struct {
 		num int // -1 for the prologue
 		occ int
 	}
 	regions := []*region{{num: -1}}
 	cur := regions[0]
-	for _, ln := range body {
-		if m := markerRe.FindStringSubmatch(ln); m != nil {
+	for line := start; line <= end; line++ {
+		if line == start {
+			continue // skip the signature line
+		}
+		if line-1 >= len(origLines) || line-1 >= len(codeLines) {
+			break
+		}
+		if m := markerRe.FindStringSubmatch(origLines[line-1]); m != nil {
 			n, _ := strconv.Atoi(m[1])
 			cur = &region{num: n}
 			regions = append(regions, cur)
 		}
-		if strings.Contains(ln, "useResponses") {
+		if strings.Contains(codeLines[line-1], "useResponses") {
 			cur.occ++
 		}
 	}
@@ -746,25 +789,32 @@ func TestExecutorTouchBudget(t *testing.T) {
 	}
 
 	distinct := map[int]bool{}
+	totalGuards := 0
 	for _, r := range regions[1:] {
 		distinct[r.num] = true
+		totalGuards += r.occ
 		if r.occ != 1 {
 			t.Fatalf("responses-lane touch #%d region owns %d useResponses occurrences, want exactly 1 (a stray or unmarked guard)", r.num, r.occ)
 		}
 	}
-
 	want := map[int]bool{1: true, 2: true, 3: true, 4: true}
 	if len(distinct) != 4 {
 		t.Fatalf("distinct touch markers = %v, want exactly {1,2,3,4}", distinct)
 	}
-	for n := range want {
-		if !distinct[n] {
-			t.Fatalf("missing responses-lane touch #%d (markers=%v)", n, distinct)
-		}
-	}
 	for n := range distinct {
 		if !want[n] {
 			t.Fatalf("unexpected responses-lane touch #%d (markers=%v); a fifth touch is out of budget", n, distinct)
+		}
+	}
+	if totalGuards != 5 {
+		t.Fatalf("total guard occurrences = %d, want 5 (touch #2 owns the thinking AND tool arms)", totalGuards)
+	}
+
+	// (c) No inline lane-guard conjunction may evade the count.
+	codeBody := strings.Join(codeLines[start:end], "\n") // lines after the signature
+	for _, forbidden := range []string{"APITypeResponses", "useSecondary", "apiType"} {
+		if strings.Contains(codeBody, forbidden) {
+			t.Fatalf("handleInternalStream body contains %q — an inline lane-guard conjunction would evade the touch count (use the useResponses parameter + marker regions)", forbidden)
 		}
 	}
 }
@@ -775,9 +825,9 @@ func TestExecutorTouchBudget(t *testing.T) {
 
 // TestResponsesLane_Matrix executes the AC-LANE-1 matrix exactly as enumerated
 // (12 rows). Every row drives the REAL ResponsesProvider through the api_type
-// seam against an httptest upstream, except the two typed-error rows which use
-// the direct stream renderer (a real in-stream 400 cannot be produced without
-// inventing a status mapping — see the leader ruling).
+// seam against an httptest upstream, except the ruled stub-driven AC-ERR-1 row,
+// which uses the direct stream renderer (a real in-stream 400 cannot be
+// produced without inventing a status mapping — see the leader ruling).
 func TestResponsesLane_Matrix(t *testing.T) {
 	type row struct {
 		name string
@@ -890,18 +940,36 @@ func TestResponsesLane_Matrix(t *testing.T) {
 			}
 		}},
 		{"AC-CHK-1/encrypted-chunk", func(t *testing.T) {
-			events := []providers.StreamEvent{{
-				Type: "done", FinishReason: "stop",
-				Response: &providers.ChatCompletionResponse{Choices: []providers.Choice{{
-					Index: 0, Message: &providers.ChatMessage{Role: "assistant", ReasoningDetails: []providers.ReasoningDetailEntry{{Type: providers.ReasoningEncryptedType, ID: "rs", Data: "b"}}}, FinishReason: "stop",
-				}}},
-			}}
-			req, err := runResponsesStream(t, events, true)
+			// Real ResponsesProvider: a response.output_item.done reasoning
+			// item carrying encrypted_content flows through the seam, and the
+			// executor emits the dedicated delta.reasoning_details chunk before
+			// the finish chunk, then [DONE]. Masked for the volatile id/created
+			// framing fields.
+			srv, _ := laneServer(t, func(w http.ResponseWriter, _ []byte) {
+				writeSSE(w,
+					`{"type":"response.created","response":{"id":"r","model":"glm-4-flash","created_at":1}}`,
+					`{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","encrypted_content":"ENC-BLOB"},"output_index":0}`,
+					`{"type":"response.output_text.delta","delta":"answer"}`,
+					`{"type":"response.completed","response":{"id":"r","model":"glm-4-flash","created_at":1,"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+			})
+			req, err := runLane(t, srv, models.APITypeResponses, true, []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":true}`))
 			if err != nil {
-				t.Fatalf("handleInternalStream: %v", err)
+				t.Fatalf("executeInternalRequest: %v", err)
 			}
-			if !strings.Contains(string(req.buffer.GetAllRawBytes()), `"reasoning_details"`) {
-				t.Fatal("no reasoning_details chunk")
+			out := maskStreamIDs(string(req.buffer.GetAllRawBytes()))
+			detailsIdx := strings.Index(out, `"reasoning_details"`)
+			if detailsIdx < 0 {
+				t.Fatalf("no client-visible delta.reasoning_details chunk (real provider):\n%s", out)
+			}
+			if !strings.Contains(out, `"type":"reasoning.encrypted"`) || !strings.Contains(out, `"data":"ENC-BLOB"`) {
+				t.Fatalf("reasoning_details chunk missing the encrypted entry shape:\n%s", out)
+			}
+			finishIdx := strings.Index(out, `"finish_reason":"stop"`)
+			if finishIdx < 0 || detailsIdx > finishIdx {
+				t.Fatalf("reasoning_details chunk must precede the finish chunk (detailsIdx=%d finishIdx=%d):\n%s", detailsIdx, finishIdx, out)
+			}
+			if doneIdx := strings.LastIndex(out, "data: [DONE]"); doneIdx < finishIdx {
+				t.Fatalf("[DONE] must follow the finish chunk:\n%s", out)
 			}
 		}},
 		{"AC-SSE-2/role-chunk-first", func(t *testing.T) {

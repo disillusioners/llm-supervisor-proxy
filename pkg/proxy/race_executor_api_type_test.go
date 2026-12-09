@@ -7,16 +7,20 @@ package proxy
 // semantics (models.NormalizeAPIType — an unknown PERSISTED value serves
 // chat_completions + a server-log WARN, never a failure).
 //
-// Observable surface of E3 in THIS dispatch: the `[SECONDARY]` log line
-// and the additive `api_type` key on the existing
-// `race_secondary_model_used` event (the FE EventLog reads
-// `secondary_model`; the new key changes no consumer's contract). The
-// provider-construction call stays `newProviderClient(provider, apiKey,
-// baseURL)` — pinned here by stubbing that SAME 3-arg seam var; the
-// seam var + responses construction belong to dispatch 2.
+// Observable surface: the `[SECONDARY]` log line and the additive
+// `api_type` key on the existing `race_secondary_model_used` event (the
+// FE EventLog reads `secondary_model`; the new key changes no consumer's
+// contract). Provider construction goes through the api_type-aware seam
+// `newProviderClientWithAPIType(provider, apiKey, baseURL, apiType)`; its
+// non-responses path routes back through the `newProviderClient` VAR (the
+// byte-identical primary path), while a "responses" api_type routes to the
+// real factory. Both seam vars are stubbed here (apiTypeStubProvider) so
+// every api_type case — including "responses" — reaches the injected mock;
+// these assertions are about the hoist / normalize / event, not which
+// concrete provider is built.
 //
-// Seam-test discipline (S13): no t.Parallel(); the newProviderClient stub
-// is restored via t.Cleanup.
+// Seam-test discipline (S13): no t.Parallel(); both seam vars are restored
+// via t.Cleanup.
 
 import (
 	"bytes"
