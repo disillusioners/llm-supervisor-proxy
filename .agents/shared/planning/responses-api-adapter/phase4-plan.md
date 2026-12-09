@@ -34,18 +34,19 @@ Promote the verified feature through the release topology and deploy **only to t
 **daoduc does NOT roll — it recreates.** The chart renders `strategy: Recreate` when internal OAuth2 is enabled (`k8s/templates/deployment.yaml:19-24` conditional; daoduc runs OAuth2 live → `internalOAuth2.strategy: Recreate` `values.yaml:175`), with `maxSurge: 0` and `replicaCount: 1` (`values.yaml:3`) ⇒ **the old pod is killed BEFORE the new one starts — there is no old/new coexistence** (matches the recorded v209 outage shape). Consequences:
 - **A failed boot migration = FULL daoduc outage**, not a stalled rollout ("the rollout stalls while the old pod serves" is false — `maxUnavailable` is not a chart knob).
 - **Recovery = `helm rollback`** — itself a second Recreate (~23s + image pull).
-- The `ALTER TABLE` lock concern is bounded anyway: one client on a ~36-row table with a catalog-only default; the periodic-reconcile write-mutex note is moot (the reconciler starts AFTER `InitializeAll` — `main.go:131` vs `:217`, process-local). The two hosts do NOT share one Postgres — the primary stays at 035 untouched.
+- The `ALTER TABLE` lock concern is bounded anyway: one client on a ~36-row table with a catalog-only default; the periodic-reconcile write-mutex note is moot (the reconciler starts AFTER `InitializeAll` — `main.go:131` vs the cache PRIMING at `main.go:217` (`modelscache.NewCachedModelsConfig` — cite corrected per Approver; the reconciler itself starts later, process-local). The two hosts do NOT share one Postgres — the primary stays at 035 untouched.
 
 ## S5 entry condition — PRE-FLIGHT GATE (leader rulings #2 + R3/R5, binding)
 
-**S1–S4 proceed unconditionally (merge/promote/CI/digest). S5 (daoduc deploy) is GATED on ALL of:**
-1. **`internalOAuth2.enabled=true` confirmed** on daoduc (the Recreate rendering depends on it);
-2. **`helm template` render diff** — ONLY the image differs (no accidental value drift);
-3. **`kubectl get nodes` healthy** — the k3s-agent-x8 Hetzner node outage (recorded at the v210 milestone) must be resolved; with `replicaCount: 1` + Recreate there is NOWHERE to schedule on a degraded pool;
-4. **Rollback anchor = the VERIFIED-RUNNING daoduc state** (**S5a** recorded BEFORE S5 — R5; an unverified/never-run revision is NOT an anchor);
-5. **PG dialect smoke GREEN** (R3 — phase3 A5: throwaway PG ran migrations 036 up+down + strict-read smoke; NEVER `ensemble_dev`, never any live DB).
+**S1–S4 proceed unconditionally (merge/promote/CI/digest). S5 (daoduc deploy) is GATED on ALL of the following, IN AC-SHIP-1's ORDER (Approver note — order aligned):**
+0. **(S5a FIRST) Rollback anchor = the VERIFIED-RUNNING daoduc state recorded** (R5; an unverified/never-run revision is NOT an anchor) — if daoduc is down/unhealthy or the node pool is degraded at pre-flight → **HOLD S5 and escalate to the Emperor** (node recovery = external human action, `never_auto_ask_back`);
+1. **PG dialect smoke PASS ON FILE** (R3 — phase3 A5 / requirements AC-SCH-3 + AC-PG-1: throwaway PG ran migrations 036 up+down + strict-read smoke; NEVER `ensemble_dev`, never any live DB; unreachable ⇒ HOLD S5 and escalate — "PG-unverified at S5" is not an accepted residual risk under `Recreate`);
+2. **`internalOAuth2.enabled=true` confirmed** on daoduc (the Recreate rendering depends on it);
+3. **`helm template` render diff** — ONLY the image differs (no accidental value drift);
+4. **`kubectl get nodes` healthy** — the k3s-agent-x8 Hetzner node outage (recorded at the v210 milestone) must be resolved; with `replicaCount: 1` + Recreate there is NOWHERE to schedule on a degraded pool;
+5. **the anchor image digest resolvable** registry-side (the recorded S5a digest is the rollback target).
 
-**If the pre-flight fails: HOLD S5 and report — never force a rollout on a degraded pool under `Recreate`. A degraded node pool or an unreachable throwaway PG escalates to the Emperor** (node recovery = external human action, `never_auto_ask_back`).
+**If ANY pre-flight item fails: HOLD S5 and report — never force a rollout on a degraded pool under `Recreate`. Failures escalate to the Emperor** (node recovery = external human action, `never_auto_ask_back`).
 
 ---
 
@@ -67,7 +68,7 @@ Promote the verified feature through the release topology and deploy **only to t
 
 ## Verification checklist per step
 
-- **S2:** parents and tree identity asserted (promo != content change); CI triggered. **G3 note:** CI's `go test ./... || echo` is swallowed (`docker-ci.yml:104`) — the ONLY real test gate is local (G1); CI `go-version: '1.24'` (`:82`) against the `go 1.26` module relies on toolchain download.
+- **S2:** parents and tree identity asserted (promo != content change); CI triggered. **G3 note:** CI's `go test ./... || echo` is swallowed (`docker-ci.yml:104`) — the ONLY real test gate is local (G1); CI `go-version: '1.24'` (`:86`, corrected per Approver) against the `go 1.26` module relies on toolchain download.
 - **S3:** CI green; version number captured.
 - **S4:** tag resolves to the built **INDEX** digest registry-side (not just local, not a per-arch child) — `pipeline-02` POK + AR N8.
 - **S5a:** anchor = the **verified-running** daoduc state (revision + digest + passing probe) — recorded BEFORE the deploy (R5).

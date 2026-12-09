@@ -2,7 +2,7 @@
 
 Commission: **wi-ac82df5d** · worktree `llm-supervisor-proxy-wt-responses-api-adapter`
 (branch `feature/responses-api-adapter`, base `latest@298d1c7a`) · 2026-12-09.
-Author: planning WORKER (skill `technical-analysis`) · Status: **Reconciled — Rulings R1–R5 (Round 3) recorded; aligned with `architecture-recommendation.md` (round-2 corrections) + the Reviewer's round-3 findings. Ready for planner/implementation.**
+Author: planning WORKER (skill `technical-analysis`) · Status: **Reconciled — Round 4 (Approver iteration-001): all five blocking issues fixed (two-surface api_type validation; verified column-site enumeration; FOUR lane-guarded executor touches; responses-only usage decode; typed in-stream error preserved) + notes applied. Rulings R1–R5 stand.**
 Basis: the three authoritative research files in this plan dir
 (`research-backend-binding.md`, `research-provider-reasoning.md`, `research-frontend.md`) plus
 read-only WORKTREE verification of every load-bearing line (main checkout is stale — never used).
@@ -64,7 +64,7 @@ secondary-only sufficient for this commission?
 
 ### Options
 1. **Secondary-only (recommended).** `api_type` is a property of the secondary binding; read at
-   `:541`/`:545` inside the `useSecondary` branch; passed into provider construction at `:613`.
+   `:541`/`:545` inside the `useSecondary` branch; passed into provider construction at `:614`.
    Primary path untouched.
 2. **Primary + secondary (column on the model row read unconditionally at `:606-611`).** Larger
    surface: every model row would carry an `api_type` that the primary path honours; more blast
@@ -89,7 +89,7 @@ secondary-only sufficient for this commission?
   or reuse the same column semantics if a later ruling makes the flag row-wide — the Leader's 2026-12-09
   ruling defers this: a future primary flag gets its own name then), (b) one read of
   it at **`:606-611`** (unconditional, from the same `directGetModel` row), (c) passing it into
-  `newProviderClient` at `:613`. That is the documented one-line follow-up — no coordinator or
+  `newProviderClient` at `:614`. That is the documented one-line follow-up — no coordinator or
   executor restructuring.
 
 **(iii) Exact sentence the delivery report must carry (ADDENDUM 1 A3):**
@@ -349,8 +349,10 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
      (`item.type=="reasoning"`, `encrypted_content`, `id`) into
      `Response.Choices[0].Message.ReasoningDetails` — entry `type:"reasoning.encrypted"`, `id`,
      `data` (the `Data` field from Option 1).
-  2. `handleInternalStream`'s done arm (race_executor.go:1082-1156) gains ONE of the TWO lane-guarded
-     executor touches (GAP-1 — the earlier "exactly ONE additive emission" claim is CORRECTED): emit a
+  2. `handleInternalStream`'s done arm (race_executor.go:1082-1156) gains **lane-guarded executor touch
+     #1 of FOUR** (Issue 3 — the executor-touch budget on the responses lane is FOUR, each with a CC-lane
+     byte-identity twin test; the earlier "exactly ONE" and then "TWO" claims are both superseded):
+     emit a
      **dedicated CC chunk immediately BEFORE the finish chunk — RULED
      (Leader 2026-12-09)** (chosen over folding into the finish chunk's `delta` — the finish chunk's
      `delta` is `{}` today; folding details there would couple two concerns and perturb that chunk's
@@ -372,7 +374,7 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
      ```
      followed by the unchanged finish chunk (`delta:{}` + `finish_reason` + optional `usage`,
      :1115-1145), then `data: [DONE]\n\n`.
-  2b. **The SECOND lane-guarded executor touch (GAP-1) — initial-role emission from the thinking +
+  2b. **Lane-guarded executor touch #2 of FOUR (T1.18c) — initial-role emission from the thinking +
       tool_call arms.** Today the role chunk fires ONLY in the content arm: `firstChunk` is declared at
       `race_executor.go:884`, consumed at `:930-947`, and flipped `false` only at `:976` — the tool arm
       (:993-1010) and thinking arm (:1054-1080) emit deltas with NO `role` key, and `openai.go:563-564`
@@ -416,9 +418,13 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
   (omitempty). The dedicated pre-finish chunk only appears when encrypted details exist (responses lane).
 - Streaming encrypted continuity is delivered via the additive `delta.reasoning_details` emission — no
   relay change, no new `StreamEvent` field (D2 pin intact).
-- **Executor touch count (GAP-1):** TWO lane-guarded touches on the responses lane — (1) the done-arm
-  `delta.reasoning_details` chunk, (2) the initial-role emission in the thinking + tool_call arms (see
-  2b above). Non-responses lanes stay byte-identical (both are lane-guarded). No relay/buffer/coordinator
+- **Executor touch count (Issue 3 — final):** **FOUR lane-guarded touches** on the responses lane, each
+  with a CC-lane byte-identity twin test: (1) the done-arm `delta.reasoning_details` chunk (above);
+  (2) the initial-role emission in the thinking + tool_call arms (T1.18c, 2b above); (3) the terminal
+  usage-details carrier — the hand-built `map[string]int` at `race_executor.go:1133-1137` must carry the
+  nested breakdowns on the responses lane (D-6); (4) in-stream error typing — the error arm must preserve
+  the typed `*ProviderError` (D-9). Non-responses lanes stay byte-identical (all four are lane-guarded;
+  regression scope = the four twin tests + the primary byte-identical pin). No relay/buffer/coordinator
   change.
 - If the upstream insists on `summary` on the reasoning item, the translator must include it
   (verified at the dev leg).
@@ -512,7 +518,7 @@ credential, `internal_model`/`secondary_upstream_model` = the LIVE row's upstrea
    resolution (credential inherited, base URL inherited).
 4. `internalModel = modelConfig.SecondaryUpstreamModel` (:545) — the live row's upstream model name.
 5. Read `modelConfig.APIType` ("responses") at the seam; `:606-611` finalizes provider/
-   apiKey/baseURL/internalModel; `newProviderClientWithAPIType(..., "responses")` (:613) builds the
+   apiKey/baseURL/internalModel; `newProviderClientWithAPIType(..., "responses")` (:614) builds the
    ResponsesProvider; the request translator POSTs `{baseURL}/responses`.
 - **What races in the real dev model (if the coordinator hedge is used):** the main attempt (chat wire,
   `internal_model=subq-savant-1.4-free`, SAME credential/base URL) runs concurrently with the secondary
@@ -557,25 +563,40 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   document the trap (`:53-89`, `:96-102`). File pair in BOTH dialect dirs; down files exist from 022
   onward (`031` precedent: down is a MANUAL artifact, not auto-run).
 - **DTO silent-drop**: `server.go` decodes with plain `json.NewDecoder` (POST :1071-1077, PUT :1614-1621)
-  — no `DisallowUnknownFields`. An `api_type` absent from the `Model` DTO (`server.go:47-79`) is
+  — no `DisallowUnknownFields`. An `api_type` absent from the `Model` DTO (`server.go:47-80`) is
   silently dropped (the struct doc :40-46 even documents this).
-- **21→22 lock-step — the definitive site list (B9; plan names 4 SELECT literals, there are FOURTEEN):**
-  - **14 SELECT column-list literals** (each must gain `coalesce(api_type, '')` in BOTH dialects where
-    dialect-split): `querybuilder.go` `GetModelByID` `:194-212`, `GetModelByName` `:218-236`,
-    `GetAllModels` `:242-260`, `GetEnabledModels` `:266-284` (×2 dialects); `store.go` `getModelRowByID`
-    `:1115-1121` + `:1124-1130`, `GetModelByName` `:1199-1205` + `:1208-1214`; **the shared strict-read
-    consts `modelSelectColumnsPG` `store.go:1346-1351` / `modelSelectColumnsSQLite` `:1353-1358`** (the
-    ones that feed the cache decorator's strict fill — omit these and every model-dependent request 503s).
-  - **6 scan lists × 21 `&dbModel.*` targets:** `scanModelsContext` `:1007-1029`, `getModelRowByID`
-    `:1134-1155`, `GetModelByName` `:1218-1239`, `getModelStrict` `:1416-1437`, `GetTruncateParams`
-    `:1499-1520`, `GetFallbackChain` `:1549-1570`.
-  - **3 dummy scans × 21 `&dummy`:** `store.go:1636`, `:1784`, `:1862`.
-  - **2 bind lists:** `:1656-1678` (20 args), `:1803-1824` (19 + id); **1 struct** `:523-556`; **4 mapping
-    sites** `:1034`, `:1161`, `:1245`, `:1374`; INSERT `querybuilder.go:94-100`/`:121-125`; UPDATE
-    `:136-157`/$16→$20, `:159-180`; **PLUS the 19TH SQL SITE — the PG upsert `EXCLUDED` set list**
-    (`querybuilder.go:102-118`; `api_type = EXCLUDED.api_type` joins the existing per-column set list, so
-    an upsert of an existing row must carry the new column too — SQLite's `INSERT OR REPLACE` carries it
-    via the full-row replace at `:121-125`).
+- **21→22 lock-step — the authoritative site enumeration (B9 + Approver round-4 Issue 2; reconciled to
+  the phases worker's verified table in `phase1-plan.md` §B `:57-67`).** Counting method (stated):
+  `grep -n "FROM models\|INTO models\|UPDATE models SET"` over non-test files → 22 starts; exclude 2
+  DELETE literals, 2 group-claim 2-column SELECTs, and the 2 `modelSelectQuery` composer strings ⇒
+  **18 distinct SQL string literals**. `TestStore_ColumnSiteCount` is an **AST walk** pinning
+  **count == 18**, every literal contains `api_type`, and literal **#15** (the PG INSERT,
+  `querybuilder.go:94`) contains `api_type = EXCLUDED.api_type`. Breakdown: **14 SELECT** (8 querybuilder
+  + 4 store inline + 2 strict-read consts) **+ 4 write** (INSERT PG, INSERT SQLite, UPDATE PG, UPDATE
+  SQLite). The `EXCLUDED` set-list is **EMBEDDED inside write literal #15** — an edit WITHIN that literal,
+  **not a separate site**. The Approver's **17** mis-split the write side (4 write literals, not 2) and
+  double-counted `EXCLUDED`:
+  - **14 SELECT column-list literals** (each gains `coalesce(api_type, '')`; dialect arms are separate
+    literals): `querybuilder.go` `GetModelByID` `:194-212`, `GetModelByName` `:218-236`, `GetAllModels`
+    `:242-260`, `GetEnabledModels` `:266-284` (PG+SQLite arms = 8 literals); `store.go` `getModelRowByID`
+    (SQLite `:1115-1121` + PG `:1124-1130`) and `GetModelByName` (SQLite `:1199-1205` + PG `:1208-1214`) —
+    **one site per function, both arm spans listed inside the row (the earlier draft's "+ :1124-1130" /
+    "+ :1208-1214" phrasing double-counted the arms as extra sites — eliminated)** (4 literals); the
+    shared strict-read consts `modelSelectColumnsPG` `store.go:1346-1351` / `modelSelectColumnsSQLite`
+    `:1353-1358` (2 literals — these feed the cache decorator's strict fill; omit them and every
+    model-dependent request 503s).
+  - **4 write literals (#15-#18):** INSERT PG `querybuilder.go:94-119` — literal **#15**, which EMBEDS the
+    `ON CONFLICT DO UPDATE SET` `EXCLUDED` set-list `:102-118` as an edit WITHIN the literal
+    (`api_type = EXCLUDED.api_type` joins the per-column set list); INSERT SQLite `:121-125` (INSERT OR
+    REPLACE carries the column via the full-row replace); UPDATE PG `:136-158`
+    (`secondary_upstream_model = $16` at `:152`); UPDATE SQLite `:160-180` (`= ?` at `:175`).
+  - **6 scan lists × 21 `&dbModel.*` targets** (starts re-verified round 4: `:1007/:1134/:1218/:1416/
+    :1499/:1549`): `scanModelsContext` `:1007-1029`, `getModelRowByID` `:1134-1155`, `GetModelByName`
+    `:1218-1239`, `getModelStrict` `:1416-1437`, `GetTruncateParams` `:1499-1520`, `GetFallbackChain`
+    `:1549-1570`.
+  - **3 dummy scans × 21 `&dummy`:** `store.go:1636`, `:1784`, `:1862`; **2 bind lists** `:1656-1678`
+    (20 args) / `:1803-1824` (19 + id); **1 struct** `dbModelRow` starts `store.go:523` (`:523-556`);
+    **4 mapping sites** `:1034`, `:1161`, `:1245`, `:1374`.
   - **The outage path:** `modelSelectColumns*` → `modelSelectQuery` → `GetModelStrict`/`GetModelByNameStrict`
     (`:1455/:1461`) → the cache decorator's single-row fill (`modelscache/models.go:520/:559/:910`).
     Scan-at-22 with SELECT-at-21 = `sql: expected 21 destination arguments in Scan, not 22` →
@@ -584,7 +605,7 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
     consts omission). No `SELECT *` exists in `pkg/store/database`; `modelscache/copy.go:62` is `cp := *m`
     (field propagates).
   - **Stale citations corrected:** the earlier draft cited scans at `:1152/:1236/:1517/:1567` — the actual
-    scan starts are above (B9).
+    scan starts are above (B9, re-verified round 4).
 - **Validation pattern**: the secondary gate already requires `internal=true` (`config.go:1129-1134`,
   store mirror `store.go:2089-2094`, POST `server.go:1259-1267`, PUT `:1817-1825`) and is rejected on
   image-gen/decision/group (`config.go:260-261/:309-310`, `group.go:78-79`, POST `server.go:1131-1134`).
@@ -621,23 +642,33 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
 - Registry: append `{"036", "036_add_api_type.up"}` to `migrate.go`.
 - Plumbing: `dbModelRow` field; all 14 SELECT literals (+`coalesce(api_type,'')`), 6 scans, 3 dummy scans
   21→22, 2 bind lists, 1 struct, 4 mappings, INSERT/UPDATE — the full B9 list above.
-- Admin: add `APIType string` (JSON `api_type,omitempty`) to the `Model` DTO (`server.go:47-79`), POST
+- Admin: add `APIType string` (JSON `api_type,omitempty`) to the `Model` DTO (`server.go:47-80`), POST
   mapping (`:1511-1531`), PUT mapping (`:2037`), copy (`:2303`), `modelConfigToDTO` (`:2285-2307`); FE
   `types.ts` sibling to :170 + `ModelForm` state/hydration/payload + `ModelsTab.handleSaveModel` data
   type (both payload types must enumerate it or tsc breaks — research-frontend §Gotcha 1).
-- Validation: `api_type` only meaningful when `secondary_upstream_model` non-empty (reject unknown enum
-  values); mirror in `models.Validate` (§:1129-1134 neighbourhood) + `ValidateKindRules` kind rejections
-  (inherits image-gen/decision/group gates) + store mirror (`store.go:2089-2094`) + server POST/PUT gates
-  (:1259-1267/:1817-1825 twins). Unknown values ⇒ 400 `{error: …}` (house style). **NormalizeAPIType
-  (B-1):** a normalization helper applied on the read/write paths — an unknown stored literal ⇒
-  `chat_completions` + a WARN log + a dedicated test (never crash a read on a legacy/unknown value; the
-  400 gate above stays for POST/PUT input validation). The known-incompatible-provider WARN
-  (minimax/9router/anthropic/gemini/typesafe + `responses`) is **SERVER-LOG-ONLY** — no FE surface, no
-  rejection. Add `api_type` to the
+- Validation — **TWO SURFACES, EXPLICITLY DISTINCT (Issue 1, Leader ruling — the earlier draft pinned
+  unknown values two mutually exclusive ways):**
+  - **WRITE (POST/PUT) — strict:** absent/null/empty ⇒ ACCEPTED (normalized `chat_completions`); any
+    OTHER unknown value ⇒ **400 reject** (`{error: …}`, house style) — the FE emits only the two tokens,
+    so a 400 is the honest contract for hand-built payloads. Enforced in `models.Validate`
+    (§:1129-1134 neighbourhood) + `ValidateKindRules` kind rejections (inherits image-gen/decision/group
+    gates) + store mirror (`store.go:2089-2094`) + server POST/PUT gates (:1259-1267/:1817-1825 twins).
+    **Test: `TestAPITypeValidation_UnknownRejected`** (asserts the 400 on the write path).
+  - **READ/SERVE — defensive:** absent/null/empty ⇒ `chat_completions` (NO rewrite on read — the stored
+    value flows through untouched); an unknown PERSISTED value (legacy/hand-inserted row) ⇒
+  **`chat_completions` + server-log WARN** — never crash a read, never serve a garbage protocol. This is
+    the `NormalizeAPIType` helper's ONLY surface (B-1, read/serve path). **Test:
+    `TestNormalizeAPIType_UnknownValueToChatCompletionsWithWarn`** (asserts the normalized value + the
+    WARN on the read path). Both tests live; each pinned to ITS surface — the write test does not assert
+    read behaviour and vice versa.
+  - The known-incompatible-provider WARN (minimax/9router/anthropic/gemini/typesafe + `responses`) is
+    **SERVER-LOG-ONLY** — no FE surface, no rejection. Add `api_type` to the
   `kind_rules_parity_test.go` `marshalBrokenModel` payload builder (`:148-165`) or every parity case
-  silently omits it (S11). The factory refusal in D-2's S1 is the narrow runtime
-  backstop. (NICE, pre-existing, documented not fixed: `handleValidateModel` never calls
-  `ValidateKindRules`, so the FE validate button reports `responses`-without-secondary as valid.)
+    silently omits it (S11). The factory refusal in D-2's S1 is the narrow runtime
+    backstop. **TRACKED OPEN ITEM (not this commission; owner: the delivery report):**
+  `handleValidateModel` (`server.go:2309-2374`) never calls `ValidateKindRules`, so the FE validate
+    button reports `responses`-without-secondary as valid — pre-existing gap, now tracked rather than
+    fixed here.
 - Rollback: additive column ⇒ **image-only rollback**; down file is a manual operator artifact.
 - **Alternative (Option 2) — REJECTED by ruling — do not rename.** `secondary_upstream_api_type` would be
   a single-token rename across the FIVE coupling points (migration column, `ModelConfig` json tag, DTO
@@ -645,7 +676,7 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   here only as the rejected alternative.
 
 ### Consequences & risks
-- **Lock-step or outage:** the 14 SELECT literals + 6 scans + 3 dummy scans + binds must move together;
+- **Lock-step or outage:** the 18 SQL literals (14 SELECT + 4 write) + 6 scans + 3 dummy scans + binds must move together;
   omitting a SELECT literal (esp. `modelSelectColumnsPG/SQLite`) while the scan expects 22 columns →
   strict-fill error → `markUnhealthy()` → **503 `config_store_unavailable`** on every model-dependent
   request (B9). The matrix test through the strict reads is the guard.
@@ -681,33 +712,54 @@ chat_completions byte-compat?
   `output_tokens_details.reasoning_tokens`, `total_tokens`) (research-prov §8).
 
 ### Options
-1. **Additive `omitempty` fields on `providers.Usage`** — `PromptTokensDetails *{CachedTokens int}` /
-   `CompletionTokensDetails *{ReasoningTokens int}`, emitted CC-keyed
-   (`prompt_tokens_details.cached_tokens` / `completion_tokens_details.reasoning_tokens`) on the
-   translated CC response. nil ⇒ byte-identical (omitempty).
+1. **Responses-specific usage carrier with the detail sub-objects** — RULED (R1 as T1.14a, mechanism
+   refined by Issue 4): the breakdowns are mapped on a responses-specific decode (dedicated
+   `ResponsesUsage` struct or opaque passthrough), NOT by widening the shared `providers.Usage` the CC
+   decode hydrates (a shared widening would re-emit CC upstreams' own `*_tokens_details` — the
+   `opencodego_test.go:53/:75/:77` fixtures prove such bytes exist on the CC lane today).
 2. Drop detail tokens (LOSES the brief §2-mandated breakdown — rejected).
 3. Extend `store.Usage` + metering (bigger, persists new columns — out of scope).
 
 ### Recommendation
-**Option 1 — RULED (R1, Leader 2026-12-09).** Implemented as **T1.14a**: an additive
-`pkg/providers` widening (the two `omitempty` pointer fields on `providers.Usage`) with
-**mapped-when-present / byte-identical-when-absent** semantics — the ResponsesProvider fills them from
-`input_tokens_details.cached_tokens` / `output_tokens_details.reasoning_tokens` when present, leaves them
-nil otherwise; the 3 ints stay the source of truth for meter/store/final-chunk (the additive fields are
-client-facing only, never persisted in v1). Byte-compat for chat_completions: when nil the marshaled JSON
-is identical (`interface_test.go:16` CC round-trip pin re-run).
-
-- **NOT covered by B4:** this is its OWN additive widening with its own acceptance (a non-stream golden
-  asserting the CC-keyed breakdown fields appear when the upstream supplies them and are ABSENT when it
-  does not). B4's ruling covers `ReasoningEffort`/`Metadata` on `ChatCompletionRequest` only.
-- **STREAMING CARRIER — explicit:** on the responses lane, usage breakdowns ride the TERMINAL
-  `response.completed` chunk's `usage` object (the existing final-chunk usage injection,
-  race_executor.go:1130-1145 — the breakdown sub-objects are carried INSIDE that CC-keyed `usage` map,
-  `prompt_tokens_details`/`completion_tokens_details` alongside the 3 ints). Absent details ⇒ the usage
-  object carries only the 3 ints ⇒ byte-identical to today's shape.
+**Option 1 — RULED (R1, Leader 2026-12-09) as T1.14a; mechanism REFINED by the Issue-4 ruling
+(responses-ONLY usage decode).** The breakdown mapping is BUILT — mapped-when-present /
+byte-identical-when-absent — but the detail fields **must NOT flow through the SHARED CC
+decode/re-marshal path** (`openai.go:153-156` decode into `ChatCompletionResponse` →
+`race_executor.go:738` `json.Marshal(resp)` → `handler.go:2121-2123` verbatim write). Reason: CC upstreams
+ALREADY emit `*_tokens_details` (the verbatim deepseek fixture at `opencodego_test.go:53` carries
+`prompt_tokens_details.cached_tokens` + `completion_tokens_details.reasoning_tokens`; chunk-15/16 at
+`:75`/`:77` carry them on-stream) — a shared-struct widening would hydrate those into the new fields and
+RE-EMIT them on the CC lane, changing bytes for traffic that never opted in. So "nil ⇒ byte-identical"
+holds on the CC lane **BY CONSTRUCTION** (the CC decode path never sees the fields), not by omitempty on
+a shared struct:
+- **Responses-specific decode (Issue 4):** a dedicated responses usage carrier (a `ResponsesUsage` struct
+  with the detail sub-objects) OR opaque passthrough of the terminal usage object — the
+  ResponsesProvider decodes `input_tokens_details.cached_tokens` / `output_tokens_details.reasoning_tokens`
+  into THAT carrier only; the 3 ints stay the source of truth for meter/store/final-chunk
+  (`TokenUsage`/`store.Usage` — the additive detail fields are client-facing only, never persisted in v1).
+- **CC-lane byte-identity fixture:** reuse the `opencodego_test.go:53`/`:75`/`:77` shapes (which carry
+  real `*_tokens_details`) as the CC-lane leakage fixture — assert the served CC bytes are IDENTICAL with
+  the widening compiled in (zero leakage through the shared decode/re-marshal).
+- **Usage-decode sweep (pkg/decision + pkg/imggen) — DONE, read-only, this round:** `pkg/decision` has its
+  OWN independent typed usage (`DecisionResponse.Usage` Input/Output tokens — `converter.go:77-115`,
+  consumed at `group.go:388-389`/:719-724); it NEVER decodes `providers.ChatCompletionResponse.Usage`.
+  `pkg/imggen` has NO usage decode site at all. ⇒ **no other decode site exists; no leakage task
+  required** (sweep recorded; re-run if either lane gains a CC-usage decode).
+- **Non-stream golden + explicit streaming-carrier decision (R1):** the non-stream golden asserts the
+  CC-keyed breakdown fields appear when the responses upstream supplies them and are ABSENT when it does
+  not. **STREAMING CARRIER — Issue 3 (touch #3 of FOUR):** the hand-built
+  `finalChunk["usage"] = map[string]int{...}` at `race_executor.go:1133-1137` can hold ONLY the 3 flat
+  ints — on the responses lane it must widen to carry the NESTED breakdown objects
+  (`prompt_tokens_details`/`completion_tokens_details`) inside the terminal `response.completed` chunk's
+  `usage` object. That is **lane-guarded executor touch #3** (CC-lane byte-identity twin: the chat-lane
+  final chunk keeps its exact 3-int shape). Absent details ⇒ the usage object carries only the 3 ints ⇒
+  byte-identical to today's shape.
+- **NOT covered by B4:** this is its OWN widening with its own acceptance. B4's ruling covers
+  `ReasoningEffort`/`Metadata` on `ChatCompletionRequest` only.
 
 ### Consequences & risks
-- One additive struct change; all existing consumers ignore the new fields (they read the 3 ints).
+- The shared `providers.Usage` struct is NOT widened (Issue 4) — CC-lane byte-identity is structural, not
+  omitempty-dependent; all existing consumers keep reading the 3 ints.
 - Detail tokens are not stored/metered in v1 — document (a follow-up could extend `store.Usage`).
 
 ### What would change the recommendation
@@ -827,8 +879,8 @@ advance-block → async meter?
 | Responses source | ProviderError {StatusCode, Message, Retryable, ErrorType, ErrorCode, RetryAfter} | CC envelope | Advance-block | Async meter |
 |---|---|---|---|---|
 | Non-stream HTTP 4xx/5xx `{"error":{code,message,type}}` or `{"code","message"}` | StatusCode=status; Message=error.message else RAW body; Retryable=status∈{429,500,502,503,504}; ErrorType/ErrorCode from body; RetryAfter from header | pre-first-byte → `sendErrorUpstream` (status + upstream type/code) | 400/413/415/422 ⇒ BLOCK (except model-not-in-plan 400 ⇒ advance); 401/403 ⇒ advance; 429 ⇒ limit-class (skip cache, advance); 5xx ⇒ advance | feeds `sha256(type\|code\|status)` |
-| In-stream `response.failed` (payload `response.error{code,message}` / `response.status`) | same mapping from `response.error` (Message fallback = event JSON) | post-commit → `streamResult` Done-case inline `data:{error…}` envelope at handler.go:1791-1823 (200 already sent; error inside stream, NO `[DONE]`) | same as status | same |
-| In-stream `error` event (`{type:"error", code, message, param}`) | StatusCode = event-implied (use 502 default unless `code` maps); Message=message; Retryable by class | post-commit → `streamResult` Done-case inline envelope (handler.go:1791-1823) | same | same |
+| In-stream `response.failed` (payload `response.error{code,message}` / `response.status`) | same mapping from `response.error` (Message fallback = event JSON) — **StatusCode survives ONLY with touch #4 (typed pass-through; `fmt.Errorf`-without-`%w` at :1184-1190 zeroes it, Issue 5)** | post-commit → `streamResult` Done-case inline `data:{error…}` envelope at handler.go:1791-1823 (200 already sent; error inside stream, NO `[DONE]`) | same as status (WITH touch #4; without it ⇒ status 0 ⇒ neither blocked nor eligible) | same |
+| In-stream `error` event (`{type:"error", code, message, param}`) | StatusCode = event-implied (use 502 default unless `code` maps); Message=message; Retryable by class — same touch-#4 dependency | post-commit → `streamResult` Done-case inline envelope (handler.go:1791-1823) | same | same |
 | `response.incomplete` (`status:"incomplete"`, `reason:"max_output_tokens"`) | **NOT an error** — map to `finish_reason:"length"` with the content/usage received | normal 200 / finish chunk | — (success semantics) | — |
 | `response.completed` | success — usage captured (D-6) | normal | — | — |
 
@@ -836,9 +888,19 @@ advance-block → async meter?
   (`sendErrorUpstream`, handler.go:623-627); after content has started, it is surfaced by `streamResult`'s
   Done-case inline `data: {error…}` envelope (`handler.go:1791-1823`) — content-so-far + ONE error event +
   **no `[DONE]`**. (`sendSSEErrorUpstream` handler.go:650-658 is a different writer with the same wire
-  shape; the stream lane routes through the Done-case path — S8.) The provider returns a `ProviderError`
-  for both; `handleInternalStream` surfaces it (:1184-1190) and the coordinator's failure path closes the
-  buffer with the error.
+  shape; the stream lane routes through the Done-case path — S8.)
+- **TYPED-ERROR LOSS (Issue 5 — blocking; lane-guarded executor touch #4 of FOUR):** the in-stream error
+  arm (`race_executor.go:1184-1190`) wraps with `fmt.Errorf("provider stream error: %s", errMsg)` — **NOT
+  `%w`** — so the typed `*ProviderError` (and its StatusCode) is reduced to a string; downstream
+  `errors.As` FAILS ⇒ the stored status is **0** ⇒ the failure is **neither advance-blocked nor
+  rotation-eligible** (`race_reason.go:179-230` `classifyAttemptFailure`, `:275-299`
+  `parseUpstreamReturnedStatus`). Fix on the responses lane: preserve the typed error (`%w` or a typed
+  pass-through) so the status survives classification. **Test:
+  `TestResponsesLane_InStream400_IsAdvanceBlocked`** — a 400-class in-stream `response.failed` must
+  classify advance-BLOCKED (client-attributable), not status-0-unknown.
+- The provider returns a `ProviderError` for both paths; `handleInternalStream` surfaces it
+  (:1184-1190 — WITH the touch-#4 typing fix) and the coordinator's failure path closes the buffer with
+  the error.
 - **Retryable set:** `{429,500,502,503,504}` with `Retry-After` parsed (reuse `parseRetryAfter`, openai.go:730-753).
 - **Decode caution:** the Responses error decode needs its OWN branch (the CC-only decode at openai.go:314-321
   would miss `response.failed`); the `isModelNotInPlanBody`/vocabulary checks run over `ProviderError.Message`
@@ -892,7 +954,7 @@ How do Responses stream events map to the internal `StreamEvent`/CC delta shapes
 | `response.output_item.done` (`type:"message"`) | **IGNORE** ◆ |
 | `response.output_item.done` (`type:"function_call"`) | assembly source for the done-response `Message.ToolCalls` (openai.go:424-453). Defensive (S9): a never-streamed name ⇒ emit a late `{index,id,function:{name}}` delta |
 | `response.output_item.done` (`type:"reasoning"`) | capture `encrypted_content`+`id` into `Response.Choices[0].Message.ReasoningDetails` (entry `type:"reasoning.encrypted"`); surfaced to the client as a dedicated `delta.reasoning_details` CC chunk immediately before the finish chunk (D-3), then replayed as a `reasoning` input item on the next turn. **NO summary re-emit.** |
-| `response.completed` | `StreamEvent{Type:"done", Response}` carrying usage (input/output/total → 3 ints; details → D-6 omitempty), `finish_reason` = "stop" (unless status incomplete); **return immediately** (terminal latch, S7) ◆ |
+| `response.completed` | `StreamEvent{Type:"done", Response}` carrying usage (input/output/total → 3 ints; breakdowns → D-6 touch #3 carrier), `finish_reason` per **FR-S7 precedence: `"tool_calls"` if ANY tool call streamed, else `"length"` if incomplete due to max_output_tokens, else `"stop"`**; **return immediately** (terminal latch, S7) ◆ |
 | `response.incomplete` (max_output_tokens) | done with `finish_reason` = "length" (semantic success) |
 | `response.failed` / `response.error` | `StreamEvent{Type:"error", Error: ProviderError}` (D-9) |
 | `response.cancelled` | **error event** ◆ — must NOT map to done/stop |
@@ -1027,7 +1089,7 @@ discipline) — but prefer (A) and escalate if blocked.
 
 ---
 
-## RISKS (top 19)
+## RISKS (top 21)
 
 | # | Risk | Severity | Mitigation | Owning phase |
 |---|------|----------|------------|--------------|
@@ -1039,7 +1101,7 @@ discipline) — but prefer (A) and escalate if blocked.
 | 5b | **Request-side starvation** (`reasoning_effort`/`metadata`/`top_p`/`max_completion_tokens` dropped by `convertToProviderRequest`; `tool_choice` Anthropic-mangled) | HIGH | Gated typed setters when `useResponses` (B4 RULED) + gate `TranslateOpenAIToolChoiceToAnthropic` off on the responses branch (B3) | Backend adapter (D-2) |
 | 6 | **DTO silent-drop** (`api_type` dropped by server.go decoder if not in `Model`) | HIGH | Add field to DTO + mappings + copy + FE types + payload types; tsc parity | Admin/FE (D-5) |
 | 7 | **Migration registry trap** (036 files inert without `migrate.go` append) | HIGH | Append `{"036", …}`; test schema_migrations records 036 + column exists | Schema (D-5) |
-| 8 | **Strict-read 503 outage** (14 SELECT literals incl. `modelSelectColumnsPG/SQLite` + 6 scans + 3 dummy scans drift) | HIGH | Grow ALL 14 literals+scans in lock-step; matrix test THROUGH `GetModelStrict`/`GetModelByNameStrict`; `coalesce(api_type,'')` everywhere (B9/S10) | Schema (D-5) |
+| 8 | **Strict-read 503 outage** (18 SQL literals — 14 SELECT incl. `modelSelectColumnsPG/SQLite` + 4 write — + 6 scans + 3 dummy scans drift) | HIGH | Grow ALL 18 literals+scans in lock-step (`TestStore_ColumnSiteCount` pins count == 18); matrix test THROUGH `GetModelStrict`/`GetModelByNameStrict`; `coalesce(api_type,'')` everywhere (B9/S10) | Schema (D-5) |
 | 9 | **FE payload-type drift** (`ModelForm.onSave` + `ModelsTab.handleSaveModel` data type both enumerate fields) | MEDIUM | Add in both; tsc parity gate | FE (D-5) |
 | 10 | **Gate determinism** (vitest from `pkg/ui/frontend`; tsc baseline exact parity; double-build determinism) | MEDIUM | Follow `phase2-gate.sh` steps 4/5/7 exactly | Verification |
 | 11 | **Held-primary ship risk** (primary rollout may be held by the known Hetzner node outage) | LOW/MED | S5 entry condition (ruled §Rulings): render diff + `kubectl get nodes` (k3s-agent-x8) + rollback anchor; HOLD S5 on pre-flight fail, never force | Deploy/§Rulings |
@@ -1049,8 +1111,13 @@ discipline) — but prefer (A) and escalate if blocked.
 | 15 | **PG-unverified at S5** (036 never run against real PostgreSQL; PG-path tests skip — `phase2-gate.sh:39` never sets `TEST_DATABASE_URL`) | HIGH | R3 (phase3 A5 / `AC-SCH-3` / `AC-PG-1`): throwaway-PG smoke (036 up+down + strict-read) REQUIRED before S5; no reachable throwaway PG ⇒ HOLD S5 + escalate | Schema/Ship (D-5/Rollback) |
 | 16 | **Master key leaves a pod** (env-extraction routes materialize the master secret off-cluster) | CRITICAL | R4 (phase3 B2 in-pod decryption / REAL-6): key NEVER leaves any pod — in-pod decryption (backup/daoduc preferred; primary read-only only if the fence permits, else HOLD + escalate); no key extraction in ANY form, `printenv` included | Dev leg (D-11) |
 | 17 | **Anchor unverified** (S5 gated on an unverified/never-run revision) | HIGH | R5 (phase4 S5a / `AC-SHIP-1` / `FR-ANCHOR-1`): the anchor step (S5a; "S9" RETIRED) BEFORE S5; anchor = verified-running daoduc state; daoduc down/unhealthy or pool degraded ⇒ HOLD + escalate (external human action) | Ship/§Rulings |
-| 18 | **Role chunk missing on reasoning/tool-first streams** (firstChunk flips only in the content arm :884/:930-976; tool/thinking arms emit no role) | HIGH | GAP-1: second lane-guarded executor touch — initial-role emission in the thinking + tool_call arms; goldens reasoning-first + tool-first + non-vacuity RED | Backend adapter (D-3) |
+| 18 | **Role chunk missing on reasoning/tool-first streams** (firstChunk flips only in the content arm :884/:930-976; tool/thinking arms emit no role) | HIGH | Executor touch **#2 of FOUR** (T1.18c): initial-role emission in the thinking + tool_call arms, lane-guarded; goldens reasoning-first + tool-first + non-vacuity RED | Backend adapter (D-3) |
 | 19 | **Live-row drift** (`coding-free2` DISABLED on primary; `internal_model` may be `hy4-flash-free`, not ADDENDUM-2's `subq-savant-1.4-free`) | MEDIUM | W4: Leg B READS THE LIVE ROW first; `enabled=true` on the DEV copy only; discrepancies reported against ADDENDUM 2, never assumed away | Dev leg (D-4/D-11) |
+| 20 | **Typed in-stream error lost** (`fmt.Errorf` without `%w` at `race_executor.go:1184-1190` ⇒ `errors.As` fails ⇒ status 0 ⇒ neither advance-blocked nor rotation-eligible) | HIGH | Issue 5 = executor touch **#4 of FOUR**: preserve the typed `*ProviderError` (`%w` or typed pass-through) on the responses lane; `TestResponsesLane_InStream400_IsAdvanceBlocked` (`race_reason.go:179-230/:275-299`) | Backend adapter (D-9) |
+| 21 | **CC-lane usage leakage** (a shared-`providers.Usage` widening would re-emit CC upstreams' own `*_tokens_details` — the `opencodego_test.go:53/:75/:77` fixtures carry them today) | HIGH | Issue 4: responses-ONLY usage decode (dedicated carrier / opaque passthrough); shared CC decode/re-marshal (`openai.go:153-156` → `race_executor.go:738` → `handler.go:2121-2123`) untouched; CC-lane byte-identity fixture on those shapes; sweep DONE — pkg/decision has its own typed usage (converter.go:77-115), pkg/imggen has none | Backend adapter (D-6) |
+
+Regression scope for the FOUR lane-guarded touches (Issue 3): each touch ships a CC-lane byte-identity
+twin test; the four twins + the primary byte-identical pin are the regression boundary.
 
 Bonus (LOW): MiniMax gate interaction — `api_type=responses` only meaningful for OpenAI-compatible
 providers; factory refusal `minimax+responses` + skip the executor gate on `useResponses` + WARN at
@@ -1210,6 +1277,10 @@ as planned (no objection raised) — they are not rulings._
   forbids extracting the key from a pod in ANY form — INCLUDING a piped-stdin→child-env hand-off; what is
   piped is the **plaintext credential**, straight into the dev-store write (which encrypts with the dev
   instance's own key, or rests plaintext on the scratch DB).
+- **UNVERIFIED EXTERNALS — carried as verification items, not assumptions:**
+  - **PG fast-default** (`NOT NULL DEFAULT ''` catalog-only on PG≥11; no in-repo PG version pin) — verified by the **R3 throwaway-PG smoke (`AC-SCH-3`)** before S5.
+  - **Real upstream `*_tokens_details` population** — whether the opencode responses upstream actually populates `input_tokens_details`/`output_tokens_details` (and with what shapes) is dev-leg observable (D-11); the D-6 golden asserts mapped-when-present / absent-when-absent either way.
+  - **Exact Responses in-stream error shape** — the precise payload of `response.failed`/`error` (field names, nesting) is dev-leg observable; the D-9 mapping table's Message-fallback (raw body) keeps classification working regardless.
 - No builds/tests/git were run (contract); all citations are read-only worktree reads.
 
 ---
@@ -1242,7 +1313,7 @@ as planned (no objection raised) — they are not rulings._
   `config.go:55-80, 260, 266, 301, 359-360, 610-630`; `server.go:1067-1078, 1611-1622, 2027-2048,
   2941-2962, 2950-3130`; `store.go:1007-1029, 1115-1130, 1134-1155, 1199-1214, 1218-1239, 1346-1358
   (modelSelectColumns consts), 1416-1437, 1499-1520, 1549-1570, 1636/1784/1862 (dummy scans), 1674/1820,
-  2089-2094`; `querybuilder.go:94-100, 100-120 (PG upsert EXCLUDED set — the 19th SQL site), 121-125,
+  2089-2094`; `querybuilder.go:94-100, 100-120 (PG upsert EXCLUDED set-list — a distinct edit point inside the PG INSERT literal), 121-125,
   136-180, 194-284`; `migrate.go:98-108, 112-119, 203-224`; `normalizers/interface.go:1-17`;
   `translator/response.go:30-45`; `crypto/encryption.go:17-19,40-97` (env var `INTERNAL_ENCRYPTION_KEY` :17
   checked FIRST :52-56, key file `.encryption_key` :19 only as fallback :40-47, unset⇒plaintext :49-50);
