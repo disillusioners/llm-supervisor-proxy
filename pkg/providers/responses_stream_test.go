@@ -616,20 +616,42 @@ func TestResponsesStream_UnknownTypeSkipWarnOnce(t *testing.T) {
 // type — here chat-completions chunks, which decode cleanly into the event
 // struct with an EMPTY type. The stream must fail LOUDLY with the protocol
 // mismatch error instead of ending as a quiet empty stream.
+//
+// The second arm makes THIS test sensitive to a parser keyed on SSE event:
+// names: the frames carry Responses-looking event: lines, but the payloads
+// are not Responses events. The loud guard counts recognized PAYLOAD types,
+// so it must still fire.
 func TestResponsesStream_NothingRecognizedLoudError(t *testing.T) {
-	body := sseBody(
-		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`,
-		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hi"}}]}`,
-		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-		`data: [DONE]`,
-	)
-	events := collectStream(t, responsesStreamServer(t, body))
-	if len(events) != 1 || events[0].Type != "error" {
-		t.Fatalf("events = %s, want a single error event", summarizeEvents(events))
+	ccChunk := func(i int) string {
+		return `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hi"}}],"unused":` + strconv.Itoa(i) + `}`
 	}
-	msg := events[0].Error.Error()
-	if !strings.Contains(msg, "protocol mismatch") || !strings.Contains(msg, "dispatch must key on the JSON type field") {
-		t.Errorf("error = %q, want the loud protocol-mismatch message", msg)
+	cases := map[string]string{
+		"data-only chat-completions chunks": sseBody(
+			`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`,
+			ccChunk(1),
+			`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+		),
+		"responses-looking event: names on non-responses payloads": strings.Join([]string{
+			"event: response.created",
+			ccChunk(2),
+			"event: response.output_text.delta",
+			ccChunk(3),
+			"event: response.completed",
+			ccChunk(4),
+		}, "\n\n") + "\n\n",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			events := collectStream(t, responsesStreamServer(t, body))
+			if len(events) != 1 || events[0].Type != "error" {
+				t.Fatalf("events = %s, want a single error event", summarizeEvents(events))
+			}
+			msg := events[0].Error.Error()
+			if !strings.Contains(msg, "protocol mismatch") || !strings.Contains(msg, "dispatch must key on the JSON type field") {
+				t.Errorf("error = %q, want the loud protocol-mismatch message", msg)
+			}
+		})
 	}
 }
 
