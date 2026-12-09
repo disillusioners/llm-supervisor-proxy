@@ -1,0 +1,24 @@
+-- Migration 036: add the models.api_type column
+-- (responses-api-adapter commission / wi-ac82df5d).
+--
+-- api_type is the upstream WIRE PROTOCOL of the model's SECONDARY
+-- binding (the sibling of secondary_upstream_model, migration 021):
+--   ''                 = OpenAI /chat/completions (the default)
+--   'responses'        = OpenAI /v1/responses
+-- Absent / NULL / '' all mean chat_completions. It is a property of the
+-- secondary binding ONLY — the primary path never consults it.
+--
+-- ADDITIVE ONLY: one column, same house shape as 021 (TEXT NOT NULL
+-- DEFAULT ''). No backfill statement — every existing row reads '' and
+-- is therefore untouched. NOT NULL DEFAULT '' is a catalog-only fast
+-- default on PostgreSQL >= 11 (no table rewrite) — the live clusters run
+-- PG 17; the repo pins no PG version.
+--
+-- IF NOT EXISTS (the 003/005 on-models house form) makes the DDL
+-- IDEMPOTENT: the DDL and the schema_migrations record are separate
+-- non-transactional ExecContext calls (migrate.go runMigration), so a
+-- kill in that window leaves the column present but 036 unrecorded — a
+-- non-idempotent re-run would crash-loop the next boot on "duplicate
+-- column name".
+
+ALTER TABLE models ADD COLUMN IF NOT EXISTS api_type TEXT NOT NULL DEFAULT '';
