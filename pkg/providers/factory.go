@@ -165,6 +165,49 @@ func NewProvider(providerType, apiKey, baseURL string) (Provider, error) {
 	}
 }
 
+// NewProviderWithAPIType builds a provider for an upstream binding that
+// carries an api_type (the wire protocol of the secondary upstream binding).
+//
+// apiType "" or "chat_completions" (or anything else that is not
+// "responses"): the result is EXACTLY what NewProvider(providerType,
+// apiKey, baseURL) returns — the path every existing binding takes.
+//
+// apiType "responses": the base is built by the same NewProvider call
+// (single source of identity — an opencode-go binding keeps its
+// x-opencode-session / User-Agent attribution, defaults included) and is
+// wrapped in a ResponsesProvider that embeds it and speaks the Responses
+// API to the upstream.
+//
+// A responses binding is never silently served by a chat-completions
+// client: minimax is refused (its wire is chat-completions plus translator
+// mutations), and so is any provider whose base is not an
+// OpenAI-compatible provider.
+func NewProviderWithAPIType(providerType, apiKey, baseURL, apiType string) (Provider, error) {
+	base, err := NewProvider(providerType, apiKey, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if apiType != APITypeResponses {
+		return base, nil
+	}
+	return wrapResponsesProvider(base, providerType)
+}
+
+// wrapResponsesProvider overlays the Responses wire on a provider built by
+// NewProvider. It is the single place that decides whether a constructed
+// provider can carry the responses api_type, so the refusal is testable
+// independently of the factory switch.
+func wrapResponsesProvider(base Provider, providerType string) (Provider, error) {
+	if ProviderType(providerType) == ProviderMiniMax {
+		return nil, fmt.Errorf("provider %q does not support api_type %q", providerType, APITypeResponses)
+	}
+	openAIProvider, ok := base.(*OpenAIProvider)
+	if !ok || openAIProvider == nil {
+		return nil, fmt.Errorf("provider %q does not support api_type %q", providerType, APITypeResponses)
+	}
+	return &ResponsesProvider{OpenAIProvider: openAIProvider, providerType: providerType}, nil
+}
+
 // IsProviderSupported checks if a provider type is supported
 func IsProviderSupported(providerType string) bool {
 	switch ProviderType(providerType) {

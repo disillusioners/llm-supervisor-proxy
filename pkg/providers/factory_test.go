@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -152,5 +153,127 @@ func TestProviderError(t *testing.T) {
 
 	if !err.IsRetryable() {
 		t.Error("expected error to be retryable")
+	}
+}
+
+// =============================================================================
+// NewProviderWithAPIType (T1.15 / E1, commission wi-ac82df5d)
+// =============================================================================
+
+// TestNewProviderWithAPIType_ChatCompletionsReturnsBaseIdentity: every
+// non-responses api_type yields exactly what NewProvider returns — the
+// shared OpenAI provider, never the Responses wrapper.
+func TestNewProviderWithAPIType_ChatCompletionsReturnsBaseIdentity(t *testing.T) {
+	for _, providerType := range []string{"openai", "opencode-go", "zhipu", "deepseek", "openrouter"} {
+		for _, apiType := range []string{"", "chat_completions", "bogus"} {
+			provider, err := NewProviderWithAPIType(providerType, "k", "", apiType)
+			if err != nil {
+				t.Fatalf("%s/%q: unexpected error: %v", providerType, apiType, err)
+			}
+			if _, isResponses := provider.(*ResponsesProvider); isResponses {
+				t.Errorf("%s/%q: got a ResponsesProvider, want the base provider unchanged", providerType, apiType)
+			}
+			base, ok := provider.(*OpenAIProvider)
+			if !ok || base == nil {
+				t.Errorf("%s/%q: got %T, want *OpenAIProvider", providerType, apiType, provider)
+				continue
+			}
+			if base.Name() != "openai" {
+				t.Errorf("%s/%q: base Name() = %q", providerType, apiType, base.Name())
+			}
+		}
+	}
+}
+
+// TestNewProviderWithAPIType_ResponsesWrapsFlavouredBase: the responses
+// api_type wraps the provider NewProvider built for that identity — the
+// embedded base is the shared OpenAI provider carrying the identity's
+// defaults and flavour flags, and Name() is the real provider type.
+func TestNewProviderWithAPIType_ResponsesWrapsFlavouredBase(t *testing.T) {
+	for _, providerType := range []string{"openai", "opencode", "opencode-go", "lightllm", "openrouter"} {
+		provider, err := NewProviderWithAPIType(providerType, "k", "", APITypeResponses)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", providerType, err)
+		}
+		rp, ok := provider.(*ResponsesProvider)
+		if !ok {
+			t.Fatalf("%s: got %T, want *ResponsesProvider", providerType, provider)
+		}
+		if rp.OpenAIProvider == nil || rp.OpenAIProvider.apiKey != "k" {
+			t.Errorf("%s: embedded base not built from the factory arguments: %+v", providerType, rp.OpenAIProvider)
+		}
+		if rp.Name() != providerType {
+			t.Errorf("%s: Name() = %q, want the real provider type", providerType, rp.Name())
+		}
+	}
+	// Defaults are preserved by the base NewProvider call (opencode-go's
+	// locked default base URL, for instance).
+	provider, err := NewProviderWithAPIType(string(ProviderOpencodeGo), "k", "", APITypeResponses)
+	if err != nil {
+		t.Fatalf("opencode-go: %v", err)
+	}
+	if got := provider.(*ResponsesProvider).baseURL; got != OpenCodeGoDefaultBaseURL {
+		t.Errorf("baseURL = %q, want the opencode-go default %q", got, OpenCodeGoDefaultBaseURL)
+	}
+	// An explicit base URL is used verbatim (the /responses path is
+	// appended in-provider).
+	custom, err := NewProviderWithAPIType("openai", "k", "http://example.invalid/v1", APITypeResponses)
+	if err != nil {
+		t.Fatalf("custom: %v", err)
+	}
+	if got := custom.(*ResponsesProvider).baseURL; got != "http://example.invalid/v1" {
+		t.Errorf("baseURL = %q, want the explicit URL unchanged", got)
+	}
+}
+
+// TestNewProviderWithAPIType_MinimaxResponsesIsError: the narrow factory
+// backstop (S1) — the MiniMax wire is chat-completions with translator
+// mutations and is refused for the responses api_type by name.
+func TestNewProviderWithAPIType_MinimaxResponsesIsError(t *testing.T) {
+	_, err := NewProviderWithAPIType(string(ProviderMiniMax), "k", "", APITypeResponses)
+	if err == nil {
+		t.Fatal("minimax + responses must be refused")
+	}
+	if !strings.Contains(err.Error(), string(ProviderMiniMax)) || !strings.Contains(err.Error(), APITypeResponses) {
+		t.Errorf("error = %v, want it to name the provider and the api_type", err)
+	}
+}
+
+// TestNewProviderWithAPIType_NonOpenAIBaseIsError: a responses binding is
+// never served by a chat-completions client for a provider that is not an
+// OpenAI-compatible one — the wrapper refuses by name instead of panicking
+// or silently falling back.
+func TestNewProviderWithAPIType_NonOpenAIBaseIsError(t *testing.T) {
+	_, err := wrapResponsesProvider(stubProvider{}, "stub")
+	if err == nil {
+		t.Fatal("a non-OpenAI base must be refused for responses")
+	}
+	if !strings.Contains(err.Error(), "stub") || !strings.Contains(err.Error(), APITypeResponses) {
+		t.Errorf("error = %v, want it to name the provider and the api_type", err)
+	}
+
+	// A nil base is refused the same way (never a nil-deref panic).
+	if _, err := wrapResponsesProvider(nil, "nilbase"); err == nil {
+		t.Error("a nil base must be refused, not wrapped")
+	}
+}
+
+// TestNewProviderWithAPIType_UnbuildableProviderIsError: identities
+// NewProvider itself refuses stay refused (the base call is the single
+// source of identity) — never a Responses client for them either.
+func TestNewProviderWithAPIType_UnbuildableProviderIsError(t *testing.T) {
+	for _, providerType := range []string{"anthropic", "gemini", "typesafe", string(ProviderNineRouter), "not-a-provider"} {
+		if _, err := NewProviderWithAPIType(providerType, "k", "", APITypeResponses); err == nil {
+			t.Errorf("%s + responses: want an error", providerType)
+		}
+	}
+}
+
+// TestResponsesAPITypeTokenMatchesModels pins the one literal that exists
+// in two packages by design (pkg/providers stays self-contained and does
+// not import pkg/models): the api_type token is the same string.
+func TestResponsesAPITypeTokenMatchesModels(t *testing.T) {
+	if APITypeResponses != "responses" {
+		t.Errorf("APITypeResponses = %q, want responses (models.APITypeResponses)", APITypeResponses)
 	}
 }

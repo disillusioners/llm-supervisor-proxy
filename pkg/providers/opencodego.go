@@ -57,7 +57,10 @@ import (
 // construction site; kind-checked internally) and stamped in
 // OpenAIProvider.setHeaders — the single header-stamping site, so the
 // real internal path, the ultimate-model internal path, and the UI
-// test-connection path all inherit it with no per-path wiring.
+// test-connection path all inherit it with no per-path wiring. The attach
+// helper reaches the provider through a capability interface, so a
+// provider that EMBEDS an *OpenAIProvider (the Responses wire adapter,
+// responses.go) keeps its attribution on that wire too.
 //
 // Nothing else changes for any other provider: the flavour flags are set
 // ONLY by the factory's ProviderOpencodeGo / ProviderOpencode cases, and
@@ -260,21 +263,21 @@ func OpenCodeGoSessionSeed(conversationKey, modelID, credentialID string) string
 //
 // Derivation formula (deterministic, no storage):
 //
-//	H        = SHA256("opencode-go-session/v1|" + seed)
-//	hexSlot  = lowercase hex(H[0:6])                       → 12 chars
-//	b62Slot  = base62(BigEndian(H[6:16])) left-padded '0'  → 14 chars
-//	session  = "ses_" + hexSlot + b62Slot                  → 30 chars
+//		H        = SHA256("opencode-go-session/v1|" + seed)
+//		hexSlot  = lowercase hex(H[0:6])                       → 12 chars
+//		b62Slot  = base62(BigEndian(H[6:16])) left-padded '0'  → 14 chars
+//		session  = "ses_" + hexSlot + b62Slot                  → 30 chars
 //
-//   - Same conversation ⇒ identical seed ⇒ identical id (pure function).
-//   - Different conversations ⇒ different SHA256 preimages ⇒ different
-//     ids with collision probability ~2^-80 per pair on the base62 slot
-//     (and 2^-48 on the hex slot — the pair jointly identity-bound).
-//   - The vendor client's hex slot encodes timestamp*0x1000+counter
-//     bit-inverted (newest-sorts-first). That semantics is NOT validated
-//     server-side (research report §c/§i: foreign session ids accepted),
-//     and content-derived ids have no time order to sort — so we fill
-//     the slot from the hash verbatim and keep the SHAPE (12 hex +
-//     14 base62), the maximally compatible choice per the report.
+//	  - Same conversation ⇒ identical seed ⇒ identical id (pure function).
+//	  - Different conversations ⇒ different SHA256 preimages ⇒ different
+//	    ids with collision probability ~2^-80 per pair on the base62 slot
+//	    (and 2^-48 on the hex slot — the pair jointly identity-bound).
+//	  - The vendor client's hex slot encodes timestamp*0x1000+counter
+//	    bit-inverted (newest-sorts-first). That semantics is NOT validated
+//	    server-side (research report §c/§i: foreign session ids accepted),
+//	    and content-derived ids have no time order to sort — so we fill
+//	    the slot from the hash verbatim and keep the SHAPE (12 hex +
+//	    14 base62), the maximally compatible choice per the report.
 func DeriveOpenCodeGoSessionID(seed string) string {
 	sum := sha256.Sum256([]byte(openCodeGoSessionDomain + "|" + seed))
 	hexSlot := hex.EncodeToString(sum[:openCodeGoHexLen/2])
@@ -305,15 +308,26 @@ func encodeBase62Padded(n *big.Int, width int) string {
 	return string(out)
 }
 
+// openCodeAttributionAttacher is the capability interface through which
+// attribution reaches a provider. *OpenAIProvider implements it with the
+// flavour dispatch over its private factory-set flags; *ResponsesProvider
+// satisfies it by delegating to its embedded base (capability widening,
+// B2 — a concrete *OpenAIProvider assertion would skip an embedding
+// provider and silently drop the x-opencode-session / User-Agent headers
+// on the Responses wire).
+type openCodeAttributionAttacher interface {
+	attachOpenCodeAttribution(conversationKey, modelID, credentialID string)
+}
+
 // AttachOpenCodeGoAttribution derives and attaches provider-native
 // attribution onto providerClient for the OpenCode provider family.
 //
 // Call-shape contract: invoke UNCONDITIONALLY at every provider
 // construction site that has the conversation context in scope. It is a
 // kind-checked no-op unless providerClient is an OpenCode-flavoured
-// OpenAIProvider (factory-set flag), so all other providers are never
-// touched — OpenCode attribution is stamped "for OpenCode upstream
-// requests ONLY".
+// OpenAIProvider (factory-set flag) or a provider embedding one, so all
+// other providers are never touched — OpenCode attribution is stamped
+// "for OpenCode upstream requests ONLY".
 //
 // Flavour dispatch:
 //
@@ -331,21 +345,29 @@ func encodeBase62Padded(n *big.Int, width int) string {
 // stability (the four construction sites invoke it by this name); it now
 // covers the whole OpenCode family.
 func AttachOpenCodeGoAttribution(providerClient Provider, conversationKey, modelID, credentialID string) {
-	op, ok := providerClient.(*OpenAIProvider)
+	attacher, ok := providerClient.(openCodeAttributionAttacher)
 	if !ok {
 		return
 	}
+	attacher.attachOpenCodeAttribution(conversationKey, modelID, credentialID)
+}
+
+// attachOpenCodeAttribution is the flavour dispatch on the base provider.
+// Kind-checked: neither flag set (plain OpenAI and every other provider
+// identity) ⇒ nothing is attached, exactly as before the capability
+// widening.
+func (p *OpenAIProvider) attachOpenCodeAttribution(conversationKey, modelID, credentialID string) {
 	switch {
-	case op.openCodeGo:
-		op.SetSessionAttribution(SessionAttribution{
+	case p.openCodeGo:
+		p.SetSessionAttribution(SessionAttribution{
 			SessionID: DeriveOpenCodeGoSessionID(OpenCodeGoSessionSeed(conversationKey, modelID, credentialID)),
 			UserAgent: ResolveOpenCodeGoUserAgent(),
 		})
-	case op.openCodeZen:
+	case p.openCodeZen:
 		// Zen: UA-only. conversationKey / modelID / credentialID are
 		// intentionally unused (no session derivation) — the provider
 		// UA is conversation-independent.
-		op.SetSessionAttribution(SessionAttribution{
+		p.SetSessionAttribution(SessionAttribution{
 			UserAgent: ResolveOpenCodeUserAgent(),
 		})
 	}

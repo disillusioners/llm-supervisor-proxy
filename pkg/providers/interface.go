@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -167,6 +168,101 @@ type ChatCompletionResponse struct {
 	Model   string   `json:"model"`
 	Choices []Choice `json:"choices"`
 	Usage   Usage    `json:"usage"`
+
+	// UsageDetails carries the chat-completions-keyed token breakdowns
+	// (prompt_tokens_details.cached_tokens /
+	// completion_tokens_details.reasoning_tokens) that the Responses
+	// wire adapter maps from the upstream usage object (T1.14a, ruling
+	// R1). It is the RESPONSES-SCOPED carrier: tagged json:"-" so the
+	// default encoder never emits it and — more importantly — the
+	// shared chat-completions decode can never hydrate it (Issue 4). A
+	// nil value (every non-responses lane, by construction) marshals to
+	// exactly the pre-widening bytes; MarshalJSON below splices the
+	// breakdowns into the usage object only when it is non-nil.
+	//
+	// On the streaming wire the done StreamEvent's Response carries it
+	// so the executor can render the breakdowns on the terminal usage
+	// chunk (Stage B touch #3). Usage itself still rides the terminal
+	// chunk only — never a per-delta event.
+	UsageDetails *UsageDetails `json:"-"`
+}
+
+// PromptTokensDetails is the chat-completions prompt-token breakdown. It
+// mirrors the object OpenAI's own chat-completions API emits under
+// usage.prompt_tokens_details.
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
+// CompletionTokensDetails is the chat-completions completion-token
+// breakdown. It mirrors the object OpenAI's own chat-completions API
+// emits under usage.completion_tokens_details.
+type CompletionTokensDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
+}
+
+// UsageDetails is the Responses-scoped token-usage breakdown carrier
+// (T1.14a). Each sub-object is nil unless the upstream usage object
+// carried the corresponding detail, so "mapped when present /
+// byte-identical when absent" is expressed structurally: a nil
+// UsageDetails or a nil sub-object simply never reaches the wire.
+type UsageDetails struct {
+	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+}
+
+// chatCompletionResponseAlias is ChatCompletionResponse without its
+// methods. Converting to it yields the DEFAULT encoder output for the
+// response (UsageDetails is json:"-" and is skipped), which is exactly
+// the pre-widening wire shape.
+type chatCompletionResponseAlias ChatCompletionResponse
+
+// chatCompletionResponseWithUsageDetails is the wire shape used ONLY when
+// UsageDetails is non-nil: identical to ChatCompletionResponse except the
+// usage object embeds the three shared counters and appends the breakdowns
+// after them, in CC key form.
+type chatCompletionResponseWithUsageDetails struct {
+	ID      string           `json:"id"`
+	Object  string           `json:"object"`
+	Created int64            `json:"created"`
+	Model   string           `json:"model"`
+	Choices []Choice         `json:"choices"`
+	Usage   usageWithDetails `json:"usage"`
+}
+
+// usageWithDetails is the usage object with the breakdowns appended. The
+// embedded Usage keeps the three counters first and in their existing
+// order, so a reader of the flat keys sees exactly the old object.
+type usageWithDetails struct {
+	Usage
+	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+}
+
+// MarshalJSON emits the chat-completions response wire shape.
+//
+// Contract (T1.14a / Issue 4, pinned by TestChatCompletionResponse_*
+// in responses_usage_test.go): when UsageDetails is nil the output is
+// byte-identical to the default struct encoding — the path every
+// chat-completions lane takes, since only the Responses wire adapter ever
+// sets UsageDetails. When it is non-nil the output is the same object with
+// the breakdowns nested inside usage.
+func (r ChatCompletionResponse) MarshalJSON() ([]byte, error) {
+	if r.UsageDetails == nil {
+		return json.Marshal(chatCompletionResponseAlias(r))
+	}
+	return json.Marshal(chatCompletionResponseWithUsageDetails{
+		ID:      r.ID,
+		Object:  r.Object,
+		Created: r.Created,
+		Model:   r.Model,
+		Choices: r.Choices,
+		Usage: usageWithDetails{
+			Usage:                   r.Usage,
+			PromptTokensDetails:     r.UsageDetails.PromptTokensDetails,
+			CompletionTokensDetails: r.UsageDetails.CompletionTokensDetails,
+		},
+	})
 }
 
 // Choice represents a completion choice
@@ -178,6 +274,16 @@ type Choice struct {
 }
 
 // Usage represents token usage statistics
+//
+// This shared three-int shape is deliberately NOT widened with the
+// token-detail breakdowns (cached / reasoning tokens). The chat-completions
+// decode/re-marshal path (openai.go ChatCompletion decode, then
+// json.Marshal(resp) in the race executor) must keep re-emitting exactly
+// its pre-existing bytes for CC upstreams that already send
+// prompt_tokens_details / completion_tokens_details: a shared widening
+// would hydrate those on the CC lane and change bytes for traffic that
+// never opted in. The breakdowns live on the Responses-scoped carrier
+// ChatCompletionResponse.UsageDetails instead (T1.14a, ruling R1).
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
