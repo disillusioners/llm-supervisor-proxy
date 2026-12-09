@@ -206,9 +206,11 @@ at the `ProtocolAdapter` layer, or a hybrid?
   (minimax/9router/anthropic/gemini/typesafe). Do NOT add a general provider allowlist at validation.
 - **Seam (one call, N-seam):** add `newProviderClientWithAPIType` next to `newProviderClient`
   (race_executor.go:45); its empty-`apiType` path routes through the `newProviderClient` VAR (not
-  `providers.NewProvider`) so existing test stubs keep applying on the shared call site. `apiType` is
-  hoisted out of the secondary-block scope to survive to the `:613-617` call; call it there once with
-  the api_type read at `:541-545`. Keep `pkg/providers` self-contained (mirror entry types locally; no
+  `providers.NewProvider`) so existing test stubs keep applying on the shared call site. **NFR-3 — the
+  read is HOISTED, not "at the construction seam":** `api_type` is READ in the secondary branch
+  (`race_executor.go:536-563` — `directGetModel` `:540`, the read beside the `:545` swap) and the VALUE
+  is carried to the construction call (`:614`); the construction seam receives an already-read value.
+  Keep `pkg/providers` self-contained (mirror entry types locally; no
   translator type imports).
 
 ### Consequences & risks
@@ -418,7 +420,9 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
   (omitempty). The dedicated pre-finish chunk only appears when encrypted details exist (responses lane).
 - Streaming encrypted continuity is delivered via the additive `delta.reasoning_details` emission — no
   relay change, no new `StreamEvent` field (D2 pin intact).
-- **Executor touch count (Issue 3 — final):** **FOUR lane-guarded touches** on the responses lane, each
+- **Executor touch count (Issue 3 — final):** **FOUR lane-guarded touches** on the responses lane — all
+  **STREAM-RENDERER-SCOPED (FR-TOUCH-1): every touch lives inside `handleInternalStream`**
+  (race_executor.go:863-1196), each
   with a CC-lane byte-identity twin test: (1) the done-arm `delta.reasoning_details` chunk (above);
   (2) the initial-role emission in the thinking + tool_call arms (T1.18c, 2b above); (3) the terminal
   usage-details carrier — the hand-built `map[string]int` at `race_executor.go:1133-1137` must carry the
@@ -567,9 +571,11 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   silently dropped (the struct doc :40-46 even documents this).
 - **21→22 lock-step — the authoritative site enumeration (B9 + Approver round-4 Issue 2; reconciled to
   the phases worker's verified table in `phase1-plan.md` §B `:57-67`).** Counting method (stated):
-  `grep -n "FROM models\|INTO models\|UPDATE models SET"` over non-test files → 22 starts; exclude 2
-  DELETE literals, 2 group-claim 2-column SELECTs, and the 2 `modelSelectQuery` composer strings ⇒
-  **18 distinct SQL string literals**. `TestStore_ColumnSiteCount` is an **AST walk** pinning
+  `grep -n "FROM models\|INTO models\|UPDATE models SET"` over non-test files → 22 grep-visible starts;
+  − 6 exclusions (2 DELETE literals, 2 group-claim 2-column SELECTs, the 2 `modelSelectQuery` composer
+  strings) = **16 grep-visible**; **+ 2 strict-read consts** (`modelSelectColumnsPG/SQLite` — pure
+  column-list strings with no `FROM models`/`INTO models`/`UPDATE models SET` text, so INVISIBLE to that
+  grep) = **18 distinct SQL string literals**. `TestStore_ColumnSiteCount` is an **AST walk** pinning
   **count == 18**, every literal contains `api_type`, and literal **#15** (the PG INSERT,
   `querybuilder.go:94`) contains `api_type = EXCLUDED.api_type`. Breakdown: **14 SELECT** (8 querybuilder
   + 4 store inline + 2 strict-read consts) **+ 4 write** (INSERT PG, INSERT SQLite, UPDATE PG, UPDATE
@@ -632,8 +638,12 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   and the brief's literal wording; the FE radio group binds directly to an `api_type` form control with
   no mapping layer.
 - Migration **036** in BOTH dialects — **PG idempotent (B10):** `ALTER TABLE models ADD COLUMN IF NOT
-  EXISTS api_type TEXT NOT NULL DEFAULT '';` (002/003/005/007 house form) because DDL and
-  `recordMigration` are separate NON-transactional `ExecContext` calls (`migrate.go:145`, then `:170`) —
+  EXISTS api_type TEXT NOT NULL DEFAULT '';` — **precedent VERIFIED (round 4, re-checked): `003`
+  (`003_add_internal_fields.up.sql:2-7`, `models`) and `005` (`005_add_credentials.up.sql:10`) are the
+  on-models precedents; `002` (`configs`), `006` (`configs`), `020`/`022`/`023`/`034` (`auth_tokens`)
+  also use the form; `007_add_tool_repair.up.sql:3` LACKS it (plain `ADD COLUMN`) and is NOT a
+  precedent** — because DDL and
+  `recordMigration` are separate NON-transactional `ExecContext` calls (`migrate.go:144`, then `:167`) —
   a kill in that window leaves the column present but 036 unrecorded, so the next boot re-runs and dies
   on `duplicate column name`. SQLite has no `IF NOT EXISTS` for `ADD COLUMN` — keep the 021 plain form and
   note the residual window as DEV-ONLY. Down file = `ALTER TABLE models DROP COLUMN api_type;` plus the
@@ -657,7 +667,10 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   - **READ/SERVE — defensive:** absent/null/empty ⇒ `chat_completions` (NO rewrite on read — the stored
     value flows through untouched); an unknown PERSISTED value (legacy/hand-inserted row) ⇒
   **`chat_completions` + server-log WARN** — never crash a read, never serve a garbage protocol. This is
-    the `NormalizeAPIType` helper's ONLY surface (B-1, read/serve path). **Test:
+    the `NormalizeAPIType` helper's ONLY surface (B-1): it applies on the **EXECUTOR read path**
+    (`directGetModel` → the secondary branch, race_executor.go:536-563) — the **admin GET stays RAW by
+    design** (returns the stored value verbatim; it does NOT normalize — AC-VAL-1 read-side surface is
+    the serve path, not the admin API). **Test:
     `TestNormalizeAPIType_UnknownValueToChatCompletionsWithWarn`** (asserts the normalized value + the
     WARN on the read path). Both tests live; each pinned to ITS surface — the write test does not assert
     read behaviour and vice versa.
@@ -733,7 +746,9 @@ RE-EMIT them on the CC lane, changing bytes for traffic that never opted in. So 
 holds on the CC lane **BY CONSTRUCTION** (the CC decode path never sees the fields), not by omitempty on
 a shared struct:
 - **Responses-specific decode (Issue 4):** a dedicated responses usage carrier (a `ResponsesUsage` struct
-  with the detail sub-objects) OR opaque passthrough of the terminal usage object — the
+  with the detail sub-objects) OR opaque passthrough of the terminal usage object — **the detail fields
+  live on a RESPONSES-SCOPED decode type, NOT the shared `providers.Usage` — so the shared CC
+  decode/re-marshal never hydrates them** (the zero-leakage fixture below pins that outcome). The
   ResponsesProvider decodes `input_tokens_details.cached_tokens` / `output_tokens_details.reasoning_tokens`
   into THAT carrier only; the 3 ints stay the source of truth for meter/store/final-chunk
   (`TokenUsage`/`store.Usage` — the additive detail fields are client-facing only, never persisted in v1).
@@ -954,7 +969,7 @@ How do Responses stream events map to the internal `StreamEvent`/CC delta shapes
 | `response.output_item.done` (`type:"message"`) | **IGNORE** ◆ |
 | `response.output_item.done` (`type:"function_call"`) | assembly source for the done-response `Message.ToolCalls` (openai.go:424-453). Defensive (S9): a never-streamed name ⇒ emit a late `{index,id,function:{name}}` delta |
 | `response.output_item.done` (`type:"reasoning"`) | capture `encrypted_content`+`id` into `Response.Choices[0].Message.ReasoningDetails` (entry `type:"reasoning.encrypted"`); surfaced to the client as a dedicated `delta.reasoning_details` CC chunk immediately before the finish chunk (D-3), then replayed as a `reasoning` input item on the next turn. **NO summary re-emit.** |
-| `response.completed` | `StreamEvent{Type:"done", Response}` carrying usage (input/output/total → 3 ints; breakdowns → D-6 touch #3 carrier), `finish_reason` per **FR-S7 precedence: `"tool_calls"` if ANY tool call streamed, else `"length"` if incomplete due to max_output_tokens, else `"stop"`**; **return immediately** (terminal latch, S7) ◆ |
+| `response.completed` | `StreamEvent{Type:"done", Response}` carrying usage (input/output/total → 3 ints; breakdowns → D-6 touch #3 carrier). **Finish-reason precedence (FR-S7, the brief's literal order, one sentence): `tool_calls` (any `function_call` in the output) takes precedence over `length` (incomplete due to `max_output_tokens`), which takes precedence over `stop`.** **Return immediately** (terminal latch, S7) ◆ |
 | `response.incomplete` (max_output_tokens) | done with `finish_reason` = "length" (semantic success) |
 | `response.failed` / `response.error` | `StreamEvent{Type:"error", Error: ProviderError}` (D-9) |
 | `response.cancelled` | **error event** ◆ — must NOT map to done/stop |
@@ -1017,7 +1032,10 @@ configured (encryption.go:49-50). NEVER the real `~/.config` DB, NEVER the live 
   INSIDE the pod (read-only against the pod's own DATABASE_URL) to decrypt the `coding-free2` credential
   row in-process; the plaintext is piped via a **no-echo stdin hand-off DIRECTLY into the dev-store
   write** (pod → `kubectl exec` pipe → dev-host writer reading stdin that performs the dev INSERT /
-  POST /fe/api/credentials) — never a file, never a log, never a transcript. **NO key extraction
+  POST /fe/api/credentials) — never a file, never a log, never a transcript. **The in-pod helper is
+  STRICTLY READ-ONLY on the daoduc DB: no `InitializeAll`, no `RunMigrations` — booting via
+  `InitializeAll` would run migration 036 against the LIVE daoduc DB before the S5a anchor; read-only
+  store access/queries only** (phase3-plan.md §B2 states the same). **NO key extraction
   anywhere**: there is NO `kubectl exec … printenv INTERNAL_ENCRYPTION_KEY` step, the master key is never
   read out of any pod, never written to any file, never echoed anywhere.
 - **Fallback if the row is missing/differs on backup:** primary is the only source ⇒ **read-only in-pod
@@ -1148,10 +1166,22 @@ POST/PUT (S1); document, never attach responses to MiniMax.
   VERIFIED-RUNNING daoduc state, not an unverified/never-run revision. If daoduc is down/unhealthy or the
   node pool is degraded at pre-flight ⇒ HOLD S5 and escalate (node recovery is an external human action —
   `never_auto_ask_back`).
-- **S6 scope (W11) — the responses path is NOT exercised on daoduc:** S6 = quick-probe + `/healthz` +
-  `/fe/api/version` + bundle hash (+ a free-tier model call ONLY if it involves no live-store write). A
-  live `api_type` flip on daoduc would be a live-store CONFIG mutation = `never_auto_ask_back` — never
-  part of S6.
+- **S6 scope (W11) — TWO probe tracks (Leader ruling; the single-track version probed edge URLs the
+  chart does not route):** `/healthz` is on NEITHER ingress (`ingress-public.yaml:46-55` routes
+  `/oauth2` + `/v1`; `ingress-protected.yaml:41-56` routes `/` Exact + `/ui` + `/fe/api`) — an edge
+  `llm.daoduc.org/healthz` would 404 in every mode and read as deploy failure, inviting an unnecessary
+  `helm rollback` (a second Recreate outage window). The tracks:
+  - **(1) Edge track:** `GET https://llm.daoduc.org/v1/models` → **200** (`/v1` IS routed by
+    `ingress-public.yaml`; `/v1/models` is PUBLIC BY DESIGN — unauth 200 expected, not a leak).
+  - **(2) Pod-direct track** (`kubectl port-forward` pod/<pod> 14330:4321, then localhost):
+    `/healthz` → **200**; `/fe/api/version` → **the new version string**; `/ui` index → **the new
+    `index-<hash>.js` bundle hash**. Pod-direct sidesteps the OAuth-gating question entirely — do NOT
+    claim `/fe/api/version` is edge-gated (unconfirmed; the daoduc edge proxy is parked per the
+    2026-12-07 operating record).
+  - The responses path is NOT exercised on daoduc; a free-tier model call is allowed ONLY if it involves
+    **no live-store CONFIG-row write** (models/credentials/tokens rows — the fence is CONFIG-row writes,
+    not "no live-store write" broadly). A live `api_type` flip on daoduc would be a live-store CONFIG-row
+    mutation = `never_auto_ask_back` — never part of S6.
 - **Schema**: `ADD COLUMN api_type … TEXT NOT NULL DEFAULT ''` is purely additive ⇒ **image-only
   rollback**; the down file is a MANUAL operator artifact (`DELETE FROM schema_migrations WHERE
   version='036'` between down/up — the operator note S10). No data rewrite; every legacy row reads `''` ⇒
