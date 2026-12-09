@@ -121,6 +121,7 @@ Run from `pkg/ui/frontend` (`npx vitest run src/components/config/__tests__/...`
 - `package.json` diff empty (no `user-event` — arrow-key automation stays manual, B14).
 - All behavioural tests pass: default / persist / legacy / **ImgGen-side lane-scope (S16)** / downgrade (N11); reusable-component test passes with **structural** keyboard assertions (B14).
 - Control placed exactly between `ModelForm.tsx:699` and `:701`, purple-themed, data-testids present, **always-rendered, no hide, no disable**.
+- **`pkg/ui/static` committed with the new `index-<hash>.js` (T2.11)** — the bundle is tracked + go-embed'd; the hash recorded for the phase4 S6 verification.
 
 ---
 

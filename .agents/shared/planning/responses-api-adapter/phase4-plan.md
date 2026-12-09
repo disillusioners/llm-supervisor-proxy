@@ -42,7 +42,7 @@ Promote the verified feature through the release topology and deploy **only to t
 1. **`internalOAuth2.enabled=true` confirmed** on daoduc (the Recreate rendering depends on it);
 2. **`helm template` render diff** — ONLY the image differs (no accidental value drift);
 3. **`kubectl get nodes` healthy** — the k3s-agent-x8 Hetzner node outage (recorded at the v210 milestone) must be resolved; with `replicaCount: 1` + Recreate there is NOWHERE to schedule on a degraded pool;
-4. **Rollback anchor = the VERIFIED-RUNNING daoduc state** (S9 recorded BEFORE S5 — R5; an unverified/never-run revision is NOT an anchor);
+4. **Rollback anchor = the VERIFIED-RUNNING daoduc state** (**S5a** recorded BEFORE S5 — R5; an unverified/never-run revision is NOT an anchor);
 5. **PG dialect smoke GREEN** (R3 — phase3 A5: throwaway PG ran migrations 036 up+down + strict-read smoke; NEVER `ensemble_dev`, never any live DB).
 
 **If the pre-flight fails: HOLD S5 and report — never force a rollout on a degraded pool under `Recreate`. A degraded node pool or an unreachable throwaway PG escalates to the Emperor** (node recovery = external human action, `never_auto_ask_back`).

@@ -99,6 +99,11 @@ secondary-only sufficient for this commission?
 > speak `/v1/responses`, that requires a new column and a single read at `race_executor.go:606-611` —
 > a one-line follow-up, not a redesign."
 
+_W12 supersession annotation (round 3): "one-line follow-up" is true ONLY of the FE insertion; the
+sentence should not imply the backend side is one line — a Primary flag needs new-column backend plumbing
+(full 14-SELECT-literal lock-step + DTO + FE payload enumerations). Both await the Emperor (see
+Rollback/§Rulings, "Primary follow-up — stated honestly")._
+
 ### Consequences & risks
 - The Responses adapter is reachable **only** when the secondary hedge fires (idle timeout). This is
   the honest v1 scope; D-4 explains how the dev leg exercises it deterministically.
@@ -939,8 +944,10 @@ bounding, the tool-support caveat, and separate reporting?
 ### Recommendation
 **Isolated dev store (mechanism):** start the dev proxy with
 `DATABASE_URL=sqlite:/tmp/<session>/dev-config.db`, `HOME=$(mktemp -d)`, an explicit `PORT` (never
-9797), and the SAME `INTERNAL_ENCRYPTION_KEY` as the source (delivered per the R4 in-pod decryption path
-below). NEVER the real `~/.config` DB, NEVER the live `DATABASE_URL`.
+9797). **The dev proxy needs NO source key** (RF-1): the piped **plaintext** credential is written
+through the dev-store surface (`POST /fe/api/credentials` or the store package against the dev DB), which
+encrypts with the dev instance's OWN key — or rests plaintext-at-rest on the scratch DB if no dev key is
+configured (encryption.go:49-50). NEVER the real `~/.config` DB, NEVER the live `DATABASE_URL`.
 
 **Credential copy (mechanism — RULED R4: the master key NEVER leaves any pod):**
 - **PREFERRED PATH — in-pod decryption on the BACKUP (daoduc) pod.** The daoduc pod mirrors the primary's
@@ -1039,9 +1046,9 @@ discipline) — but prefer (A) and escalate if blocked.
 | 12 | **Credential-hygiene** on the real leg (live credential → transcript) | CRITICAL | R4: master key NEVER leaves any pod — in-pod decryption on the backup (daoduc) pod via the store package, plaintext piped no-echo DIRECTLY into the dev-store write; no plaintext materialization; sha256 prefix + length only if observed | Dev leg (D-11) |
 | 13 | **Leg-B false parity** (a DNS/connect failure misread as "upstream lacks /responses") | HIGH | B1.5 baseURL-reachability pre-check before the probe; third arm = transport problem (fix/re-probe), NEVER parity (B12) | Dev leg (D-11) |
 | 14 | **D-3 done-arm nil-panic** (degenerate usage-only done has nil `Choices`) | HIGH | Nil-guard `Response/Choices/Message` before reading `ReasoningDetails` (B6) | Backend adapter (D-3) |
-| 15 | **PG-unverified at S5** (036 never run against real PostgreSQL; PG-path tests skip — `phase2-gate.sh:39` never sets `TEST_DATABASE_URL`) | HIGH | R3: throwaway-PG smoke (036 up+down + strict-read) REQUIRED before S5; no reachable throwaway PG ⇒ HOLD S5 + escalate | Schema/Ship (D-5/Rollback) |
-| 16 | **Master key leaves a pod** (env-extraction routes materialize the master secret off-cluster) | CRITICAL | R4: key NEVER leaves any pod — in-pod decryption (backup/daoduc preferred; primary read-only only if the fence permits, else HOLD + escalate); no `printenv` extraction anywhere | Dev leg (D-11) |
-| 17 | **Anchor unverified** (S5 gated on an unverified/never-run revision) | HIGH | R5: S9 BEFORE S5; anchor = verified-running daoduc state; daoduc down/unhealthy or pool degraded ⇒ HOLD + escalate (external human action) | Ship/§Rulings |
+| 15 | **PG-unverified at S5** (036 never run against real PostgreSQL; PG-path tests skip — `phase2-gate.sh:39` never sets `TEST_DATABASE_URL`) | HIGH | R3 (phase3 A5 / `AC-SCH-3` / `AC-PG-1`): throwaway-PG smoke (036 up+down + strict-read) REQUIRED before S5; no reachable throwaway PG ⇒ HOLD S5 + escalate | Schema/Ship (D-5/Rollback) |
+| 16 | **Master key leaves a pod** (env-extraction routes materialize the master secret off-cluster) | CRITICAL | R4 (phase3 B2 in-pod decryption / REAL-6): key NEVER leaves any pod — in-pod decryption (backup/daoduc preferred; primary read-only only if the fence permits, else HOLD + escalate); no key extraction in ANY form, `printenv` included | Dev leg (D-11) |
+| 17 | **Anchor unverified** (S5 gated on an unverified/never-run revision) | HIGH | R5 (phase4 S5a / `AC-SHIP-1` / `FR-ANCHOR-1`): the anchor step (S5a; "S9" RETIRED) BEFORE S5; anchor = verified-running daoduc state; daoduc down/unhealthy or pool degraded ⇒ HOLD + escalate (external human action) | Ship/§Rulings |
 | 18 | **Role chunk missing on reasoning/tool-first streams** (firstChunk flips only in the content arm :884/:930-976; tool/thinking arms emit no role) | HIGH | GAP-1: second lane-guarded executor touch — initial-role emission in the thinking + tool_call arms; goldens reasoning-first + tool-first + non-vacuity RED | Backend adapter (D-3) |
 | 19 | **Live-row drift** (`coding-free2` DISABLED on primary; `internal_model` may be `hy4-flash-free`, not ADDENDUM-2's `subq-savant-1.4-free`) | MEDIUM | W4: Leg B READS THE LIVE ROW first; `enabled=true` on the DEV copy only; discrepancies reported against ADDENDUM 2, never assumed away | Dev leg (D-4/D-11) |
 
@@ -1069,11 +1076,12 @@ POST/PUT (S1); document, never attach responses to MiniMax.
   `helm template` render diff (ONLY image differs) + `kubectl get nodes` (k3s-agent-x8 health) + rollback
   anchor confirmed. If pre-flight fails, HOLD S5 and report — never force a rollout on a degraded pool
   under `Recreate`.
-- **Rollback anchor ORDER (R5 — RULED): S9 (record the anchor) runs BEFORE S5** — the anchor is the
+- **Rollback anchor ORDER (R5 — RULED; W10): the anchor step (canonically **S5a**; "S9" is RETIRED) runs
+  BEFORE S5** — the anchor is the
   VERIFIED-RUNNING daoduc state, not an unverified/never-run revision. If daoduc is down/unhealthy or the
   node pool is degraded at pre-flight ⇒ HOLD S5 and escalate (node recovery is an external human action —
   `never_auto_ask_back`).
-- **S6 scope (W10) — the responses path is NOT exercised on daoduc:** S6 = quick-probe + `/healthz` +
+- **S6 scope (W11) — the responses path is NOT exercised on daoduc:** S6 = quick-probe + `/healthz` +
   `/fe/api/version` + bundle hash (+ a free-tier model call ONLY if it involves no live-store write). A
   live `api_type` flip on daoduc would be a live-store CONFIG mutation = `never_auto_ask_back` — never
   part of S6.
@@ -1089,7 +1097,7 @@ POST/PUT (S1); document, never attach responses to MiniMax.
   from the explicit old column lists + that runner behaviour, NOT from `coalesce`** (coalesce is house
   style; it is not what makes rollback safe). Latent DEV-ONLY caveat: SQLite `INSERT OR REPLACE`
   (`querybuilder.go:121`) would reset `api_type`; PG `ON CONFLICT DO UPDATE` preserves it.
-- **Primary follow-up — stated honestly (W11/W12):** the FE insertion for a Primary flag is one line
+- **Primary follow-up — stated honestly (W12):** the FE insertion for a Primary flag is one line
   (`ApiTypeRadioGroup` after Upstream Model Name), but a Primary flag needs BACKEND plumbing — a new
   column ⇒ the FULL lock-step (14 SELECT literals + scans + binds + DTO + FE payload enumerations) again.
   Both await the Emperor; neither is in this commission (D-1/A3 stands as planned).
@@ -1150,7 +1158,8 @@ POST/PUT (S1); document, never attach responses to MiniMax.
   the "do not touch the primary" fence; otherwise HOLD Leg B and escalate to the Emperor for explicit go.
   Secret hygiene stands: id/marker references only; truncated sha256 prefix + length only if observed;
   label the dev copy `coding-free2-responses-test`.
-- **R5 — ROLLBACK ANCHOR = VERIFIED RUNNING STATE.** Order S9 (record rollback anchor) BEFORE S5. The
+- **R5 — ROLLBACK ANCHOR = VERIFIED RUNNING STATE.** Order the anchor step (canonically **S5a**; the
+  round-3 recording used the now-RETIRED label "S9") BEFORE S5. The
   anchor is the verified-running daoduc state (not an unverified/never-run revision). If daoduc is
   down/unhealthy or the node pool is degraded at pre-flight → HOLD S5 and escalate (node recovery =
   external human action, `never_auto_ask_back`).
@@ -1197,10 +1206,10 @@ as planned (no objection raised) — they are not rulings._
   :52-56, key file `.encryption_key` only as fallback :40-47, unset ⇒ plaintext passthrough :49-50). Under
   R4 this matters LESS: the master key never leaves any pod, so the operator needs only to confirm the
   daoduc pod can read its own store in-process (it can — the proxy does it every request) and whether the
-  daoduc row matches the primary row (the W4 live-row read answers that first). The dev proxy still needs
-  the SAME key IF the copied material is ciphertext — confirm how the dev launcher receives the key
-  without it touching disk (env-first precedence :52-56 allows a piped-stdin→child-env export; R4 forbids
-  only extracting the key FROM a pod).
+  daoduc row matches the primary row (the W4 live-row read answers that first). **RF-1 correction:** R4
+  forbids extracting the key from a pod in ANY form — INCLUDING a piped-stdin→child-env hand-off; what is
+  piped is the **plaintext credential**, straight into the dev-store write (which encrypts with the dev
+  instance's own key, or rests plaintext on the scratch DB).
 - No builds/tests/git were run (contract); all citations are read-only worktree reads.
 
 ---
@@ -1220,8 +1229,8 @@ as planned (no objection raised) — they are not rulings._
   translation (B3/B4), §4 SSE (B6/B7/B8/S5-S9), §5 reasoning (B5/S2/S3), §6 schema (B9/B10/S10/S11), §7 FE
   (B14/S16-S20), §8 test (B12/B13/S12-S15), §9 ship (B11/S5), §10 checklist (B1-B14/S1-S22), §11 adjudications.
   **Anchor correction (round 3):** the AR's B8 cites `decisions.md:671-716` — that was the PRE-round-2
-  position; the D-10 mapping table now lives at **`decisions.md:789-850`** (shifted by the round-2
-  insertions). Chase B8 at the new range.
+  position; the D-10 mapping table now lives at **`decisions.md:853-894`** (shifted by the round-2
+  insertions; re-located again after the round-3 insertions). Chase B8 at the new range.
 - Worktree lines verified: `race_coordinator.go:430-539, 880-985`; `race_executor.go:496-621, 620-730,
   725-790, 880-1011 (firstChunk decl :884, role chunk :930-947, content-arm flip :976, tool arm :993-1011
   no role), 1054-1080 (thinking arm no role), 1130-1146, 1260-1280, 1199`; `handler.go:100-185, 1168-1190,
