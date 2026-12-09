@@ -83,7 +83,8 @@ secondary-only sufficient for this commission?
   re-run to prove no CC-wire drift.
 
 **(ii) A future Primary placement would need:** (a) a new column on `models` (e.g. `upstream_api_type`,
-  or reuse the same column semantics if the Emperor later says the flag is row-wide), (b) one read of
+  or reuse the same column semantics if a later ruling makes the flag row-wide — the Leader's 2026-12-09
+  ruling defers this: a future primary flag gets its own name then), (b) one read of
   it at **`:606-611`** (unconditional, from the same `directGetModel` row), (c) passing it into
   `newProviderClient` at `:613`. That is the documented one-line follow-up — no coordinator or
   executor restructuring.
@@ -104,7 +105,8 @@ secondary-only sufficient for this commission?
 If the brief (main body; §3 was supplied verbatim in the follow-up and concerns the streaming wire, not
 the primary path) requires the **primary** upstream itself to speak Responses (e.g. a model whose
 primary is responses-only), Option 1 is insufficient and Option 2 (primary column + `:606-611` read)
-becomes mandatory. Flag for confirmation (see §Emperor-confirm 2).
+becomes mandatory. The D-1 report sentence itself STANDS as planned (Leader, 2026-12-09: not a framed
+question, no objection — see §Rulings).
 
 ---
 
@@ -274,9 +276,11 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
      `data` (the `Data` field from Option 1).
   2. `handleInternalStream`'s done arm (race_executor.go:1082-1156) gains **ONE additive emission**:
      when `event.Response.Choices[0].Message.ReasoningDetails` is non-empty, emit a **dedicated CC chunk
-     immediately BEFORE the finish chunk** (chosen over folding into the finish chunk's `delta` — the
-     finish chunk's `delta` is `{}` today and folding details there would couple two concerns and
-     perturb that chunk's shape for every path). Exact client-facing chunk JSON:
+     immediately BEFORE the finish chunk — RULED (Leader 2026-12-09)** (chosen over folding into the
+     finish chunk's `delta` — the finish chunk's `delta` is `{}` today; folding details there would
+     couple two concerns and perturb that chunk's shape for every path, whereas the dedicated rail keeps
+     the finish chunk byte-identical to today's and matches the non-stream shape). Exact client-facing
+     chunk JSON:
      ```json
      data: {"id":"chatcmpl-<id>","object":"chat.completion.chunk","created":<unix>,"model":"<model>","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","id":"rs_abc","data":"<base64>"}]},"finish_reason":null}]}
      ```
@@ -304,11 +308,12 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
   (verified at the dev leg).
 
 ### What would change the recommendation
-If the Emperor prefers folding `reasoning_details` into the finish chunk's `delta` (rather than a
-dedicated preceding chunk), that is a one-line placement change inside the same `handleInternalStream`
-done arm — no architectural difference. If streaming `reasoning_details` proves to need per-delta
-emission (not just the final capture), the provider would emit them from `output_item.done` mid-stream
-— still inside `handleInternalStream`'s existing chunk-render loop, still no relay change.
+Nothing in this commission — the dedicated-chunk placement is **ruled (Leader 2026-12-09)**. The only
+rejected variant is folding `reasoning_details` into the finish chunk's `delta` (zero architectural
+difference — a one-line placement alternative — but rejected to keep the finish chunk byte-identical). If
+streaming `reasoning_details` later proves to need per-delta emission (not just the final capture), the
+provider would emit them from `output_item.done` mid-stream — still inside `handleInternalStream`'s
+existing chunk-render loop, still no relay change.
 
 ---
 
@@ -370,7 +375,7 @@ prove?
 
 **Exact real-leg flow (dev model `coding-free2-responses-test`: credential = copied opencode
 credential, `internal_model` = `subq-savant-1.4-free`, `secondary_upstream_model` =
-`subq-savant-1.4-free`, `api_type` = `responses` (or the Emperor-chosen name per D-5)):**
+`subq-savant-1.4-free`, `api_type` = `responses` (RULED name — D-5)):**
 1. `executeInternalRequest` enters, `useSecondary=true` (:515).
 2. Secondary branch (:536-563): `directGetModel` (:540) fetches the row; guard requires BOTH
    `SecondaryUpstreamModel != ""` AND `InternalModel != ""` (:541) — both set.
@@ -400,7 +405,7 @@ credential, `internal_model` = `subq-savant-1.4-free`, `secondary_upstream_model
 - Two concurrent calls if the hedge is used live — rate-limit caveat.
 
 ### What would change the recommendation
-If the Emperor insists the real leg exercise the coordinator hedge (not the direct executor), Layer 3
+If the real leg must exercise the coordinator hedge (not the direct executor), Layer 3
 uses Option 3 (idle knob), accepting flakiness and the 2-call interaction; the mocked Layer 2 still
 carries the deterministic hedge proof.
 
@@ -437,17 +442,19 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   (`types.ts:155`, absent ⇒ `'chat'`) is the additivity template.
 
 ### Options
-1. **Literal `api_type`** for both column and JSON/DTO key (recommended default; consistent with the
-   phased plan and ADDENDUM 1 A1/A3, which literally name a persisted `api_type` and an `api_type` form
-   control; the FE `Model` type is flat so no form-control↔model-field mapping is forced).
-2. **`secondary_upstream_api_type`** (alternative; mirrors the sibling `secondary_upstream_model`, leaves
-   the `api_type` key free for a future Primary placement per D-1/A3 — but a differing JSON key forces an
-   FE mapping between the `api_type` control and the `secondary_upstream_api_type` model field, an extra
-   drift point; needs the Emperor's nod).
+1. **Literal `api_type`** for both column and JSON/DTO key — **RULED (Leader 2026-12-09)**. Consistent with
+   the phased plan and ADDENDUM 1 A1/A3, which literally name a persisted `api_type` and an `api_type`
+   form control; the FE `Model` type is flat so no form-control↔model-field mapping is forced.
+2. **`secondary_upstream_api_type`** — **REJECTED by ruling — do not rename.** (It would mirror the
+   sibling `secondary_upstream_model` and keep the `api_type` key free for a future Primary placement, but
+   the ruling holds that secondary-only suffices so the collision concern is moot; a future primary flag
+   gets its own name then. A differing JSON key would also force an FE mapping between the `api_type`
+   control and the model field — an extra drift point.)
 3. JSON blob on the model row (no precedent; the schema is flat-TEXT; over-engineering).
 
 ### Recommendation
-**Option 1 — literal `api_type TEXT NOT NULL DEFAULT ''`** (column AND JSON/DTO key), with:
+**Option 1 — literal `api_type TEXT NOT NULL DEFAULT ''`** (column AND JSON/DTO key) — **RULED (Leader
+2026-12-09)**, with:
 - Values: `""` | `"chat_completions"` | `"responses"` (`""` ⇒ `chat_completions`, A2).
 - Consistent with the phased plan (`plan-overview.md` / `phase1-plan.md`, which plan against `api_type`)
   and the brief's literal wording; the FE radio group binds directly to an `api_type` form control with
@@ -468,9 +475,10 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   (inherits image-gen/decision/group gates) + store mirror (`store.go:2089-2094`) + server POST/PUT gates
   (:1259-1267/:1817-1825 twins). Unknown values ⇒ 400 `{error: …}` (house style).
 - Rollback: additive column ⇒ **image-only rollback**; down file is a manual operator artifact.
-- **Alternative (Option 2)** — if the Emperor prefers `secondary_upstream_api_type`, it is a single-token
-  rename across the FIVE coupling points (migration column, `ModelConfig` json tag, DTO json tag,
-  `types.ts`, both FE payload types); the additivity/default/validation rules are IDENTICAL either way.
+- **Alternative (Option 2) — REJECTED by ruling — do not rename.** `secondary_upstream_api_type` would be
+  a single-token rename across the FIVE coupling points (migration column, `ModelConfig` json tag, DTO
+  json tag, `types.ts`, both FE payload types); the Leader ruled the literal `api_type` stands. Recorded
+  here only as the rejected alternative.
 
 ### Consequences & risks
 - Three dummy scans + full SELECT list must move in lock-step or store reads break (HIGH risk — see §Risks).
@@ -479,9 +487,7 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   D-1/A3 uses a differently-named column (e.g. `upstream_api_type`) — document at that time.
 
 ### What would change the recommendation
-If the Emperor prefers the sibling name `secondary_upstream_api_type` (to keep `api_type` free for a
-future Primary column), apply the five-point single-token rename above; the additivity/default/validation
-rules are unchanged.
+Nothing in this commission — ruled (Leader 2026-12-09).
 
 ---
 
@@ -564,7 +570,7 @@ always-mask rule does NOT apply (different lane).
   exist); document.
 
 ### What would change the recommendation
-If the Emperor wants non-group responses always to show the client-requested model (a stronger contract
+If non-group responses must always show the client-requested model (a stronger contract
 than today's chat lane), switch to a client-requested mask — but that diverges from the chat lane and
 should be a deliberate, whole-proxy change, not adapter-local.
 
@@ -599,7 +605,8 @@ across `pkg/proxy pkg/decision pkg/imggen pkg/models pkg/store/database`, non-te
 **Option 1.** A model with `api_type=responses` requested via `/v1/messages` (or decision/imggen) is served
 `chat_completions` against `internal_model` — `api_type` is ignored on those lanes (it only parameterizes the
 SECONDARY binding, which those lanes never consume). Document this explicitly in the plan and the delivery
-report. Flag for Emperor confirmation (see §Emperor-confirm 4).
+report. This behaviour STANDS as planned (Leader 2026-12-09: not a framed question, no objection — see
+§Rulings).
 
 ### Consequences & risks
 - Users who set `api_type=responses` and call the model via `/v1/messages` get chat_completions behaviour —
@@ -607,7 +614,7 @@ report. Flag for Emperor confirmation (see §Emperor-confirm 4).
 - Extending the Anthropic lane is a separate commission.
 
 ### What would change the recommendation
-If the Emperor requires Responses support on the Anthropic (or decision/imggen) lane, expand scope; the
+If Responses support is ever required on the Anthropic (or decision/imggen) lane, expand scope; the
 Anthropic lane needs its own secondary-binding plumbing (it has none today).
 
 ---
@@ -772,8 +779,12 @@ NEVER the real `~/.config` DB, NEVER the live `DATABASE_URL`.
 **Model copy:** create the dev model `coding-free2-responses-test` on the DEV proxy (POST `/fe/api/models`
 or a store insert): `internal=true`, provider/credential = the copied opencode credential,
 `internal_model=subq-savant-1.4-free`, `secondary_upstream_model=subq-savant-1.4-free`,
-`api_type=responses` (or the Emperor-chosen name per D-5). **WRITE ONLY TO DEV** — the
-live-store-mutation fence stands (never touch the primary/live model or credential rows).
+`api_type=responses` (RULED name — D-5). **WRITE ONLY TO DEV** — the live-store-mutation fence stands
+(never touch the primary/live model or credential rows).
+
+**Scope: CONFIRMED dev-only by Leader ruling 2026-12-09** — isolated dev store, READ primary / WRITE dev
+only, no live smoke on primary, mocked suite carries backend AC #2 if the real model lacks function
+calling, separate reporting per ADDENDUM 2 rule 7.
 
 **Owner:** devops/tester on the EXPERT team (per project `team_routing`).
 
@@ -836,8 +847,8 @@ providers; document, never attach responses to MiniMax.
 - **Schema**: `ADD COLUMN api_type … TEXT NOT NULL DEFAULT ''` is purely additive ⇒ **image-only
   rollback**; the down file is a MANUAL operator artifact (`DELETE FROM schema_migrations WHERE
   version='036'` between down/up). No data rewrite; every legacy row reads `''` ⇒ `chat_completions`
-  (A2). (If the Emperor chooses the `secondary_upstream_api_type` rename per D-5, the column name in
-  this paragraph changes; the rollback posture is identical.)
+  (A2). (The `secondary_upstream_api_type` rename was REJECTED by the Leader ruling 2026-12-09 — the
+  column name is the literal `api_type`; the rollback posture is unaffected.)
 - **Wire**: absent/`''`/`chat_completions` ⇒ the chat path is byte-identical (nil additive fields,
   omitempty). The primary path is untouched (D-1).
 - **FE**: absent ⇒ default `chat_completions` (kind precedent); `useApi.updateModel` merge carries the
@@ -847,24 +858,40 @@ providers; document, never attach responses to MiniMax.
 
 ---
 
-## Decisions the Emperor must confirm
+## Rulings (Leader, 2026-12-09) — all three planned defaults STAND
 
-1. **D-5 naming** — confirm the literal **`api_type`** (recommended default: column AND JSON/DTO key,
-   consistent with the phased plan and ADDENDUM 1 A1/A3), **OR** approve the alternative
-   `secondary_upstream_api_type` rename (keeps `api_type` free for a future Primary column; a five-point
-   single-token rename: migration column, `ModelConfig` json tag, DTO json tag, `types.ts`, both FE
-   payload types).
-2. **D-1 report sentence (ADDENDUM 1 A3)** — confirm the exact sentence in §D-1 recommendation is what the
-   delivery report should carry ("secondary-only; primary byte-for-byte; future Primary = column + read at
+**Ruled / confirmed 2026-12-09.** All three framed questions resolved in favour of the planned defaults:
+
+- **D-5 naming → `api_type` (brief-literal) — RULED.** "the brief + ADDENDUM A1 specify the persisted key
+  `api_type` literally, and the D-1 evidence shows secondary-only suffices — no primary flag is needed in
+  this commission, so the naming-collision concern is moot. If a primary flag ever lands, it gets its own
+  name then. Do NOT rename to `secondary_upstream_api_type`."
+- **D-3 streaming placement → dedicated `delta.reasoning_details` chunk immediately before the finish
+  chunk — RULED.** "keeps the finish chunk byte-identical to today's (zero regression risk for existing
+  stream consumers) and gives encrypted reasoning its own rail, matching the non-stream shape."
+- **Real-leg scope → dev-only CONFIRMED.** "isolated dev store, READ primary / WRITE dev only, no live
+  smoke on primary, mocked suite carries backend AC #2 if the real model lacks function calling, separate
+  reporting per ADDENDUM 2 rule 7."
+
+_Note: the D-1 report sentence and the D-8 lane behaviour were **not** among the framed questions and stand
+as planned (no objection raised) — they are not rulings._
+
+### Former open items (now ruled / standing)
+
+1. **D-5 naming** — **RULED: literal `api_type`** (column AND JSON/DTO key). The former alternative
+   (`secondary_upstream_api_type`) is **REJECTED** — do not rename (see the ruling above).
+2. **D-1 report sentence (ADDENDUM 1 A3)** — **STANDS as planned** (not a framed question; no objection):
+   the delivery report carries ("secondary-only; primary byte-for-byte; future Primary = column + read at
    `race_executor.go:606-611`").
-3. **D-3 streaming encrypted continuity** — delivered via an additive `delta.reasoning_details` emission
-   on a dedicated CC chunk immediately BEFORE the finish chunk (details ride `Response.Message`; no relay
-   change, no new `StreamEvent` field). Confirm the chunk placement (dedicated preceding chunk vs folding
-   into the finish chunk's `delta`).
-4. **D-8 Anthropic-lane behaviour** — confirm that `/v1/messages` (and decision/imggen) IGNORE `api_type`
-   (chat-only) in v1, so the Responses adapter is reachable only via the race lane's secondary hedge.
-5. **Live-smoke question** — the real leg is DEV-only (isolated dev store); confirm NO live-smoke against
-   the primary store is required for this commission.
+3. **D-3 streaming encrypted continuity** — **RULED: dedicated `delta.reasoning_details` chunk immediately
+   BEFORE the finish chunk** (details ride `Response.Message`; no relay change, no new `StreamEvent`
+   field). Folding into the finish chunk's `delta` is the rejected alternative.
+4. **D-8 Anthropic-lane behaviour** — **STANDS as planned** (not a framed question; no objection):
+   `/v1/messages` (and decision/imggen) IGNORE `api_type` (chat-only) in v1; the Responses adapter is
+   reachable only via the race lane's secondary hedge.
+5. **Live-smoke question** — **CONFIRMED dev-only**: isolated dev store, READ primary / WRITE dev only, no
+   live smoke on primary; mocked suite carries backend AC #2 if the real model lacks function calling;
+   separate reporting per ADDENDUM 2 rule 7.
 
 ---
 

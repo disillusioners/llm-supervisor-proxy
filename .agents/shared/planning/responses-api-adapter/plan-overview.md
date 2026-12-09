@@ -219,8 +219,13 @@ The translation lives **inside the provider**, not in a new adapter registry or 
 ## Open Questions
 
 1. **Resolved:** A1 option labels/helper texts are carried verbatim in phase2-plan.md (source: ADDENDUM 1 A1, Emperor 2026-12-09).
-2. **Go field name** (`APIType` vs `SecondaryUpstreamAPIType`, `research-backend-binding.md` §3 line 89 suggested the latter): the **wire key `api_type` is binding**; the Go identifier is an implementation detail. Recommend `APIType` for symmetry with `Kind`, but `decisions.md` may settle it.
-3. **Real-leg upstream capability** (`/v1/responses` for `subq-savant-1.4-free`): unknown until B3 runs; the plan degrades gracefully to parity if unsupported.
+2. **Go field name — Resolved by the D-5 ruling:** wire key `api_type` is binding; the Go identifier follows as `APIType` (symmetry with `Kind`). The `secondary_upstream_api_type` alternative is REJECTED — do not rename.
+3. **Real-leg upstream capability** (`/v1/responses` for `subq-savant-1.4-free`): unknown until B3 runs; the plan degrades gracefully to parity if unsupported (dev-only scope CONFIRMED by ruling).
+4. **Leader rulings (2026-12-09) — all three planned defaults STAND** (recorded verbatim in `decisions.md` §Rulings):
+   - **D-5 → `api_type` (brief-literal).** Brief + ADDENDUM A1 specify the persisted key literally; D-1 shows secondary-only suffices, so the naming-collision concern is moot. If a primary flag ever lands, it gets its own name then. Do NOT rename to `secondary_upstream_api_type`.
+   - **D-3 → dedicated `delta.reasoning_details` chunk immediately before the finish chunk.** Keeps the finish chunk byte-identical to today (zero regression risk for existing stream consumers) and gives encrypted reasoning its own rail, matching the non-stream shape.
+   - **Real leg → dev-only confirmed.** Isolated dev store, READ primary / WRITE dev only, no live smoke on primary, mocked suite carries backend AC #2 if the real model lacks function calling, separate reporting per ADDENDUM 2 rule 7.
+   - D-1 report sentence and D-8 lane behaviour were not among the framed questions and stand as planned (no objection raised).
 
 ---
 
