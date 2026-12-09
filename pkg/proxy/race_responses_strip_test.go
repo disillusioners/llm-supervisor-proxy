@@ -12,6 +12,10 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/models"
@@ -63,7 +67,10 @@ func TestNonResponsesLane_StripsEncryptedReasoningDetails(t *testing.T) {
 }
 
 // TestNonResponsesLane_NoEncryptedEntry_ByteIdentical — a request with NO
-// encrypted entry must be untouched by the strip (the common case).
+// reasoning_details at all must marshal to EXACTLY the pre-change body bytes
+// (the strip is a total no-op). This is a true byte compare: the marshalled
+// outbound ChatCompletionRequest equals the pinned golden, not a mere
+// absence check.
 func TestNonResponsesLane_NoEncryptedEntry_ByteIdentical(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":false}`)
 
@@ -76,9 +83,84 @@ func TestNonResponsesLane_NoEncryptedEntry_ByteIdentical(t *testing.T) {
 		t.Fatalf("executeInternalRequest: %v", err)
 	}
 	c := cap.captured()
-	for _, m := range c.Messages {
-		if len(m.ReasoningDetails) != 0 {
-			t.Fatalf("no encrypted entry was sent, but the strip left reasoning details: %+v", m.ReasoningDetails)
-		}
+	if c == nil {
+		t.Fatal("provider captured no request")
+	}
+	got, err := json.Marshal(c)
+	if err != nil {
+		t.Fatalf("marshal outbound request: %v", err)
+	}
+	const want = `{"model":"glm-4-flash","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	if string(got) != want {
+		t.Fatalf("no-reasoning outbound body is not byte-identical to the pre-change golden:\n got=%s\nwant=%s", got, want)
+	}
+}
+
+// TestF2_NonResponsesLane_FabricatedDataStripped_PreChangeShape closes the F2
+// byte-identity hole: stage A's hydration extracts `data` for EVERY
+// reasoning_details entry type, so a client-fabricated NON-encrypted entry
+// ({"type":"reasoning.text","data":"x"}) would otherwise re-marshal a `data`
+// key into an outbound chat-completions body. Post-fix the non-responses
+// strip clears Data on every kept entry, restoring the pre-change shape (no
+// `data` key) while preserving the entry's type/id/text. Drives the REAL
+// OpenAIProvider against an httptest upstream and inspects the raw outbound
+// bytes (json.Marshal of the typed request is exactly what the provider
+// sends, openai.go:120).
+func TestF2_NonResponsesLane_FabricatedDataStripped_PreChangeShape(t *testing.T) {
+	srv, cap := laneServer(t, func(w http.ResponseWriter, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","created":1,"model":"glm-4-flash",`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+	body := []byte(`{"messages":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"x","reasoning_details":[{"type":"reasoning.text","id":"rs_text","text":"t","data":"x"}]}],` +
+		`"stream":false}`)
+	if _, err := runLane(t, srv, models.APITypeChatCompletions, false, body); err != nil {
+		t.Fatalf("executeInternalRequest: %v", err)
+	}
+	if len(cap.body) == 0 {
+		t.Fatal("upstream captured no outbound body")
+	}
+	out := string(cap.body)
+	if strings.Contains(out, `"data"`) {
+		t.Fatalf("outbound CC body re-marshalled a fabricated data key (F2 hole):\n%s", out)
+	}
+	if !strings.Contains(out, `"type":"reasoning.text"`) ||
+		!strings.Contains(out, `"id":"rs_text"`) ||
+		!strings.Contains(out, `"text":"t"`) {
+		t.Fatalf("strip dropped the entry or one of its fields (type/id/text):\n%s", out)
+	}
+}
+
+// TestF2_ResponsesLane_EncryptedDataReplayed pins the other half of the strip
+// contract: on the responses lane NOTHING is stripped — the client-echoed
+// encrypted-reasoning blob (the entry type that actually replays) rides the
+// outbound /responses body as a reasoning item's encrypted_content. This is
+// the contrast case for the non-responses strip above.
+func TestF2_ResponsesLane_EncryptedDataReplayed(t *testing.T) {
+	srv, cap := laneServer(t, func(w http.ResponseWriter, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"r","object":"response","created_at":1,"model":"glm-4-flash","status":"completed",`+
+			`"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],`+
+			`"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+	})
+	body := []byte(`{"messages":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"x","reasoning_details":[{"type":"reasoning.encrypted","id":"rs_1","data":"SECRET-BLOB"}]}],` +
+		`"stream":false}`)
+	if _, err := runLane(t, srv, models.APITypeResponses, false, body); err != nil {
+		t.Fatalf("executeInternalRequest: %v", err)
+	}
+	if len(cap.body) == 0 {
+		t.Fatal("upstream captured no outbound body")
+	}
+	out := string(cap.body)
+	if !strings.Contains(out, `"encrypted_content":"SECRET-BLOB"`) {
+		t.Fatalf("responses lane did not replay the encrypted blob (strip must not fire here):\n%s", out)
+	}
+	if !strings.Contains(out, `"type":"reasoning"`) {
+		t.Fatalf("responses lane did not emit a reasoning input item:\n%s", out)
 	}
 }

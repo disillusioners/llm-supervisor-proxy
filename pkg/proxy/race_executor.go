@@ -768,11 +768,23 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 
 	// E8/W6 — on every NON-responses lane the encrypted-reasoning blob
 	// (ReasoningDetailEntry.Data) must never re-marshal into an outbound
-	// chat-completions body. Strip entries whose Type is
-	// "reasoning.encrypted" AND Data != ""; entries without data (the
-	// MiniMax reasoning.text shape, {type,id} only) ride out
-	// byte-identically, and a request with no encrypted entries is
-	// untouched byte-for-byte.
+	// chat-completions body. Two rules:
+	//
+	//   (a) DROP a "reasoning.encrypted" entry that carries a non-empty
+	//       Data — the client-echoed blob (the W6 carve-out) never rides
+	//       out.
+	//   (b) CLEAR Data on every OTHER kept entry while preserving the
+	//       entry and its remaining fields. The Data field is new on this
+	//       struct (stage A), so before its introduction the field did
+	//       not exist and a client-fabricated `{"type":"reasoning.text",
+	//       "data":"x"}` re-marshalled WITHOUT a `data` key. Clearing
+	//       Data restores that exact pre-change byte shape for every
+	//       entry type; a no-Data entry (the MiniMax reasoning.text
+	//       shape) is untouched (Data already ""), and a request with no
+	//       reasoning_details is untouched byte-for-byte.
+	//
+	// On the responses lane nothing is stripped: the encrypted blob MUST
+	// replay as a reasoning input item.
 	if !useResponses {
 		for i := range providerReq.Messages {
 			details := providerReq.Messages[i].ReasoningDetails
@@ -782,8 +794,9 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 			kept := details[:0]
 			for _, d := range details {
 				if d.Type == providers.ReasoningEncryptedType && d.Data != "" {
-					continue
+					continue // (a) drop the encrypted blob
 				}
+				d.Data = "" // (b) restore the pre-change no-data shape
 				kept = append(kept, d)
 			}
 			providerReq.Messages[i].ReasoningDetails = kept
