@@ -993,7 +993,7 @@ func TestStore_APIType_InsertUpdateRoundTrip(t *testing.T) {
 
 // TestStore_APIType_EmptyReadsAsChatCompletions — A2-2: an EMPTY stored
 // value reads back as "" on every path (no rewrite on read — the raw
-// column stays ”) and resolves to chat_completions through the serve
+// column stays "") and resolves to chat_completions through the serve
 // reader.
 func TestStore_APIType_EmptyReadsAsChatCompletions(t *testing.T) {
 	mgr, store := apiTypeStoreManager(t)
@@ -1020,14 +1020,14 @@ func TestStore_APIType_EmptyReadsAsChatCompletions(t *testing.T) {
 // TestStore_APIType_NullReadsAsChatCompletions — A2-2, the NULL leg.
 //
 // HOW THE NULL IS PRODUCED: the production column is `TEXT NOT NULL
-// DEFAULT ”` (migration 036), so a NULL cannot exist by construction on
+// DEFAULT <empty string>` (migration 036), so a NULL cannot exist by construction on
 // a migrated database. The nullable shape is nevertheless a real
 // possibility — a hand-run DDL or a pre-release dev schema that added the
 // column as plain `TEXT` (the 031 style) — so the fixture BUILDS that
 // shape: the schema is brought to pre-036 (migrations ≤ 035, explicit
 // per-version skip), the column is added NULLABLE by hand, and a row is
-// inserted with an explicit NULL. The read must then yield ” (the
-// coalesce(api_type, ”) in all 14 SELECT literals) and serve
+// inserted with an explicit NULL. The read must then yield "" (the
+// coalesce(api_type, <empty string>) in all 14 SELECT literals) and serve
 // chat_completions — never an error, never a garbage protocol.
 func TestStore_APIType_NullReadsAsChatCompletions(t *testing.T) {
 	store, err := newSQLiteConnectionAtPath(filepath.Join(t.TempDir(), "test.db"))
