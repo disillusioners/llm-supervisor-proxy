@@ -387,17 +387,21 @@ func (h *InternalHandler) executeWithResolved(ctx context.Context, requestBody m
 	// computed over at handler_anthropic.go).
 	providers.AttachOpenCodeGoAttribution(providerClient, conversationKey, h.config.ID, resolved.CredentialID)
 
-	// Set debug context on provider if available (for OpenAIProvider)
+	// Set debug context on provider if available. Capability-interface
+	// assertion (B2): both *OpenAIProvider and *ResponsesProvider implement
+	// DebugContextSetter, so the responses wire keeps debug capture.
 	if h.bufferStore != nil && h.requestID != "" {
-		if openaiProvider, ok := providerClient.(*providers.OpenAIProvider); ok {
-			openaiProvider.SetDebugContext(h.bufferStore, h.requestID)
+		if setter, ok := providerClient.(providers.DebugContextSetter); ok {
+			setter.SetDebugContext(h.bufferStore, h.requestID)
 		}
 	}
 
-	// Set repairer on provider if available (for OpenAIProvider)
+	// Set repairer on provider if available. Capability-interface assertion
+	// (B2): both *OpenAIProvider and *ResponsesProvider implement
+	// RepairerSetter, so non-stream tool repair lands on the responses wire.
 	if h.repairer != nil {
-		if openaiProvider, ok := providerClient.(*providers.OpenAIProvider); ok {
-			openaiProvider.SetRepairer(h.repairer, h.eventCallback)
+		if setter, ok := providerClient.(providers.RepairerSetter); ok {
+			setter.SetRepairer(h.repairer, h.eventCallback)
 		}
 	}
 

@@ -77,16 +77,27 @@ func apiTypeSecondaryFixture(bus *events.Bus, apiType string) (*ConfigSnapshot, 
 	return cfg, provider
 }
 
-// apiTypeStubProvider swaps the newProviderClient seam (the SAME
-// 3-argument var the construction site calls today) for one returning p,
-// restored via t.Cleanup.
+// apiTypeStubProvider swaps the construction seam(s) for one returning p,
+// restored via t.Cleanup. Dispatch 2 introduced the api_type-aware seam
+// (newProviderClientWithAPIType); it delegates the empty/non-responses path
+// to the newProviderClient VAR but routes a "responses" api_type through the
+// real factory. Both vars are stubbed here so every api_type case (including
+// "responses") reaches the injected mock — the E3 assertions are about the
+// hoist/normalize/event, not which concrete provider is built.
 func apiTypeStubProvider(t *testing.T, p providers.Provider) {
 	t.Helper()
 	orig := newProviderClient
 	newProviderClient = func(providerType, apiKey, baseURL string) (providers.Provider, error) {
 		return p, nil
 	}
-	t.Cleanup(func() { newProviderClient = orig })
+	origWithType := newProviderClientWithAPIType
+	newProviderClientWithAPIType = func(providerType, apiKey, baseURL, apiType string) (providers.Provider, error) {
+		return p, nil
+	}
+	t.Cleanup(func() {
+		newProviderClient = orig
+		newProviderClientWithAPIType = origWithType
+	})
 }
 
 // apiTypeDrainEvents reads everything currently queued on ch (the bus

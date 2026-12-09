@@ -44,6 +44,21 @@ func isSuppressedAttempt(err error) bool {
 // newProviderClient is a variable that can be overridden in tests to inject mock providers
 var newProviderClient = providers.NewProvider
 
+// newProviderClientWithAPIType is the construction seam for the responses
+// wire adapter (T1.16 / E2). A "responses" api_type routes through the stage
+// A factory (providers.NewProviderWithAPIType) which overlays the Responses
+// wire on an OpenAI-based identity; every OTHER api_type (including "" —
+// the primary path) routes through the newProviderClient VAR so the ~14
+// existing test stubs keep applying and the primary path stays
+// byte-identical. The empty/non-responses branch MUST call the VAR, not
+// providers.NewProvider directly.
+var newProviderClientWithAPIType = func(providerType, apiKey, baseURL, apiType string) (providers.Provider, error) {
+	if apiType == models.APITypeResponses {
+		return providers.NewProviderWithAPIType(providerType, apiKey, baseURL, apiType)
+	}
+	return newProviderClient(providerType, apiKey, baseURL)
+}
+
 // flatCredentialRefs returns the FLATTENED credential refs of a model
 // config (credential-groups / T-23d, A-2).
 //
@@ -627,8 +642,17 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		internalModel = resolved.InternalModel
 	}
 
-	// Create provider client
-	providerClient, err := newProviderClient(provider, apiKey, baseURL)
+	// E4/T1.16 — the responses lane is active ONLY on a secondary binding
+	// whose wire protocol is "responses". Structurally gated by
+	// UseSecondaryUpstream (NFR-3): the primary path (and every
+	// non-responses binding) leaves this false, so the seam routes through
+	// the newProviderClient VAR and the primary path stays byte-identical.
+	useResponses := useSecondary && apiType == models.APITypeResponses
+
+	// Create provider client. The api_type-aware seam overlays the
+	// Responses wire when useResponses; otherwise it delegates to the
+	// newProviderClient VAR (byte-identical primary path, test stubs intact).
+	providerClient, err := newProviderClientWithAPIType(provider, apiKey, baseURL, apiType)
 	if err != nil {
 		return fmt.Errorf("failed to create provider: %w", err)
 	}
@@ -674,7 +698,7 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// through map→struct hydration (D1 reasoning_details on ChatMessage +
 	// top-level reasoning_split is set by the caller after convertRequest
 	// returns — see the typed-field setter below).
-	if (interleaved || hasReasoning) && raceIntProviderIsMiniMax(cfg, req.modelID) {
+	if (interleaved || hasReasoning) && raceIntProviderIsMiniMax(cfg, req.modelID) && !useResponses {
 		if err := translator.TranslateRequestBody(bodyMap); err != nil {
 			return fmt.Errorf("race-internal translator: %w", err)
 		}
@@ -701,9 +725,69 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// condition MUST mirror the TranslateRequestBody gate above —
 	// translation without the typed ReasoningSplit is an untested
 	// half-state (the known-good ensemble path always has both).
-	if (interleaved || hasReasoning) && raceIntProviderIsMiniMax(cfg, req.modelID) && providerReq.ReasoningSplit == nil {
+	if (interleaved || hasReasoning) && raceIntProviderIsMiniMax(cfg, req.modelID) && !useResponses && providerReq.ReasoningSplit == nil {
 		t := true
 		providerReq.ReasoningSplit = &t
+	}
+
+	// T1.10b (B4/B3) — responses-lane request-construction gates, applied
+	// AFTER convertToProviderRequest because that converter has zero read
+	// sites for top_p / metadata / reasoning_effort, never reads
+	// max_completion_tokens, and Anthropic-mangles tool_choice. These keys
+	// are re-applied from the raw body map (the proven ReasoningSplit-setter
+	// pattern). Gated on useResponses: every non-responses lane stays
+	// byte-identical (these fields stay nil ⇒ omitempty).
+	if useResponses {
+		if v, ok := bodyMap["reasoning_effort"].(string); ok && v != "" {
+			providerReq.ReasoningEffort = v
+		}
+		if v, ok := bodyMap["top_p"].(float64); ok {
+			providerReq.TopP = &v
+		}
+		if v, ok := bodyMap["metadata"].(map[string]interface{}); ok {
+			providerReq.Metadata = v
+		}
+		// max_completion_tokens → MaxTokens ONLY when max_tokens did not
+		// already set it (D2: max_tokens wins).
+		if providerReq.MaxTokens == nil {
+			if v, ok := bodyMap["max_completion_tokens"].(float64); ok {
+				maxCompletionTokens := int(v)
+				providerReq.MaxTokens = &maxCompletionTokens
+			}
+		}
+		// B3 — tool_choice gate: replace the Anthropic-mangled value
+		// (none→auto, required→any, named→{type:"tool"}) with the
+		// CC-native value from the raw body, so `none` reaches the
+		// provider as `none` (the ResponsesProvider maps the native
+		// domain: "auto"/"none"/"required" literals and
+		// {type:"function",function:{name}}).
+		if tc, exists := bodyMap["tool_choice"]; exists {
+			providerReq.ToolChoice = tc
+		}
+	}
+
+	// E8/W6 — on every NON-responses lane the encrypted-reasoning blob
+	// (ReasoningDetailEntry.Data) must never re-marshal into an outbound
+	// chat-completions body. Strip entries whose Type is
+	// "reasoning.encrypted" AND Data != ""; entries without data (the
+	// MiniMax reasoning.text shape, {type,id} only) ride out
+	// byte-identically, and a request with no encrypted entries is
+	// untouched byte-for-byte.
+	if !useResponses {
+		for i := range providerReq.Messages {
+			details := providerReq.Messages[i].ReasoningDetails
+			if len(details) == 0 {
+				continue
+			}
+			kept := details[:0]
+			for _, d := range details {
+				if d.Type == providers.ReasoningEncryptedType && d.Data != "" {
+					continue
+				}
+				kept = append(kept, d)
+			}
+			providerReq.Messages[i].ReasoningDetails = kept
+		}
 	}
 
 	if isStream {
@@ -711,20 +795,18 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		provider := normalizers.DetectProvider(cfg.ModelsConfig, req.modelID)
 		normCtx := normalizers.NewContext(provider, fmt.Sprintf("%d", req.id))
 		normalizers.GetRegistry().ResetAll(normCtx)
-		return handleInternalStream(ctx, providerClient, providerReq, req, internalModel, normCtx, cfg.ToolRepair, cfg.StreamDeadline, rawBody)
+		return handleInternalStream(ctx, providerClient, providerReq, req, internalModel, normCtx, cfg.ToolRepair, cfg.StreamDeadline, rawBody, useResponses)
 	}
 
 	// remove-external-upstream P5: wire the tool-call repairer onto the
-	// OpenAI provider for the NON-STREAM path only. (The former external
-	// arm's own non-stream repair helper is gone with the external arm;
-	// the internal arm's equivalent seam is the provider's own repairer
-	// — openai.go:158-180, the same wiring internal_handler.go:363-368
-	// uses.) Streaming repair is owned by the toolcall buffer in
-	// handleInternalStream, so it is deliberately NOT wired here (avoids
-	// double repair).
+	// provider for the NON-STREAM path only. Capability-interface assertion
+	// (B2): both *OpenAIProvider and *ResponsesProvider implement
+	// RepairerSetter, so non-stream tool repair lands on the responses wire.
+	// (Streaming repair is owned by the toolcall buffer in
+	// handleInternalStream, so it is deliberately NOT wired here.)
 	if cfg.ToolRepair.Enabled {
-		if openaiProvider, ok := providerClient.(*providers.OpenAIProvider); ok {
-			openaiProvider.SetRepairer(toolrepair.NewRepairer(&cfg.ToolRepair), toolRepairEventCallback(cfg, req.id))
+		if setter, ok := providerClient.(providers.RepairerSetter); ok {
+			setter.SetRepairer(toolrepair.NewRepairer(&cfg.ToolRepair), toolRepairEventCallback(cfg, req.id))
 		}
 	}
 	return handleInternalNonStream(ctx, providerClient, providerReq, req, internalModel, rawBody)
@@ -876,8 +958,13 @@ func contentString(content interface{}) string {
 	return ""
 }
 
-// handleInternalStream handles streaming requests for internal providers
-func handleInternalStream(ctx context.Context, provider providers.Provider, req *providers.ChatCompletionRequest, upstreamReq *upstreamRequest, internalModel string, normCtx *normalizers.NormalizeContext, toolRepairConfig toolrepair.Config, streamDeadline time.Duration, rawBody []byte) error {
+// handleInternalStream handles streaming requests for internal providers.
+//
+// useResponses is the lane flag: true only for a secondary binding whose
+// wire protocol is "responses". Every responses-lane touch below is guarded
+// on it, so a chat-completions attempt (useResponses=false) is byte-identical
+// to the pre-widening renderer.
+func handleInternalStream(ctx context.Context, provider providers.Provider, req *providers.ChatCompletionRequest, upstreamReq *upstreamRequest, internalModel string, normCtx *normalizers.NormalizeContext, toolRepairConfig toolrepair.Config, streamDeadline time.Duration, rawBody []byte, useResponses bool) error {
 	// Snapshot the buffer once: Cancel() (client disconnect) releases the
 	// buffer field concurrently (cleanup sets it to nil), so this handler
 	// must never re-read upstreamReq.buffer after this point. The snapshot
@@ -901,6 +988,29 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 	firstChunk := true
 	nextToolCallIndex := 0
 	seenToolCallIDs := make(map[string]int)
+
+	// writeRoleChunk emits the standalone CC role chunk (delta.role =
+	// assistant, no content). It is used by the responses lane only, to
+	// prepend the role on a reasoning-first or tool-first stream — the
+	// content arm emits role inline with its first delta, but the thinking
+	// and tool arms never did (GAP-1). Server-built and deterministic, so it
+	// is not run through the normalizers.
+	writeRoleChunk := func() error {
+		roleChunk := map[string]interface{}{
+			"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
+			"object":  "chat.completion.chunk",
+			"created": time.Now().Unix(),
+			"model":   internalModel,
+			"choices": []map[string]interface{}{
+				{"index": 0, "delta": map[string]interface{}{"role": "assistant"}},
+			},
+		}
+		roleData, _ := json.Marshal(roleChunk)
+		if !buf.AddContent([]byte(fmt.Sprintf("data: %s\n", roleData))) {
+			return fmt.Errorf("buffer limit exceeded: role chunk for model %s", internalModel)
+		}
+		return nil
+	}
 
 	// Create tool call buffer with integrated repair
 	// This replaces the separate accumulator + post-stream repair pattern
@@ -996,6 +1106,15 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 			// Must include index field for each tool call (required for streaming)
 			// Use map to control exactly what gets serialized
 			if len(event.ToolCalls) > 0 {
+				// responses-lane touch #2 — initial-role emission for a
+				// tool-first stream: prepend the CC role chunk so the very
+				// first client-visible chunk carries delta.role.
+				if useResponses && firstChunk {
+					if err := writeRoleChunk(); err != nil {
+						return err
+					}
+					firstChunk = false
+				}
 				toolCalls := make([]map[string]interface{}, len(event.ToolCalls))
 				for i, tc := range event.ToolCalls {
 					// Use the index from the tool call delta directly.
@@ -1071,6 +1190,15 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 		case "thinking":
 			// Write thinking/reasoning content (DeepSeek-style reasoning_content field)
 			// Use map to control exactly what gets serialized
+			// responses-lane touch #2 — initial-role emission for a
+			// reasoning-first stream: prepend the CC role chunk so the
+			// very first client-visible chunk carries delta.role.
+			if useResponses && firstChunk {
+				if err := writeRoleChunk(); err != nil {
+					return err
+				}
+				firstChunk = false
+			}
 			chunk := map[string]interface{}{
 				"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
 				"object":  "chat.completion.chunk",
@@ -1114,6 +1242,38 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 				}
 			}
 
+			// responses-lane touch #1 (D-3, B6/B7/B13) — emit the dedicated
+			// delta.reasoning_details chunk immediately BEFORE the finish
+			// chunk, carrying the done message's ReasoningDetails (the
+			// encrypted-reasoning entry). Nil-guarded: the degenerate
+			// usage-only done (nil Choices) flows through this shared arm for
+			// ALL providers, so an unguarded Choices[0] read would panic
+			// production streams. Emitted via AddContent (NOT Add) so an
+			// encrypted-only stream passes the HasModelContent winner gate.
+			if useResponses && event.Response != nil && len(event.Response.Choices) > 0 &&
+				event.Response.Choices[0].Message != nil &&
+				len(event.Response.Choices[0].Message.ReasoningDetails) > 0 {
+				detailsChunk := map[string]interface{}{
+					"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
+					"object":  "chat.completion.chunk",
+					"created": time.Now().Unix(),
+					"model":   internalModel,
+					"choices": []map[string]interface{}{
+						{
+							"index": 0,
+							"delta": map[string]interface{}{
+								"reasoning_details": event.Response.Choices[0].Message.ReasoningDetails,
+							},
+							"finish_reason": nil,
+						},
+					},
+				}
+				detailsData, _ := json.Marshal(detailsChunk)
+				if !buf.AddContent([]byte(fmt.Sprintf("data: %s\n", detailsData))) {
+					return fmt.Errorf("buffer limit exceeded: reasoning_details chunk for model %s", internalModel)
+				}
+			}
+
 			// Write final chunk with finish_reason before [DONE]
 			// This is required by OpenAI streaming format - clients expect finish_reason in the last chunk
 			// Use the finish_reason from the event (e.g., "tool_calls" for tool calls, "stop" for normal completion)
@@ -1147,10 +1307,32 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 			// Inject usage from the full response if available
 			// This is critical for clients to track token usage for streaming responses
 			if event.Response != nil && (event.Response.Usage.PromptTokens > 0 || event.Response.Usage.CompletionTokens > 0 || event.Response.Usage.TotalTokens > 0) {
-				finalChunk["usage"] = map[string]int{
-					"prompt_tokens":     event.Response.Usage.PromptTokens,
-					"completion_tokens": event.Response.Usage.CompletionTokens,
-					"total_tokens":      event.Response.Usage.TotalTokens,
+				// responses-lane touch #3 (T1.14b) — on the responses lane
+				// carry the nested CC-keyed breakdowns
+				// (usage.prompt_tokens_details.cached_tokens /
+				// usage.completion_tokens_details.reasoning_tokens) when the
+				// done Response.UsageDetails carries them; a nil sub-pointer
+				// omits its nested level. The CC lane keeps EXACTLY today's
+				// flat map[string]int (same keys, same bytes).
+				if useResponses && event.Response.UsageDetails != nil {
+					usageMap := map[string]interface{}{
+						"prompt_tokens":     event.Response.Usage.PromptTokens,
+						"completion_tokens": event.Response.Usage.CompletionTokens,
+						"total_tokens":      event.Response.Usage.TotalTokens,
+					}
+					if d := event.Response.UsageDetails.PromptTokensDetails; d != nil {
+						usageMap["prompt_tokens_details"] = map[string]int{"cached_tokens": d.CachedTokens}
+					}
+					if d := event.Response.UsageDetails.CompletionTokensDetails; d != nil {
+						usageMap["completion_tokens_details"] = map[string]int{"reasoning_tokens": d.ReasoningTokens}
+					}
+					finalChunk["usage"] = usageMap
+				} else {
+					finalChunk["usage"] = map[string]int{
+						"prompt_tokens":     event.Response.Usage.PromptTokens,
+						"completion_tokens": event.Response.Usage.CompletionTokens,
+						"total_tokens":      event.Response.Usage.TotalTokens,
+					}
 				}
 
 				// Also store usage for retrieval after race completes
@@ -1199,6 +1381,16 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 			return nil
 
 		case "error":
+			// responses-lane touch #4 (Issue 5 / T1.19b) — preserve the typed
+			// in-stream error so errors.As downstream recovers
+			// *providers.ProviderError (StatusCode/Message/ErrorType/ErrorCode)
+			// and classifyAttemptFailure / memberAdvanceBlocked see the real
+			// status. A nil event.Error falls through to the byte-identical
+			// %s wording below.
+			if useResponses && event.Error != nil {
+				log.Printf("[RACE] Internal provider stream error: %s", event.Error.Error())
+				return fmt.Errorf("provider stream error: %w", event.Error)
+			}
 			errMsg := "unknown error"
 			if event.Error != nil {
 				errMsg = event.Error.Error()
