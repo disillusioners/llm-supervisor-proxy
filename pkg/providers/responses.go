@@ -405,7 +405,9 @@ func responsesContentParts(content any) ([]ContentPart, bool) {
 // responsesMapInputContent maps a user/system/developer message content to the
 // message item's content: a string stays a string; content parts become
 // input_text / input_image parts (string image URL, no detail key). ok is
-// false when the content is absent or of an unsupported shape.
+// false when the content is absent, of an unsupported shape, or maps to no
+// part at all (the caller then drops the item rather than emitting a
+// message with an empty content).
 func responsesMapInputContent(content any) (any, bool) {
 	if s, ok := content.(string); ok {
 		return s, true
@@ -418,6 +420,11 @@ func responsesMapInputContent(content any) (any, bool) {
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
+			// Text carries omitempty, so an empty part would arrive
+			// with its required text key missing: drop it instead.
+			if p.Text == "" {
+				continue
+			}
 			mapped = append(mapped, responsesInputContent{Type: "input_text", Text: p.Text})
 		case "image_url":
 			if p.ImageURL != nil && p.ImageURL.URL != "" {
@@ -427,7 +434,9 @@ func responsesMapInputContent(content any) (any, bool) {
 		// any other part type has no counterpart on this wire and is dropped
 	}
 	if len(mapped) == 0 {
-		return "", true
+		// Nothing translatable: signal "not present" so the caller drops
+		// the item instead of sending an empty-string content.
+		return nil, false
 	}
 	return mapped, true
 }
@@ -461,7 +470,8 @@ func responsesMapAssistantContent(content any) (any, bool) {
 // responsesMapToolOutput maps a tool-role message content to the
 // function_call_output output: a string stays a string, content parts
 // become an array of input content parts, and anything else is carried as
-// its JSON text.
+// its JSON text. A parts array that maps to no part at all becomes the
+// empty string (a valid output on this wire, unlike an empty parts array).
 func responsesMapToolOutput(content any) any {
 	switch c := content.(type) {
 	case nil:
@@ -480,6 +490,11 @@ func responsesMapToolOutput(content any) any {
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
+			// Text carries omitempty, so an empty part would arrive
+			// with its required text key missing: drop it instead.
+			if p.Text == "" {
+				continue
+			}
 			mapped = append(mapped, responsesInputContent{Type: "input_text", Text: p.Text})
 		case "image_url":
 			if p.ImageURL != nil && p.ImageURL.URL != "" {

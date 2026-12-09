@@ -640,3 +640,148 @@ func TestResponsesRequest_NonFunctionToolsAreDropped(t *testing.T) {
 		t.Errorf("non-function tools must be dropped: %s", got)
 	}
 }
+
+// TestResponsesRequest_EmptyTextPartOmitted (F1): a text part whose text is
+// empty must NOT become an input_text part. Text carries omitempty, so such
+// a part would reach the upstream as {"type":"input_text"} with the REQUIRED
+// text key missing — a self-inflicted 400 that the proxy classifies
+// client-attributable, which advance-blocks the fallback walk (the v209
+// lesson). Asserted on the OUTBOUND marshalled body.
+func TestResponsesRequest_EmptyTextPartOmitted(t *testing.T) {
+	body := string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
+		Model: "gpt-test",
+		Messages: []ChatMessage{{Role: "user", Content: []ContentPart{
+			{Type: "text", Text: ""},
+			{Type: "image_url", ImageURL: &ImageURL{URL: "https://example.com/cat.png"}},
+		}}},
+	}).Body)
+	if strings.Contains(body, `"type":"input_text"`) {
+		t.Errorf("empty text part must not become an input_text item: %s", body)
+	}
+	const wantContent = `"content":[{"type":"input_image","image_url":"https://example.com/cat.png"}]`
+	if !strings.Contains(body, wantContent) {
+		t.Errorf("content = ...\n got %s\nwant %s", body, wantContent)
+	}
+}
+
+// TestResponsesRequest_AllPartsMapToNothing_DropsMessage (F1): a user
+// message whose parts all map to nothing is dropped item-and-all — it must
+// never reach the upstream as a message with an empty-string content.
+func TestResponsesRequest_AllPartsMapToNothing_DropsMessage(t *testing.T) {
+	body := string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
+		Model: "gpt-test",
+		Messages: []ChatMessage{
+			{Role: "user", Content: "hi"},
+			{Role: "user", Content: []ContentPart{
+				{Type: "text", Text: ""},
+				{Type: "image_url", ImageURL: &ImageURL{URL: ""}},
+			}},
+		},
+	}).Body)
+	var parsed struct {
+		Input json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+		t.Fatalf("outbound body is not JSON: %v", err)
+	}
+	const wantInput = `[{"type":"message","role":"user","content":"hi"}]`
+	if string(parsed.Input) != wantInput {
+		t.Errorf("input = %s\nwant %s (the all-empty-parts message must be dropped)", parsed.Input, wantInput)
+	}
+	if strings.Contains(body, `"content":""`) {
+		t.Errorf("outbound body must not carry an empty-string content: %s", body)
+	}
+}
+
+// TestResponsesRequest_NonEmptyTextPartUnchanged (F1): the ordinary path is
+// untouched — one non-empty text part still yields exactly one input_text.
+func TestResponsesRequest_NonEmptyTextPartUnchanged(t *testing.T) {
+	body := string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
+		Model:    "gpt-test",
+		Messages: []ChatMessage{{Role: "user", Content: []ContentPart{{Type: "text", Text: "look"}}}},
+	}).Body)
+	const wantContent = `"content":[{"type":"input_text","text":"look"}]`
+	if !strings.Contains(body, wantContent) {
+		t.Errorf("content = ...\n got %s\nwant %s", body, wantContent)
+	}
+}
+
+// TestResponsesRequest_MixedEmptyAndNonEmptyTextParts (F1): only the
+// non-empty text part survives; the empty sibling is skipped, order kept.
+func TestResponsesRequest_MixedEmptyAndNonEmptyTextParts(t *testing.T) {
+	body := string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
+		Model: "gpt-test",
+		Messages: []ChatMessage{{Role: "user", Content: []ContentPart{
+			{Type: "text", Text: ""},
+			{Type: "text", Text: "keep me"},
+		}}},
+	}).Body)
+	const wantContent = `"content":[{"type":"input_text","text":"keep me"}]`
+	if !strings.Contains(body, wantContent) {
+		t.Errorf("content = ...\n got %s\nwant %s", body, wantContent)
+	}
+}
+
+// toolOutputBody sends a single tool-role message with the given content and
+// returns the marshalled outbound body (for assertions on its output key).
+func toolOutputBody(t *testing.T, content any) string {
+	t.Helper()
+	return string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
+		Model: "gpt-test",
+		Messages: []ChatMessage{
+			{Role: "tool", ToolCallID: "call_1", Content: content},
+		},
+	}).Body)
+}
+
+// TestResponsesRequest_ToolOutputEmptyTextPartOmitted (F2): the same
+// key-less input_text hazard F1 fixed on the message paths also lives in
+// the tool-output parts branch. An empty text part must be skipped; the
+// non-empty sibling still maps. Asserted on the outbound body.
+func TestResponsesRequest_ToolOutputEmptyTextPartOmitted(t *testing.T) {
+	body := toolOutputBody(t, []ContentPart{
+		{Type: "text", Text: ""},
+		{Type: "text", Text: "done"},
+	})
+	const wantOutput = `"output":[{"type":"input_text","text":"done"}]`
+	if !strings.Contains(body, wantOutput) {
+		t.Errorf("output = ...\n got %s\nwant %s", body, wantOutput)
+	}
+	if strings.Contains(body, `{"type":"input_text"}`) {
+		t.Errorf("key-less input_text part must not reach the wire: %s", body)
+	}
+	// Exactly one part must remain, not two.
+	if got := strings.Count(body, `"input_text"`); got != 1 {
+		t.Errorf("input_text part count = %d, want 1: %s", got, body)
+	}
+}
+
+// TestResponsesRequest_ToolOutputAllPartsEmpty_FallsBackToString (F2): when
+// every part drops, output is the STRING form — an empty string is valid on
+// this wire. Before the guard existed this branch was UNREACHABLE: the
+// empty text part survived mapping, so len(mapped) was 1 and a malformed
+// key-less part was sent instead. The test pins the reachable fallback.
+func TestResponsesRequest_ToolOutputAllPartsEmpty_FallsBackToString(t *testing.T) {
+	body := toolOutputBody(t, []ContentPart{
+		{Type: "text", Text: ""},
+		{Type: "image_url", ImageURL: &ImageURL{URL: ""}},
+	})
+	const wantOutput = `"output":""`
+	if !strings.Contains(body, wantOutput) {
+		t.Errorf("output = ...\n got %s\nwant %s (string fallback)", body, wantOutput)
+	}
+	if strings.Contains(body, `"input_text"`) || strings.Contains(body, `"input_image"`) {
+		t.Errorf("no part may survive an all-empty parts array: %s", body)
+	}
+}
+
+// TestResponsesRequest_ToolOutputNormalTextPartUnchanged (F2): the ordinary
+// mapping is byte-identical — one non-empty text part yields exactly one
+// input_text part inside output.
+func TestResponsesRequest_ToolOutputNormalTextPartUnchanged(t *testing.T) {
+	body := toolOutputBody(t, []ContentPart{{Type: "text", Text: "look"}})
+	const wantOutput = `"output":[{"type":"input_text","text":"look"}]`
+	if !strings.Contains(body, wantOutput) {
+		t.Errorf("output = ...\n got %s\nwant %s", body, wantOutput)
+	}
+}
