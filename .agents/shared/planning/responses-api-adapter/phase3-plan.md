@@ -26,9 +26,9 @@ Run the Phase-1 provider tests plus the gate's full suite. The mock upstream is 
 | SSE golden incl. tool loop + reasoning + encrypted replay + **suppress/ignore rows + `cancelled→error` + loud mismatch guard** (B8/S6/S7/S9) | `responses_stream_test.go` | SC4 |
 | D-3 done-arm chunk (nil-guard, `AddContent`, masked compare — B6/B7/B13) | `race_responses_encrypted_test.go` | SC4/AC-3b |
 | Errors 400/413/429/500 + in-stream `response.failed` | `responses_error_test.go` | SC5 |
-| Usage incl. details-drop | `responses_usage_test.go` | SC6 |
+| Usage incl. the R1 breakdowns (`cached_tokens`/`reasoning_tokens` mapped-when-present, nil ⇒ byte-identical) | `responses_usage_test.go` | SC6 |
 
-**Leg A verdict discipline (AR S13/S14):** the **`mock-realism-audit`** runs on the fixture set post-authoring, findings filed BEFORE the Leg-A pass verdict (the adapter is the client — the fixture must supply every field the parser reads; every unread field is dead surface). **Non-vacuity RED set (minimal, all must be demonstrably RED):** ① dispatch-trap trio (flip parser to `event:` names → RED); ② SC2 primary pin (read `apiType` unconditionally → RED); ③ T1.18b both arms (remove emission → RED; make unconditional → the no-details byte-identity arm RED); ④ DTO silent-drop regression **written JSON-over-HTTP so it compiles against base `298d1c7` and is RED there**; ⑤ registry test (delete 036 → RED). Filename-drift note (AR N12): pick ONE spelling for `config_apitype_test.go` (vs `config_api_type_test.go`) and keep it.
+**Leg A verdict discipline (AR S13/S14):** the **`mock-realism-audit`** runs on the fixture set post-authoring, findings filed BEFORE the Leg-A pass verdict (the adapter is the client — the fixture must supply every field the parser reads; every unread field is dead surface). **Non-vacuity RED set (minimal, all must be demonstrably RED):** ① dispatch-trap trio (flip parser to `event:` names → RED); ② SC2 primary pin (read `apiType` unconditionally → RED); ③ T1.18b both arms (remove emission → RED; make unconditional → the no-details byte-identity arm RED); ④ DTO silent-drop regression **written JSON-over-HTTP so it compiles against base `298d1c7` and is RED there**; ⑤ registry test (delete 036 → RED); ⑥ **GAP-1 role-guard (remove the lane-guard from the thinking/tool arms ⇒ both role-first tests RED; the CC-lane twin stays green)**. Filename spelling FIXED (AR N12): **`config_api_type_test.go`** everywhere (phase1 T1.7 + requirements FE-4 aligned).
 
 ### A2. FE suite (from `pkg/ui/frontend`)
 vitest (`ApiTypeRadioGroup`, `ModelForm.apiType*`, `ModelsTab.apiType`) + `npx tsc --noEmit` exact parity (Phase 2 exit criteria).
@@ -50,6 +50,11 @@ Steps (FE §8 lines 119-127):
 
 **Leg A pass criteria:** steps 1-7 all pass; the new pins + existing parities green.
 
+### A5. PG dialect smoke (R3/W9 — REQUIRED before S5; the gate alone does NOT cover PG)
+- **Why:** `phase2-gate.sh:39` **unsets `DATABASE_URL` and never sets `TEST_DATABASE_URL`** — the PG-dialect tests SKIP in every gate run; the sqlite dev boot (B1) exercises only the SQLite dialect. Under daoduc's `Recreate` posture a failed PG migration = full backup-host outage, so **"PG-unverified at S5" is NOT an accepted residual risk** (leader ruling R3).
+- **Recipe:** a **throwaway PostgreSQL** — a docker container, or a throwaway DB on the local dev postgres (**NEVER `ensemble_dev`, NEVER any live DB**) — then run `RunMigrations` against it: **036 up + down** (the `ADD COLUMN IF NOT EXISTS` idempotency + the down/operator-note path) + a **strict-read smoke** (insert a model row, read it through `GetModelStrict`/`GetModelByNameStrict` — the 22-scan/22-SELECT consts path).
+- **Verdict:** recorded in the Leg-A report; the result feeds the **S5 pre-flight item 5** (phase4). **If no throwaway PG is reachable → HOLD S5 and escalate** — the deploy does not proceed PG-unverified.
+
 ---
 
 ## LEG B — REAL upstream dev leg (ADDENDUM 2; bounded; separate report)
@@ -62,24 +67,25 @@ Steps (FE §8 lines 119-127):
 - **Dev proxy:** `PORT=4321` from the fenced `.env`; `APPLY_ENV_OVERRIDES` not required for the copy step. Confirm the dev store booted empty (migrations applied to a fresh DB — this also exercises migration 036 end-to-end: registry append + additive SQL on a real SQLite).
 
 ### B1.5. baseURL-reachability pre-check (AR B12 — run AFTER B2 supplies the dev model, BEFORE the B3 `/responses` probe)
-- **Why:** the secondary resolution inherits the PRIMARY credential's baseURL (`race_executor.go:543`; `resolveWithCredential` `store.go:2675-2691` → `credential_resolution.go:36-39`: `model.InternalBaseURL` else `cred.BaseURL`), and 9router credentials are cluster-internal. **Mechanism A copies only the API-key ciphertext — BaseURL is a separate plaintext column that does not travel.**
+- **Why:** the secondary resolution inherits the PRIMARY credential's baseURL (`race_executor.go:543`; `resolveWithCredential` `store.go:2675-2691` → `credential_resolution.go:36-39`: `model.InternalBaseURL` else `cred.BaseURL`), and 9router credentials are cluster-internal. **The B2 copy carries key material only via the no-echo hand-off — BaseURL is a separate plaintext column that does NOT travel and must be set explicitly on the dev copy.**
 - **Probe:** `GET {baseURL}/models` from the dev host, **recorded**, BEFORE the `/responses` probe. A 404/405 verdict is only meaningful from a REACHED host.
 - **Decision procedure (probe, not assumption — AR §9):** reached + `/responses` supported ⇒ proceed B4; reached + unsupported ⇒ parity leg; **DNS/connect failure ⇒ TRANSPORT problem** — fix transport (in-cluster throwaway pod with the dev store in its `/tmp`; or `internal_base_url` override + a publicly resolvable host) and re-probe. **NEVER classify a connect failure as parity.**
 
-### B2. Copy `coding-free2` + its credential from PRIMARY into DEV (D-11 mechanism A — at-rest ciphertext via the store pkg; admin-GET→POST is NOT viable)
+### B2. Copy `coding-free2` + its credential from PRIMARY into DEV (R4 — in-pod decryption; the MASTER KEY NEVER LEAVES ANY POD; admin-GET→POST NOT viable)
+- **READ THE LIVE ROW FIRST (Reviewer — the brief's fields may not match reality):** do NOT hardcode the model fields. Read the live `coding-free2` row (actual provider / internal_model / credential / enabled) — the 2026-12-02 record shows `coding-free2` **DISABLED on primary** with `internal_model = hy4-flash-free`, while ADDENDUM 2 names `subq-savant-1.4-free`. Reconcile: the DEV copy carries the LIVE provider/model/credential values, `enabled=true` **on the DEV copy only**, free tier confirmed, and **any discrepancy with ADDENDUM 2 is stated plainly in the B7 report**.
 - **Why not admin-GET→POST (verified):** `maskAPIKey` (`pkg/ui/server.go:2943`) masks the key in every credential GET (`:2960`, `:3027`, `:3061`, `:3130`), and credentials are encrypted at rest (`crypto.Decrypt` at `store.go:2299`). A masked/encrypted value cannot be POSTed onward as plaintext. So the admin GET→POST path is ruled out.
-- **PRIMARY path — D-11 mechanism A (fetch at-rest ciphertext READ-ONLY, no echo):** read the at-rest value from the PRIMARY store through the proxy's own store package — either a **throwaway Go program OUTSIDE the repo** using `pkg/store/database`, or an **in-pod `kubectl exec`** using the proxy's tooling. Pipe the ciphertext **without echo** into the dev model POST. **Fallback:** a read-only `psql SELECT` piped without echo.
-- **Dev proxy must decrypt with the SAME key:** start the dev proxy with the same **`INTERNAL_ENCRYPTION_KEY`** (env var name verified: `pkg/crypto/encryption.go:17`; env checked first, key-file fallback `.encryption_key` at `:19`). **Key hand-off spec (AR §8, hardened):** pin **`-c CONTAINER`** on `kubectl exec` (suppresses the "Defaulted container…" advisory that can hit stdout and corrupt the stream); the launcher **validates stdin** (non-empty, charset/length, no `"Error from server"` prefix) and **FAILS CLOSED**; run from a **script file** with `set +x` + history off (the `printenv KEY | launcher` pipe is genuinely no-echo — the value is never in argv and xtrace prints only the var name; **`KEY=$(kubectl …)` IS xtrace-expanded under `set -x`** — never do that); **never printed**. The key is a **MASTER secret** with identical hygiene (never observed; report `sha256(key)[:12]` + length only if observation is unavoidable).
-- **If the primary runs without any key** (plaintext at rest, `encryption.go:49-50`): copy the at-rest value the **same no-echo way**.
-- **Mechanism B (plaintext POST) is the explicitly-DISCOURAGED fallback** — only if A cannot read the store, and still under full hygiene.
+- **PRIMARY path (R4) — in-pod decryption on the BACKUP (daoduc) pod:** daoduc mirrors primary's data and is not serving the live ensemble lane. Use the **store package INSIDE the pod** (the key is already in that process) to decrypt, and pipe the **plaintext via a no-echo stdin hand-off DIRECTLY into the dev-store write** — never a file, never a log, never a transcript. **R4 HARD RULE: `INTERNAL_ENCRYPTION_KEY` is NEVER extracted from any pod, NEVER written to any file, NEVER echoed anywhere** — the round-2 "fetch the at-rest ciphertext / start dev with the same key" recipe is **SUPERSEDED** (it would have moved the master key).
+- **Pipe discipline (unchanged):** pin **`-c CONTAINER`** on `kubectl exec` (suppresses the "Defaulted container…" advisory that can corrupt the stream); the receiving launcher **validates stdin** (non-empty, charset/length, no `"Error from server"` prefix) and **FAILS CLOSED**; run from a **script file** with `set +x` + history off; the plaintext transits the pipe once and is never observed.
+- **Fallback:** if the credential row is missing/differs on backup and PRIMARY is the only source — read-only in-pod decryption on the **PRIMARY pod ONLY if it does not violate the "do not touch the primary" fence**; otherwise **HOLD Leg B and escalate to the Emperor for explicit go**.
+- **Plaintext-at-rest case** (`encryption.go:49-50`, no key configured): copy the value the same no-echo in-pod way.
 - Dev credential: the copied credential id is **REMAPPED** in the dev model's `credentials[]`; the dev model gets a fresh id `coding-free2-responses-test`.
-- Dev model fields: `api_type="responses"`, `secondary_upstream_model="subq-savant-1.4-free"`, `internal_model="subq-savant-1.4-free"`.
-- **Report ONLY:** `sha256(api_key)[:12]` + key length + provider + base_url + dev credential id. No plaintext, ever. (Same report-only discipline for the master key: nothing observed unless unavoidable.)
-- **Hygiene:** credentials (and the master key) never in repo/worktree files, committed config, fixtures, logs, transcripts. Scrub any temporary files holding them (tmp path outside the worktree, delete after).
+- Dev model fields: `api_type="responses"`; `secondary_upstream_model` / `internal_model` = the **LIVE row's** internal_model (reconciled against ADDENDUM 2's `subq-savant-1.4-free`; discrepancies reported); BaseURL set explicitly on the dev copy (B1.5).
+- **Report ONLY:** id/marker references (dev credential id, dev model id); `sha256(api_key)[:12]` + length **only if observation is unavoidable**. No plaintext, ever. The master key is NEVER in the report at all.
+- **Hygiene:** credentials and key material never in repo/worktree files, committed config, fixtures, logs, transcripts; scrub any temporary artifacts (tmp outside the worktree, delete after).
 
 ### B3. WIRE-SHAPE VERIFICATION FIRST (gate for the whole leg — THREE arms per AR B12)
 - **Arm 1 — transport:** did the dev host REACH the upstream at all? (B1.5 pre-check recorded). **DNS/connect failure = TRANSPORT problem — fix transport (in-cluster throwaway pod, or `internal_base_url` override + public host) and re-probe. NEVER classify as parity.**
-- **Arm 2 — protocol:** does opencode serve `POST /v1/responses` for `subq-savant-1.4-free`? Observe the **upstream status** of the responses attempt (request log / attempt log). **If `404`/`405` (or otherwise unsupported) FROM A REACHED HOST:** the real leg becomes the **PARITY/BASELINE** leg — prove `api_type=chat_completions` is **byte-unchanged** against a REAL upstream and **STATE THAT PLAINLY**. **Never** report a responses-path pass the upstream did not accept.
+- **Arm 2 — protocol:** does opencode serve `POST /v1/responses` for the **LIVE row's internal_model** (B2 read it — do not assume ADDENDUM 2's `subq-savant-1.4-free`)? Observe the **upstream status** of the responses attempt (request log / attempt log). **If `404`/`405` (or otherwise unsupported) FROM A REACHED HOST:** the real leg becomes the **PARITY/BASELINE** leg — prove `api_type=chat_completions` is **byte-unchanged** against a REAL upstream and **STATE THAT PLAINLY**. **Never** report a responses-path pass the upstream did not accept.
 - **Arm 3 — parameter acceptance (S2):** is `include:["reasoning.encrypted_content"]` + `store:false` accepted (200) or 400'd on a NON-reasoning model? Record the outcome — it adjudicates the unconditional-`include` rule (AR §11).
 - If arms 1-3 pass: proceed to B4.
 
@@ -97,7 +103,7 @@ Few calls (**≤4–6 total** — supersedes the D-11 "≤3-4" / REAL-7 "≤6" d
 - (c) **one tool-call round-trip** IF the model supports function calling — if not, **state it** and rely on Leg A for backend AC #2 (tool-call translation).
 
 ### B7. Separate real-leg report
-- Wire path exercised (secondary hedge vs direct branch); provider/model; **what the real run proved that mocks could not**; observed flakiness; **wire-shape outcome** (responses accepted OR parity-baseline).
+- Wire path exercised (secondary hedge vs direct branch); provider/model **as read from the LIVE row** (B2) with any ADDENDUM-2 discrepancy stated; **what the real run proved that mocks could not**; observed flakiness; **wire-shape outcome** (responses accepted OR parity-baseline); **role-first shapes covered per the REAL-3 extension (GAP-1)**.
 
 ---
 
@@ -111,7 +117,7 @@ Few calls (**≤4–6 total** — supersedes the D-11 "≤3-4" / REAL-7 "≤6" d
 
 ## AC execution checklist (points at `requirements.md`)
 
-Execute every Leg-A row (mocked) and every **REAL-1..REAL-7** row from `requirements.md`; tick each with the evidence leg that covered it. Explicitly mark any REAL row degraded to parity by B3 and why.
+Execute every Leg-A row (mocked) and every **REAL-1..REAL-7** row from `requirements.md`; tick each with the evidence leg that covered it. Explicitly mark any REAL row degraded to parity by B3 and why. **REAL-3 extended (GAP-1):** the real streaming coverage now includes the **role-first shapes** — a reasoning-first and a tool-first responses stream must reach the client with the leading `delta.role:"assistant"` (the T1.18c lane-guard); fold the real arm of AC-SSE-2 into REAL-3's evidence.
 
 ---
 
@@ -130,15 +136,16 @@ Execute every Leg-A row (mocked) and every **REAL-1..REAL-7** row from `requirem
 | P3-R9 | DNS/connect failure misread as "upstream lacks `/responses`" ⇒ false parity downgrade (evidence-validity blocker, AR B12) | High | **B1.5 reachability pre-check + B3 three-arm verdict**: transport failure ⇒ fix transport and re-probe, never parity |
 | P3-R10 | Uncommitted files invisible to the gate (step 7 archives HEAD) ⇒ false-green gate | Medium | **Commit-before-gate** (AR N12) |
 | P3-R11 | Fixture set under-specified (missing fields the parser reads) ⇒ Leg-A verdict invalid | Medium | **`mock-realism-audit` on the fixture set BEFORE the Leg-A verdict** (S14); non-vacuity RED set (5 items) |
+| P3-R12 | Live row differs from ADDENDUM 2 (`coding-free2` disabled on primary, `internal_model = hy4-flash-free` vs the brief's `subq-savant-1.4-free`) ⇒ wrong model/credential tested | Medium | **B2 reads the LIVE row first** (provider/model/credential/enabled); `enabled=true` on the DEV copy only; free tier confirmed; discrepancies stated in the B7 report |
 
 ---
 
 ## Exit Criteria
 
-- **Leg A:** `phase2-gate.sh <worktree>` green (steps 1-7; **committed tree** — commit-before-gate); new pins + existing parities green; **non-vacuity RED set demonstrated**; `mock-realism-audit` filed; FE suite green; tsc exact parity.
-- **Leg B:** **B1.5 reachability recorded; B3 three-arm verdict** (transport / protocol / parameter acceptance); if supported, B4/B6 evidence captured and retrieval proven via `race_secondary_model_used` + attempt status; if unsupported FROM A REACHED HOST, parity/baseline proven against a real upstream and stated plainly. **Reported separately from Leg A.** Bounding harmonized (≤4–6 calls, one per-call timeout).
+- **Leg A:** `phase2-gate.sh <worktree>` green (steps 1-7; **committed tree** — commit-before-gate); new pins + existing parities green; **non-vacuity RED set demonstrated (incl. the GAP-1 role-guard RED)**; `mock-realism-audit` filed; **PG dialect smoke GREEN (A5, R3)**; FE suite green; tsc exact parity.
+- **Leg B:** **B2 read the LIVE row first** (provider/model/credential/enabled reconciled; `enabled=true` on the dev copy only; free tier confirmed); **B1.5 reachability recorded; B3 three-arm verdict** (transport / protocol / parameter acceptance); if supported, B4/B6 evidence captured and retrieval proven via `race_secondary_model_used` + attempt status; if unsupported FROM A REACHED HOST, parity/baseline proven against a real upstream and stated plainly. **Reported separately from Leg A.** Bounding harmonized (≤4–6 calls, one per-call timeout). **R4: the master key never left any pod.**
 - Rollback anchor recorded (with the corrected rollback-safety rationale).
-- AC checklist complete against `requirements.md` (Leg-A rows + REAL-1..7 incl. the three-arm REAL-1).
+- AC checklist complete against `requirements.md` (Leg-A rows + REAL-1..7 incl. the three-arm REAL-1 and the REAL-3 role-first extension).
 
 ---
 

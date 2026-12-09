@@ -2,7 +2,7 @@
 
 Commission: **wi-ac82df5d** · worktree `llm-supervisor-proxy-wt-responses-api-adapter`
 (branch `feature/responses-api-adapter`, base `latest@298d1c7a`) · 2026-12-09.
-Author: planning WORKER (skill `technical-analysis`) · Status: **Draft — Ready for planner review**.
+Author: planning WORKER (skill `technical-analysis`) · Status: **Reconciled — Rulings R1–R5 (Round 3) recorded; aligned with `architecture-recommendation.md` (round-2 corrections) + the Reviewer's round-3 findings. Ready for planner/implementation.**
 Basis: the three authoritative research files in this plan dir
 (`research-backend-binding.md`, `research-provider-reasoning.md`, `research-frontend.md`) plus
 read-only WORKTREE verification of every load-bearing line (main checkout is stale — never used).
@@ -30,7 +30,10 @@ untouched (D2 precedent — the MiniMax translator gate is the closest analogue)
 Two evidence legs are required (ADDENDUM 2, binding): (i) the mocked `/v1/responses` suite in CI, and
 (ii) a bounded REAL-upstream dev leg against the primary's `coding-free2` model
 (`opencode` / `subq-savant-1.4-free`, free tier), reported separately. Wire-shape is verified FIRST;
-a 404/405 makes it a parity/baseline leg only, said plainly.
+a 404/405 makes it a parity/baseline leg only, said plainly. Round-3 refinements: the leg READS THE LIVE
+ROW first (D-4/W4 — `coding-free2` is DISABLED on primary and its upstream model may be
+`hy4-flash-free`), and the master key never leaves any pod (D-11/R4 — in-pod decryption on the daoduc
+backup pod).
 
 ---
 
@@ -224,10 +227,17 @@ gated on `useResponses`, mirroring the proven `ReasoningSplit` setter (`:682-690
 - **B4 (RULED — additive interface widening):** add `ReasoningEffort string` + `Metadata map[string]any`
   (omitempty; nil ⇒ byte-identical) to `pkg/providers.ChatCompletionRequest`; set them (plus `TopP`, and
   `max_completion_tokens → MaxTokens` fallback) via gated typed setters when `useResponses`.
+- **R2 (RULED) — `tools[].strict`:** add `Strict *bool json:"strict,omitempty"` on `ToolFunction`
+  (interface.go:85-95) + READ it in the request build (allowlist builder) + a golden pin. Same additive
+  acceptance as B4 (nil ⇒ byte-identical; `strict` is currently DROPPED by the converter, :1307-1330).
 - **B3:** gate `TranslateOpenAIToolChoiceToAnthropic` OFF when `useResponses` (the decision is known at
   `:536-563`, BEFORE conversion at `:667`) and map the CC-native `tool_choice` domain natively.
-- **S4 completeness:** propagate image `detail` (object→string + sibling detail), skip assistant messages
-  with empty content and no tool_calls, define non-leading `system` messages, keep first-encrypted-wins.
+- **S4 / W13 — image `detail`: CORRECTED — parity is preserved by NOT propagating.** Client-supplied image
+  `detail` is NOT populated on ANY lane today: `ImageURL.Detail` exists on the type
+  (interface.go:118-122) but no construction site populates it, and the race-lane converter sets ONLY
+  `URL` (race_executor.go:1225-1232). The responses request build therefore does the same (URL-only
+  `input_image`), the image-`detail` propagation item is DROPPED from the golden, and the golden asserts
+  the CC-native shape (no fabricated `detail`).
 
 ### What would change the recommendation
 If a future requirement needs CLIENT-facing Responses support (clients POSTing `/v1/responses` to the
@@ -334,8 +344,9 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
      (`item.type=="reasoning"`, `encrypted_content`, `id`) into
      `Response.Choices[0].Message.ReasoningDetails` — entry `type:"reasoning.encrypted"`, `id`,
      `data` (the `Data` field from Option 1).
-  2. `handleInternalStream`'s done arm (race_executor.go:1082-1156) gains **ONE additive emission**:
-     when the details exist, emit a **dedicated CC chunk immediately BEFORE the finish chunk — RULED
+  2. `handleInternalStream`'s done arm (race_executor.go:1082-1156) gains ONE of the TWO lane-guarded
+     executor touches (GAP-1 — the earlier "exactly ONE additive emission" claim is CORRECTED): emit a
+     **dedicated CC chunk immediately BEFORE the finish chunk — RULED
      (Leader 2026-12-09)** (chosen over folding into the finish chunk's `delta` — the finish chunk's
      `delta` is `{}` today; folding details there would couple two concerns and perturb that chunk's
      shape for every path, whereas the dedicated rail keeps the finish chunk byte-identical to today's and
@@ -356,6 +367,19 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
      ```
      followed by the unchanged finish chunk (`delta:{}` + `finish_reason` + optional `usage`,
      :1115-1145), then `data: [DONE]\n\n`.
+  2b. **The SECOND lane-guarded executor touch (GAP-1) — initial-role emission from the thinking +
+      tool_call arms.** Today the role chunk fires ONLY in the content arm: `firstChunk` is declared at
+      `race_executor.go:884`, consumed at `:930-947`, and flipped `false` only at `:976` — the tool arm
+      (:993-1010) and thinking arm (:1054-1080) emit deltas with NO `role` key, and `openai.go:563-564`
+      drops empty content deltas (so a leading empty-content delta never fires the content arm either).
+      `StreamEvent` has NO role carrier (interface.go:150-158). A responses stream that is REASONING-FIRST
+      or TOOL-FIRST would therefore reach the client with no `delta.role` — violating brief §3 ("on
+      `response.created` or the first content/tool/reasoning delta, emit
+      `choices[0].delta={"role":"assistant"}`"). Fix: in the thinking + tool_call arms, when the responses
+      lane is active and this is the stream's first emitted delta, prepend the initial-role emission
+      (`delta={"role":"assistant"}`) — **LANE-GUARDED so non-responses lanes stay byte-identical.**
+      Goldens: reasoning-first stream, tool-first stream, and a non-vacuity RED arm (remove the
+      role emission → RED).
   3. **D2 pin stays satisfied:** interface_test.go:159 ("StreamEvent carries no details") holds because
      the details ride inside `Response.Message`, NOT a new `StreamEvent` field — no interface change.
   4. **Relay unchanged:** `streamResult` (handler.go:1619+) is protocol-opaque — it writes buffered
@@ -368,6 +392,10 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
      Responses request translator emits the `reasoning` input item (see the replay bullet above). On
      non-responses lanes, strip `reasoning.encrypted` entries from `ChatMessage.ReasoningDetails`
      post-hydration (S3) so the blob never re-marshals into outbound CC bodies to MiniMax/other upstreams.
+     **W6 carve-out — the strip is an explicit, TESTED behaviour, not an accident:** pinned by
+     `TestNonResponsesLane_StripsEncryptedReasoningDetails` plus a ONE-ENTRY encrypted fixture inside the
+     primary byte-identical pin (so the exact CC bytes of a chat-completions request carrying an encrypted
+     detail are proven unchanged by the strip).
   7. **Unit pin (B13):** a golden SSE test for the dedicated reasoning_details chunk — MASK the volatile
      `id`/`created` fields (normalize or compare a masked structure; the done-arm final chunk embeds
      `chatcmpl-<UnixNano>` + `time.Now()`, race_executor.go:1114-1121) or the pin flakes on first run —
@@ -383,6 +411,10 @@ how does it stay consistent with the single-winner reasoning rule and the MiniMa
   (omitempty). The dedicated pre-finish chunk only appears when encrypted details exist (responses lane).
 - Streaming encrypted continuity is delivered via the additive `delta.reasoning_details` emission — no
   relay change, no new `StreamEvent` field (D2 pin intact).
+- **Executor touch count (GAP-1):** TWO lane-guarded touches on the responses lane — (1) the done-arm
+  `delta.reasoning_details` chunk, (2) the initial-role emission in the thinking + tool_call arms (see
+  2b above). Non-responses lanes stay byte-identical (both are lane-guarded). No relay/buffer/coordinator
+  change.
 - If the upstream insists on `summary` on the reasoning item, the translator must include it
   (verified at the dev leg).
 
@@ -452,15 +484,28 @@ prove?
   live, lower `idle_timeout` to 2-3s via env/PUT and accept flakiness + two concurrent calls per
   request.
 
+**LIVE-ROW RULE (W4): Leg B READS THE LIVE PRIMARY ROW — the literals below are the EXPECTED shape, not
+assumptions.** The 2026-12-02 project note records `coding-free2` **DISABLED on primary** with
+`internal_model` **`hy4-flash-free`**; ADDENDUM 2 names provider `opencode` / upstream model
+`subq-savant-1.4-free`. Therefore step 0 of the real leg is: READ the live `coding-free2` row (actual
+provider / upstream model / credential / enabled state) through the proxy's own store surface, then:
+- set `enabled=true` on the **DEV copy ONLY** (never on primary);
+- confirm free tier (no paid-spend concern) from the live row;
+- **report any discrepancy against ADDENDUM 2 plainly** — the upstream model the dev copy points at may be
+  **`hy4-flash-free`, not `subq-savant-1.4-free`** (or the provider may differ). The dev copy uses the
+  LIVE row's actual values for `internal_model`/`secondary_upstream_model`; `subq-savant-1.4-free` below
+  reads "the live row's upstream model name".
+
 **Exact real-leg flow (dev model `coding-free2-responses-test`: credential = copied opencode
-credential, `internal_model` = `subq-savant-1.4-free`, `secondary_upstream_model` =
-`subq-savant-1.4-free`, `api_type` = `responses` (RULED name — D-5)):**
+credential, `internal_model`/`secondary_upstream_model` = the LIVE row's upstream model name — expected
+`subq-savant-1.4-free` per ADDENDUM 2, possibly `hy4-flash-free` per the 12-02 note, `api_type` =
+`responses` (RULED name — D-5)):**
 1. `executeInternalRequest` enters, `useSecondary=true` (:515).
 2. Secondary branch (:536-563): `directGetModel` (:540) fetches the row; guard requires BOTH
-   `SecondaryUpstreamModel != ""` AND `InternalModel != ""` (:541) — both set.
+   `SecondaryUpstreamModel != ""` AND `InternalModel != ""` (:541) — both set (from the LIVE row's values).
 3. `ResolveInternalConfigWithAffinity(req.modelID, req.conversationKey)` (:543) — the SAME primary-pool
    resolution (credential inherited, base URL inherited).
-4. `internalModel = modelConfig.SecondaryUpstreamModel` (:545) — `subq-savant-1.4-free`.
+4. `internalModel = modelConfig.SecondaryUpstreamModel` (:545) — the live row's upstream model name.
 5. Read `modelConfig.APIType` ("responses") at the seam; `:606-611` finalizes provider/
    apiKey/baseURL/internalModel; `newProviderClientWithAPIType(..., "responses")` (:613) builds the
    ResponsesProvider; the request translator POSTs `{baseURL}/responses`.
@@ -522,7 +567,10 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
   - **3 dummy scans × 21 `&dummy`:** `store.go:1636`, `:1784`, `:1862`.
   - **2 bind lists:** `:1656-1678` (20 args), `:1803-1824` (19 + id); **1 struct** `:523-556`; **4 mapping
     sites** `:1034`, `:1161`, `:1245`, `:1374`; INSERT `querybuilder.go:94-100`/`:121-125`; UPDATE
-    `:136-157`/$16→$20, `:159-180`.
+    `:136-157`/$16→$20, `:159-180`; **PLUS the 19TH SQL SITE — the PG upsert `EXCLUDED` set list**
+    (`querybuilder.go:102-118`; `api_type = EXCLUDED.api_type` joins the existing per-column set list, so
+    an upsert of an existing row must carry the new column too — SQLite's `INSERT OR REPLACE` carries it
+    via the full-row replace at `:121-125`).
   - **The outage path:** `modelSelectColumns*` → `modelSelectQuery` → `GetModelStrict`/`GetModelByNameStrict`
     (`:1455/:1461`) → the cache decorator's single-row fill (`modelscache/models.go:520/:559/:910`).
     Scan-at-22 with SELECT-at-21 = `sql: expected 21 destination arguments in Scan, not 22` →
@@ -575,10 +623,14 @@ Where does the flag live (column vs JSON), what is it named, and what is the mig
 - Validation: `api_type` only meaningful when `secondary_upstream_model` non-empty (reject unknown enum
   values); mirror in `models.Validate` (§:1129-1134 neighbourhood) + `ValidateKindRules` kind rejections
   (inherits image-gen/decision/group gates) + store mirror (`store.go:2089-2094`) + server POST/PUT gates
-  (:1259-1267/:1817-1825 twins). Unknown values ⇒ 400 `{error: …}` (house style). Add `api_type` to the
+  (:1259-1267/:1817-1825 twins). Unknown values ⇒ 400 `{error: …}` (house style). **NormalizeAPIType
+  (B-1):** a normalization helper applied on the read/write paths — an unknown stored literal ⇒
+  `chat_completions` + a WARN log + a dedicated test (never crash a read on a legacy/unknown value; the
+  400 gate above stays for POST/PUT input validation). The known-incompatible-provider WARN
+  (minimax/9router/anthropic/gemini/typesafe + `responses`) is **SERVER-LOG-ONLY** — no FE surface, no
+  rejection. Add `api_type` to the
   `kind_rules_parity_test.go` `marshalBrokenModel` payload builder (`:148-165`) or every parity case
-  silently omits it (S11). WARN-only (not reject) for known-incompatible providers + `responses`
-  (minimax/9router/anthropic/gemini/typesafe) — the factory refusal in D-2's S1 is the narrow runtime
+  silently omits it (S11). The factory refusal in D-2's S1 is the narrow runtime
   backstop. (NICE, pre-existing, documented not fixed: `handleValidateModel` never calls
   `ValidateKindRules`, so the FE validate button reports `responses`-without-secondary as valid.)
 - Rollback: additive column ⇒ **image-only rollback**; down file is a manual operator artifact.
@@ -628,14 +680,26 @@ chat_completions byte-compat?
    `CompletionTokensDetails *{ReasoningTokens int}`, emitted CC-keyed
    (`prompt_tokens_details.cached_tokens` / `completion_tokens_details.reasoning_tokens`) on the
    translated CC response. nil ⇒ byte-identical (omitempty).
-2. Drop detail tokens (lose the brief-required breakdown).
+2. Drop detail tokens (LOSES the brief §2-mandated breakdown — rejected).
 3. Extend `store.Usage` + metering (bigger, persists new columns — out of scope).
 
 ### Recommendation
-**Option 1.** Add the two `omitempty` pointer fields to `providers.Usage`; the ResponsesProvider fills
-them from `*_tokens_details` when present; the 3 ints stay the source of truth for meter/store/final-chunk
-(the additive fields are client-facing only, never persisted in v1). Byte-compat for chat_completions:
-when nil the marshaled JSON is identical (`interface_test.go:16` CC round-trip pin re-run).
+**Option 1 — RULED (R1, Leader 2026-12-09).** Implemented as **T1.14a**: an additive
+`pkg/providers` widening (the two `omitempty` pointer fields on `providers.Usage`) with
+**mapped-when-present / byte-identical-when-absent** semantics — the ResponsesProvider fills them from
+`input_tokens_details.cached_tokens` / `output_tokens_details.reasoning_tokens` when present, leaves them
+nil otherwise; the 3 ints stay the source of truth for meter/store/final-chunk (the additive fields are
+client-facing only, never persisted in v1). Byte-compat for chat_completions: when nil the marshaled JSON
+is identical (`interface_test.go:16` CC round-trip pin re-run).
+
+- **NOT covered by B4:** this is its OWN additive widening with its own acceptance (a non-stream golden
+  asserting the CC-keyed breakdown fields appear when the upstream supplies them and are ABSENT when it
+  does not). B4's ruling covers `ReasoningEffort`/`Metadata` on `ChatCompletionRequest` only.
+- **STREAMING CARRIER — explicit:** on the responses lane, usage breakdowns ride the TERMINAL
+  `response.completed` chunk's `usage` object (the existing final-chunk usage injection,
+  race_executor.go:1130-1145 — the breakdown sub-objects are carried INSIDE that CC-keyed `usage` map,
+  `prompt_tokens_details`/`completion_tokens_details` alongside the 3 ints). Absent details ⇒ the usage
+  object carries only the 3 ints ⇒ byte-identical to today's shape.
 
 ### Consequences & risks
 - One additive struct change; all existing consumers ignore the new fields (they read the 3 ints).
@@ -744,7 +808,7 @@ advance-block → async meter?
   (openai.go:314-321), retryable = 429/500/502/503/504 (:329-335), Retry-After parsed (:352-354).
 - Error envelope writers: `sendErrorUpstream` (handler.go:623-627, v208 passthrough) is the PRE-first-byte
   path. The POST-commit wire shape is written by `streamResult`'s Done-case inline envelope
-  (`handler.go:1804-1815`), NOT by `sendSSEErrorUpstream` (handler.go:650-658) — same wire shape
+  (`handler.go:1791-1823`), NOT by `sendSSEErrorUpstream` (handler.go:650-658) — same wire shape
   (`data: {error…}`, then no `[DONE]`), but the upstream type/code passthrough differs (S8: correct the
   record, don't change the path — pre-existing and shared with all providers).
 - Advance block: `clientAttributableStatuses = {400,413,415,422}` (cred_failover_class.go:181-186);
@@ -758,14 +822,14 @@ advance-block → async meter?
 | Responses source | ProviderError {StatusCode, Message, Retryable, ErrorType, ErrorCode, RetryAfter} | CC envelope | Advance-block | Async meter |
 |---|---|---|---|---|
 | Non-stream HTTP 4xx/5xx `{"error":{code,message,type}}` or `{"code","message"}` | StatusCode=status; Message=error.message else RAW body; Retryable=status∈{429,500,502,503,504}; ErrorType/ErrorCode from body; RetryAfter from header | pre-first-byte → `sendErrorUpstream` (status + upstream type/code) | 400/413/415/422 ⇒ BLOCK (except model-not-in-plan 400 ⇒ advance); 401/403 ⇒ advance; 429 ⇒ limit-class (skip cache, advance); 5xx ⇒ advance | feeds `sha256(type\|code\|status)` |
-| In-stream `response.failed` (payload `response.error{code,message}` / `response.status`) | same mapping from `response.error` (Message fallback = event JSON) | post-commit → `streamResult` Done-case inline `data:{error…}` envelope at handler.go:1804-1815 (200 already sent; error inside stream, NO `[DONE]`) | same as status | same |
-| In-stream `error` event (`{type:"error", code, message, param}`) | StatusCode = event-implied (use 502 default unless `code` maps); Message=message; Retryable by class | post-commit → `streamResult` Done-case inline envelope (handler.go:1804-1815) | same | same |
+| In-stream `response.failed` (payload `response.error{code,message}` / `response.status`) | same mapping from `response.error` (Message fallback = event JSON) | post-commit → `streamResult` Done-case inline `data:{error…}` envelope at handler.go:1791-1823 (200 already sent; error inside stream, NO `[DONE]`) | same as status | same |
+| In-stream `error` event (`{type:"error", code, message, param}`) | StatusCode = event-implied (use 502 default unless `code` maps); Message=message; Retryable by class | post-commit → `streamResult` Done-case inline envelope (handler.go:1791-1823) | same | same |
 | `response.incomplete` (`status:"incomplete"`, `reason:"max_output_tokens"`) | **NOT an error** — map to `finish_reason:"length"` with the content/usage received | normal 200 / finish chunk | — (success semantics) | — |
 | `response.completed` | success — usage captured (D-6) | normal | — | — |
 
 - **Pre-first-byte vs post-commit:** before the first client byte, a failure takes the HTTP-status path
   (`sendErrorUpstream`, handler.go:623-627); after content has started, it is surfaced by `streamResult`'s
-  Done-case inline `data: {error…}` envelope (`handler.go:1804-1815`) — content-so-far + ONE error event +
+  Done-case inline `data: {error…}` envelope (`handler.go:1791-1823`) — content-so-far + ONE error event +
   **no `[DONE]`**. (`sendSSEErrorUpstream` handler.go:650-658 is a different writer with the same wire
   shape; the stream lane routes through the Done-case path — S8.) The provider returns a `ProviderError`
   for both; `handleInternalStream` surfaces it (:1184-1190) and the coordinator's failure path closes the
@@ -875,46 +939,41 @@ bounding, the tool-support caveat, and separate reporting?
 ### Recommendation
 **Isolated dev store (mechanism):** start the dev proxy with
 `DATABASE_URL=sqlite:/tmp/<session>/dev-config.db`, `HOME=$(mktemp -d)`, an explicit `PORT` (never
-9797), and the SAME `INTERNAL_ENCRYPTION_KEY` as the source (delivered per the no-echo hand-off below).
-NEVER the real `~/.config` DB, NEVER the live `DATABASE_URL`.
+9797), and the SAME `INTERNAL_ENCRYPTION_KEY` as the source (delivered per the R4 in-pod decryption path
+below). NEVER the real `~/.config` DB, NEVER the live `DATABASE_URL`.
 
-**Credential copy (mechanism — recommend A):**
-- **(A) Ciphertext + shared key (RECOMMENDED).** Read the PRIMARY credential row's **at-rest ciphertext**
-  (`api_key` column) via the **proxy's OWN store package** — a throwaway Go program OUTSIDE the repo
-  using `pkg/store/database` read-only against the live `DATABASE_URL` (or an in-pod exec using the
-  proxy's tooling); a read-only `psql SELECT` piped without echo is an acceptable fallback. The output is
-  piped straight into a `sqlite3` INSERT against the dev DB. The dev proxy decrypts in-process because it
-  holds the same key (`store.go:2297-2299`). **No plaintext ever exists outside process memory.**
-  NEVER a write to primary. This satisfies ADDENDUM 2 rule 2 (truncated sha256 prefix + length only if
-  observation is unavoidable).
-- **MASTER-KEY HYGIENE (`INTERNAL_ENCRYPTION_KEY` is a master secret — identical constraints to the
-  credential):** never echoed, logged, written to any file, captured in a shell variable with `set -x`/
-  history on, or present in a transcript; **preferably never observed at all** (sha256-prefix+length only
-  if truly unavoidable). **No-echo hand-off spec:** `kubectl exec -c CONTAINER … -- printenv
-  INTERNAL_ENCRYPTION_KEY | <dev launcher reading stdin>` — **pin `-c CONTAINER`** (suppresses the
-  "Defaulted container…" advisory that would corrupt the stream) and **read stdin, not argv** (`KEY=$(…)`
-  IS xtrace-expanded under `set -x`; a pipe is not). The launcher **validates stdin** (non-empty, correct
-  charset/length, rejects any `Error from server` prefix) and **FAILS CLOSED** — it never passes a bad
-  value to the child. Run from a **script file with `set +x` + history off**; no `env`/`printenv` output to
-  the terminal. Report `sha256(key)[:12]` + length only if a check is needed. Source is the env var
-  (encryption.go:52-56 — checked FIRST, key file only as fallback :40-47; unset ⇒ encryption
-  disabled/plaintext passthrough :49-50), so piping the env var is the natural route and no key file need
-  be written to disk on the dev host.
-- **PRIMARY with NO key configured:** if the PRIMARY runs WITHOUT any key (env unset and no
-  `.encryption_key` file ⇒ plaintext at rest, encryption.go:49-50), the at-rest value IS the plaintext —
-  mechanism A still applies unchanged (copy the at-rest value without echo; never materialize it in a
-  shell variable, file, log, or transcript), and the dev proxy needs no key.
-- **(B) Plaintext re-entry via POST `/fe/api/credentials`** (server.go:2951) — requires materializing the
-  plaintext in a shell variable (the exact env-capture pattern the house has been burned by 3×). Use ONLY
-  if (A) is impossible; never echo; never log.
+**Credential copy (mechanism — RULED R4: the master key NEVER leaves any pod):**
+- **PREFERRED PATH — in-pod decryption on the BACKUP (daoduc) pod.** The daoduc pod mirrors the primary's
+  data (deliberate 2026-11-17 resync) and is not serving the live ensemble lane. Run the store package
+  INSIDE the pod (read-only against the pod's own DATABASE_URL) to decrypt the `coding-free2` credential
+  row in-process; the plaintext is piped via a **no-echo stdin hand-off DIRECTLY into the dev-store
+  write** (pod → `kubectl exec` pipe → dev-host writer reading stdin that performs the dev INSERT /
+  POST /fe/api/credentials) — never a file, never a log, never a transcript. **NO key extraction
+  anywhere**: there is NO `kubectl exec … printenv INTERNAL_ENCRYPTION_KEY` step, the master key is never
+  read out of any pod, never written to any file, never echoed anywhere.
+- **Fallback if the row is missing/differs on backup:** primary is the only source ⇒ **read-only in-pod
+  decryption on the PRIMARY pod ONLY if it does not violate the "do not touch the primary" fence**
+  (read-only store read, no live-store write, no request-path impact); **otherwise HOLD Leg B and
+  escalate to the Emperor for explicit go.**
+- **Secret hygiene unchanged:** id/marker references only in anything written down; truncated
+  sha256 prefix + length only if observation is unavoidable; the dev copy is labeled
+  `coding-free2-responses-test`; never a file, log, or transcript.
 - **Credential id REMAP**: the dev model's credentials list references the NEW dev credential id (assigned
   by the dev store on insert), NOT the primary id.
+- **PRIMARY with NO key configured:** if the PRIMARY/BACKUP runs WITHOUT any key (env unset and no
+  `.encryption_key` file ⇒ plaintext at rest, encryption.go:49-50), the at-rest value IS the plaintext —
+  the R4 in-pod path still applies unchanged (the in-pod store read returns the plaintext; pipe it
+  without echo straight into the dev-store write; never materialize it in a shell variable, file, log, or
+  transcript), and the dev proxy needs no key. Shell-variable materialization of the plaintext (the old
+  "(B) re-entry" route) is FORBIDDEN — it is the exact env-capture pattern the house has been burned by
+  3×; the R4 stdin pipe replaces it.
 
 **Model copy:** create the dev model `coding-free2-responses-test` on the DEV proxy (POST `/fe/api/models`
 or a store insert): `internal=true`, provider/credential = the copied opencode credential,
-`internal_model=subq-savant-1.4-free`, `secondary_upstream_model=subq-savant-1.4-free`,
-`api_type=responses` (RULED name — D-5). **WRITE ONLY TO DEV** — the live-store-mutation fence stands
-(never touch the primary/live model or credential rows).
+`internal_model`/`secondary_upstream_model` = the LIVE row's upstream model name (W4 — read the live row
+first; expected `subq-savant-1.4-free`, possibly `hy4-flash-free`),
+`api_type=responses` (RULED name — D-5). Set `enabled=true` on the DEV copy ONLY. **WRITE ONLY TO DEV** —
+the live-store-mutation fence stands (never touch the primary/live model or credential rows).
 
 **Scope: CONFIRMED dev-only by Leader ruling 2026-12-09** — isolated dev store, READ primary / WRITE dev
 only, no live smoke on primary, mocked suite carries backend AC #2 if the real model lacks function
@@ -961,7 +1020,7 @@ discipline) — but prefer (A) and escalate if blocked.
 
 ---
 
-## RISKS (top 14)
+## RISKS (top 19)
 
 | # | Risk | Severity | Mitigation | Owning phase |
 |---|------|----------|------------|--------------|
@@ -977,9 +1036,14 @@ discipline) — but prefer (A) and escalate if blocked.
 | 9 | **FE payload-type drift** (`ModelForm.onSave` + `ModelsTab.handleSaveModel` data type both enumerate fields) | MEDIUM | Add in both; tsc parity gate | FE (D-5) |
 | 10 | **Gate determinism** (vitest from `pkg/ui/frontend`; tsc baseline exact parity; double-build determinism) | MEDIUM | Follow `phase2-gate.sh` steps 4/5/7 exactly | Verification |
 | 11 | **Held-primary ship risk** (primary rollout may be held by the known Hetzner node outage) | LOW/MED | S5 entry condition (ruled §Rulings): render diff + `kubectl get nodes` (k3s-agent-x8) + rollback anchor; HOLD S5 on pre-flight fail, never force | Deploy/§Rulings |
-| 12 | **Credential-hygiene** on the real leg (live credential → transcript) | CRITICAL | Ciphertext fetched via the proxy's own store package + shared-key mechanism; no plaintext materialization; sha256 prefix + length only; **master `INTERNAL_ENCRYPTION_KEY` handled with identical hygiene (no echo/log/file/transcript; piped-stdin hand-off; `set +x`)** | Dev leg (D-11) |
+| 12 | **Credential-hygiene** on the real leg (live credential → transcript) | CRITICAL | R4: master key NEVER leaves any pod — in-pod decryption on the backup (daoduc) pod via the store package, plaintext piped no-echo DIRECTLY into the dev-store write; no plaintext materialization; sha256 prefix + length only if observed | Dev leg (D-11) |
 | 13 | **Leg-B false parity** (a DNS/connect failure misread as "upstream lacks /responses") | HIGH | B1.5 baseURL-reachability pre-check before the probe; third arm = transport problem (fix/re-probe), NEVER parity (B12) | Dev leg (D-11) |
 | 14 | **D-3 done-arm nil-panic** (degenerate usage-only done has nil `Choices`) | HIGH | Nil-guard `Response/Choices/Message` before reading `ReasoningDetails` (B6) | Backend adapter (D-3) |
+| 15 | **PG-unverified at S5** (036 never run against real PostgreSQL; PG-path tests skip — `phase2-gate.sh:39` never sets `TEST_DATABASE_URL`) | HIGH | R3: throwaway-PG smoke (036 up+down + strict-read) REQUIRED before S5; no reachable throwaway PG ⇒ HOLD S5 + escalate | Schema/Ship (D-5/Rollback) |
+| 16 | **Master key leaves a pod** (env-extraction routes materialize the master secret off-cluster) | CRITICAL | R4: key NEVER leaves any pod — in-pod decryption (backup/daoduc preferred; primary read-only only if the fence permits, else HOLD + escalate); no `printenv` extraction anywhere | Dev leg (D-11) |
+| 17 | **Anchor unverified** (S5 gated on an unverified/never-run revision) | HIGH | R5: S9 BEFORE S5; anchor = verified-running daoduc state; daoduc down/unhealthy or pool degraded ⇒ HOLD + escalate (external human action) | Ship/§Rulings |
+| 18 | **Role chunk missing on reasoning/tool-first streams** (firstChunk flips only in the content arm :884/:930-976; tool/thinking arms emit no role) | HIGH | GAP-1: second lane-guarded executor touch — initial-role emission in the thinking + tool_call arms; goldens reasoning-first + tool-first + non-vacuity RED | Backend adapter (D-3) |
+| 19 | **Live-row drift** (`coding-free2` DISABLED on primary; `internal_model` may be `hy4-flash-free`, not ADDENDUM-2's `subq-savant-1.4-free`) | MEDIUM | W4: Leg B READS THE LIVE ROW first; `enabled=true` on the DEV copy only; discrepancies reported against ADDENDUM 2, never assumed away | Dev leg (D-4/D-11) |
 
 Bonus (LOW): MiniMax gate interaction — `api_type=responses` only meaningful for OpenAI-compatible
 providers; factory refusal `minimax+responses` + skip the executor gate on `useResponses` + WARN at
@@ -989,6 +1053,13 @@ POST/PUT (S1); document, never attach responses to MiniMax.
 
 ## Rollback / compatibility posture
 
+- **PG SMOKE REQUIRED BEFORE S5 (R3 — RULED):** a throwaway PostgreSQL — a docker container, or a
+  throwaway DB on the local dev postgres (**NEVER `ensemble_dev`, NEVER any live DB**) — MUST run
+  `RunMigrations` 036 **up AND down** + a strict-read smoke (22-col SELECT/scan matrix through
+  `GetModelStrict`/`GetModelByNameStrict`) BEFORE the daoduc deploy. If no throwaway PG is reachable ⇒
+  **HOLD S5 and escalate**; "PG-unverified at S5" is NOT an accepted residual risk under `Recreate`.
+  (Note: `phase2-gate.sh:39` unsets `DATABASE_URL` and never sets `TEST_DATABASE_URL`, so PG-path tests
+  SKIP today — the smoke is the only PG verification that exists.)
 - **Ship shape — NO coexistence (B11):** daoduc runs `internalOAuth2.enabled=true` ⇒ `strategy: Recreate`,
   `maxSurge: 0`, `replicaCount: 1` (`values.yaml:175`/`:3`) — the old pod is KILLED before the new starts.
   A failed boot migration is a FULL backup-host outage (not a stalled rollout), and recovery is
@@ -998,6 +1069,14 @@ POST/PUT (S1); document, never attach responses to MiniMax.
   `helm template` render diff (ONLY image differs) + `kubectl get nodes` (k3s-agent-x8 health) + rollback
   anchor confirmed. If pre-flight fails, HOLD S5 and report — never force a rollout on a degraded pool
   under `Recreate`.
+- **Rollback anchor ORDER (R5 — RULED): S9 (record the anchor) runs BEFORE S5** — the anchor is the
+  VERIFIED-RUNNING daoduc state, not an unverified/never-run revision. If daoduc is down/unhealthy or the
+  node pool is degraded at pre-flight ⇒ HOLD S5 and escalate (node recovery is an external human action —
+  `never_auto_ask_back`).
+- **S6 scope (W10) — the responses path is NOT exercised on daoduc:** S6 = quick-probe + `/healthz` +
+  `/fe/api/version` + bundle hash (+ a free-tier model call ONLY if it involves no live-store write). A
+  live `api_type` flip on daoduc would be a live-store CONFIG mutation = `never_auto_ask_back` — never
+  part of S6.
 - **Schema**: `ADD COLUMN api_type … TEXT NOT NULL DEFAULT ''` is purely additive ⇒ **image-only
   rollback**; the down file is a MANUAL operator artifact (`DELETE FROM schema_migrations WHERE
   version='036'` between down/up — the operator note S10). No data rewrite; every legacy row reads `''` ⇒
@@ -1010,6 +1089,10 @@ POST/PUT (S1); document, never attach responses to MiniMax.
   from the explicit old column lists + that runner behaviour, NOT from `coalesce`** (coalesce is house
   style; it is not what makes rollback safe). Latent DEV-ONLY caveat: SQLite `INSERT OR REPLACE`
   (`querybuilder.go:121`) would reset `api_type`; PG `ON CONFLICT DO UPDATE` preserves it.
+- **Primary follow-up — stated honestly (W11/W12):** the FE insertion for a Primary flag is one line
+  (`ApiTypeRadioGroup` after Upstream Model Name), but a Primary flag needs BACKEND plumbing — a new
+  column ⇒ the FULL lock-step (14 SELECT literals + scans + binds + DTO + FE payload enumerations) again.
+  Both await the Emperor; neither is in this commission (D-1/A3 stands as planned).
 - **Wire**: absent/`''`/`chat_completions` ⇒ the chat path is byte-identical (nil additive fields,
   omitempty). The primary path is untouched (D-1).
 - **FE**: absent ⇒ default `chat_completions` (kind precedent); `useApi.updateModel` merge carries the
@@ -1045,6 +1128,33 @@ POST/PUT (S1); document, never attach responses to MiniMax.
   a `helm template` render diff + `kubectl get nodes` (k3s-agent-x8 health) + rollback anchor confirmed.
   If pre-flight fails, HOLD S5 and report — never force a rollout on a degraded pool under `Recreate`."
 
+### Round 3 rulings (R1–R5 — BINDING, recorded verbatim)
+
+- **R1 — BUILD usage breakdowns** (brief §2 mandates mapping `input_tokens_details.cached_tokens` /
+  `output_tokens_details.reasoning_tokens` when present). Implement D-6 Option 1 as **T1.14a**: additive
+  `pkg/providers` widening, mapped-when-present / byte-identical-when-absent, non-stream golden + an
+  explicit streaming-carrier decision. Note in D-6: this widening is NOT covered by B4.
+- **R2 — ADD `tools[].strict`** (brief §1 lists `strict` in the flatten mapping). Add
+  `Strict *bool json:"strict,omitempty"` on `ToolFunction` + read it in the request build + golden — same
+  additive acceptance as B4 (nil ⇒ byte-identical).
+- **R3 — PG SMOKE REQUIRED BEFORE S5.** A throwaway PostgreSQL (docker container, or a throwaway DB on
+  the local dev postgres — NEVER `ensemble_dev`, NEVER any live DB) must run `RunMigrations` 036 up+down +
+  a strict-read smoke before the daoduc deploy. If no throwaway PG is reachable → HOLD S5 and escalate;
+  "PG-unverified at S5" is NOT an accepted residual risk under Recreate.
+- **R4 — MASTER KEY NEVER LEAVES ANY POD.** `INTERNAL_ENCRYPTION_KEY` is never extracted from a pod,
+  never written to any file, never echoed anywhere. Preferred Leg-B path: in-pod decryption on the BACKUP
+  (daoduc) pod — it mirrors primary's data and is not serving the live ensemble lane — using the store
+  package inside the pod, plaintext piped via a no-echo stdin hand-off DIRECTLY into the dev-store write
+  (never a file, never a log, never a transcript). If the credential row is missing/differs on backup and
+  primary is the only source: read-only in-pod decryption on the primary pod ONLY if it does not violate
+  the "do not touch the primary" fence; otherwise HOLD Leg B and escalate to the Emperor for explicit go.
+  Secret hygiene stands: id/marker references only; truncated sha256 prefix + length only if observed;
+  label the dev copy `coding-free2-responses-test`.
+- **R5 — ROLLBACK ANCHOR = VERIFIED RUNNING STATE.** Order S9 (record rollback anchor) BEFORE S5. The
+  anchor is the verified-running daoduc state (not an unverified/never-run revision). If daoduc is
+  down/unhealthy or the node pool is degraded at pre-flight → HOLD S5 and escalate (node recovery =
+  external human action, `never_auto_ask_back`).
+
 _Note: the D-1 report sentence and the D-8 lane behaviour were **not** among the framed questions and stand
 as planned (no objection raised) — they are not rulings._
 
@@ -1073,7 +1183,8 @@ as planned (no objection raised) — they are not rulings._
   text/reasoning/tool-call deltas, completion capture incl. `encrypted_content`, error mapping) and is
   now reflected in **D-3 (streaming encrypted continuity via a dedicated `delta.reasoning_details`
   chunk)** and **D-10 (the full streaming event→delta mapping table)**.
-- The **actual upstream wire behaviour** of opencode `POST /responses` for `subq-savant-1.4-free`
+- The **actual upstream wire behaviour** of opencode `POST /responses` for the live row's upstream model
+  (expected `subq-savant-1.4-free` per ADDENDUM 2, possibly `hy4-flash-free` per the 12-02 note — W4)
   (accept/reject; `summary` requirement; encrypted-content shape; tool support; whether the gateway
   ignores rather than 400s `include:["reasoning.encrypted_content"]` on a non-reasoning model) is
   UNVERIFIED — that is precisely the dev leg's job (D-11), and the reconciliation must not assume a pass.
@@ -1083,11 +1194,13 @@ as planned (no objection raised) — they are not rulings._
   read-only fact — a connect/DNS failure is a transport problem, never a chat-only verdict.
 - Exact **encryption-key provisioning** on both hosts (whether `INTERNAL_ENCRYPTION_KEY` is identical or
   key-file based) was not inspected beyond the mechanism (encryption.go:40-97 — env var checked FIRST
-  :52-56, key file `.encryption_key` only as fallback :40-47, unset ⇒ plaintext passthrough :49-50); the
-  dev leg's operator must confirm the key-extraction route before the ciphertext copy, and whether the
-  dev proxy can be started with the key from **piped stdin → child env** without it touching disk (the
-  env-first precedence at :52-56 means YES provided the launcher exports it to the child's environment
-  rather than writing a key file).
+  :52-56, key file `.encryption_key` only as fallback :40-47, unset ⇒ plaintext passthrough :49-50). Under
+  R4 this matters LESS: the master key never leaves any pod, so the operator needs only to confirm the
+  daoduc pod can read its own store in-process (it can — the proxy does it every request) and whether the
+  daoduc row matches the primary row (the W4 live-row read answers that first). The dev proxy still needs
+  the SAME key IF the copied material is ciphertext — confirm how the dev launcher receives the key
+  without it touching disk (env-first precedence :52-56 allows a piped-stdin→child-env export; R4 forbids
+  only extracting the key FROM a pod).
 - No builds/tests/git were run (contract); all citations are read-only worktree reads.
 
 ---
@@ -1106,18 +1219,26 @@ as planned (no objection raised) — they are not rulings._
   revision aligns to: §1 placement matrix (A/B/C), §2 Focus-1 construction (B1/B2/S1/S21a), §3 request
   translation (B3/B4), §4 SSE (B6/B7/B8/S5-S9), §5 reasoning (B5/S2/S3), §6 schema (B9/B10/S10/S11), §7 FE
   (B14/S16-S20), §8 test (B12/B13/S12-S15), §9 ship (B11/S5), §10 checklist (B1-B14/S1-S22), §11 adjudications.
+  **Anchor correction (round 3):** the AR's B8 cites `decisions.md:671-716` — that was the PRE-round-2
+  position; the D-10 mapping table now lives at **`decisions.md:789-850`** (shifted by the round-2
+  insertions). Chase B8 at the new range.
 - Worktree lines verified: `race_coordinator.go:430-539, 880-985`; `race_executor.go:496-621, 620-730,
-  725-790, 1130-1146, 1260-1280, 1199`; `handler.go:100-185, 1168-1190, 1648-1662, 1800-1815, 2131-2150,
-  2160-2180`; `internal_handler.go:30-42, 360-402`; `handler_anthropic.go:505-560, 959`; `openai.go:124-128,
-  186-210, 215-223, 310-336, 424-456, 490-512 (degenerate usage-only done, nil Choices), 640-656, 995-1035`;
-  `adapter_helpers.go:60-75`; `cred_failover_class.go:178-212`; `opencodego.go:330-340` (concrete-type
-  assert :334); `interface.go:141-158`; `memory.go:93-115`; `connection.go:60-110`; `config.go:55-80, 260,
-  266, 301, 359-360, 610-630`; `server.go:1067-1078, 1611-1622, 2027-2048, 2941-2962, 2950-3130`;
-  `store.go:1007-1029, 1115-1130, 1134-1155, 1199-1214, 1218-1239, 1346-1358 (modelSelectColumns consts),
-  1416-1437, 1499-1520, 1549-1570, 1636/1784/1862 (dummy scans), 1674/1820, 2089-2094`; `querybuilder.go:94-100,
-  121-125, 136-180, 194-284`; `migrate.go:98-108, 112-119, 203-224`; `normalizers/interface.go:1-17`;
+  725-790, 880-1011 (firstChunk decl :884, role chunk :930-947, content-arm flip :976, tool arm :993-1011
+  no role), 1054-1080 (thinking arm no role), 1130-1146, 1260-1280, 1199`; `handler.go:100-185, 1168-1190,
+  1648-1662, 1791-1823, 2131-2150, 2160-2180`; `internal_handler.go:30-42, 360-402`; `handler_anthropic.go:505-560,
+  959`; `openai.go:124-128, 186-210, 215-223, 310-336, 424-456, 490-512 (degenerate usage-only done, nil
+  Choices), 561-568 (empty-content drop), 640-656, 995-1035`; `adapter_helpers.go:60-75`;
+  `cred_failover_class.go:178-212`; `opencodego.go:330-340` (concrete-type assert :334); `interface.go:59-65,
+  112-123 (ImageURL.Detail never populated), 141-158`; `memory.go:93-115`; `connection.go:60-110`;
+  `config.go:55-80, 260, 266, 301, 359-360, 610-630`; `server.go:1067-1078, 1611-1622, 2027-2048,
+  2941-2962, 2950-3130`; `store.go:1007-1029, 1115-1130, 1134-1155, 1199-1214, 1218-1239, 1346-1358
+  (modelSelectColumns consts), 1416-1437, 1499-1520, 1549-1570, 1636/1784/1862 (dummy scans), 1674/1820,
+  2089-2094`; `querybuilder.go:94-100, 100-120 (PG upsert EXCLUDED set — the 19th SQL site), 121-125,
+  136-180, 194-284`; `migrate.go:98-108, 112-119, 203-224`; `normalizers/interface.go:1-17`;
   `translator/response.go:30-45`; `crypto/encryption.go:17-19,40-97` (env var `INTERNAL_ENCRYPTION_KEY` :17
-  checked FIRST :52-56, key file `.encryption_key` :19 only as fallback :40-47, unset⇒plaintext :49-50).
+  checked FIRST :52-56, key file `.encryption_key` :19 only as fallback :40-47, unset⇒plaintext :49-50);
+  `.agents/tester/phase2-gate.sh:31-41` (hermetic preamble; `:39` unsets `DATABASE_URL`, no
+  `TEST_DATABASE_URL` ⇒ PG tests skip).
 - Prior plan precedent: `.agents/shared/planning/secondary-upstream-model/`,
   `.agents/shared/planning/minimax-reasoning-details/`, `.agents/shared/planning/opencode-go-provider/`,
   `.agents/shared/planning/real-streaming-default/`.
