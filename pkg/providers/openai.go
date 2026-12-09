@@ -964,8 +964,9 @@ func populateReasoningFromDetails(msg *ChatMessage) {
 // for `msg["reasoning_details"]` (D1 carry). It returns a fresh
 // []ReasoningDetailEntry slice populated from a JSON-decoded
 // `[]interface{}` of `map[string]interface{}` entries, copying each
-// present field by reflection-free type assertion. Returns nil if the
-// key is absent or the value is not `[]interface{}`.
+// present field (type/id/format/index/text/data) by reflection-free
+// type assertion. Returns nil if the key is absent or the value is not
+// `[]interface{}`.
 //
 // Inputs are accepted in two equivalent shapes:
 //   - `map[string]interface{}` entries (the normal JSON-decoded case;
@@ -1030,6 +1031,14 @@ func HydrateReasoningDetails(msg map[string]any) []ReasoningDetailEntry {
 		}
 		if text, ok := rdMap["text"].(string); ok {
 			entry.Text = text
+		}
+		// B5 (Responses wire continuity): carry the opaque encrypted
+		// blob of a "reasoning.encrypted" entry. Without this branch
+		// a client-echoed data field is silently dropped at hydration
+		// and the Responses replay is dead. MiniMax reasoning.text
+		// entries never carry data, so their hydration is unchanged.
+		if data, ok := rdMap["data"].(string); ok {
+			entry.Data = data
 		}
 		out = append(out, entry)
 	}

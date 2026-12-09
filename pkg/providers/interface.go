@@ -47,6 +47,21 @@ type ChatCompletionRequest struct {
 	// reasoning_split flag (D1). Pointer type so absent-vs-false stays
 	// distinguishable; omitempty drops the wire key when nil.
 	ReasoningSplit *bool `json:"reasoning_split,omitempty"`
+
+	// ReasoningEffort is the typed carrier for the chat-completions
+	// top-level reasoning_effort knob (B4 — ruled additive widening).
+	// The Responses wire adapter maps it to reasoning.effort; it is
+	// populated ONLY by the responses lane's gated post-conversion
+	// setter. Empty (every existing lane) ⇒ omitempty drops the key, so
+	// the marshaled chat-completions body is byte-identical to before
+	// this field existed.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+
+	// Metadata is the typed carrier for the chat-completions top-level
+	// metadata object (B4 — ruled additive widening, same acceptance as
+	// ReasoningEffort: nil ⇒ byte-identical by construction). The
+	// Responses wire adapter forwards it under the same key.
+	Metadata map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // ReasoningDetailEntry mirrors the wire shape of a single MiniMax
@@ -55,13 +70,25 @@ type ChatCompletionRequest struct {
 // from depending on pkg/proxy/translator types — the translator→providers
 // direction is the allowed one. The boundary code (convertRequest,
 // extractReasoningContent) is responsible for translating between this
-// local type and the translator's ReasoningDetail when needed.
+// local type and the translator's ReasoningDetail when needed. Besides
+// the MiniMax text entries it also carries the Responses wire's
+// encrypted-reasoning entries (type "reasoning.encrypted"), whose blob
+// rides in Data (D-3/B5).
 type ReasoningDetailEntry struct {
 	Type   string `json:"type,omitempty"`
 	ID     string `json:"id,omitempty"`
 	Format string `json:"format,omitempty"`
 	Index  int    `json:"index,omitempty"`
 	Text   string `json:"text,omitempty"`
+
+	// Data is the opaque encrypted-reasoning blob of a
+	// "reasoning.encrypted" entry: the proxy puts it on a response's
+	// assistant message, the client echoes it back on the next turn,
+	// and the Responses wire adapter replays it as a reasoning input
+	// item. omitempty keeps every existing entry shape — including the
+	// MiniMax reasoning.text entries, which never carry data —
+	// byte-identical on the wire.
+	Data string `json:"data,omitempty"`
 }
 
 // ChatMessage represents a single message in a chat
@@ -74,10 +101,13 @@ type ChatMessage struct {
 	ReasoningContent string      `json:"reasoning_content,omitempty"` // For DeepSeek R1-style thinking models
 
 	// ReasoningDetails carries MiniMax-format per-message reasoning_details
-	// on request-side map→struct hydration (D1). It is intentionally NOT
-	// exported on StreamEvent (D2: openai.go's stream parser emits one
-	// thinking StreamEvent per entry directly, making the field dead surface
-	// on the stream type). omitempty drops the key when nil.
+	// on request-side map→struct hydration (D1), and — on the Responses
+	// wire — the encrypted-reasoning entries (type "reasoning.encrypted",
+	// blob in Data) a client echoes back for replay (D-3). It is
+	// intentionally NOT exported on StreamEvent (D2: openai.go's stream
+	// parser emits one thinking StreamEvent per entry directly, making
+	// the field dead surface on the stream type). omitempty drops the
+	// key when nil.
 	ReasoningDetails []ReasoningDetailEntry `json:"reasoning_details,omitempty"`
 }
 
@@ -92,6 +122,14 @@ type ToolFunction struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description,omitempty"`
 	Parameters  map[string]interface{} `json:"parameters,omitempty"`
+
+	// Strict is the chat-completions tools[].function.strict flag
+	// (R2 — ruled additive widening). The Responses wire adapter
+	// flattens it onto the function tool entry; nil (every existing
+	// lane — the converter never populated strict before this field)
+	// ⇒ omitempty drops the key, so the marshaled chat-completions
+	// body is byte-identical to before this field existed.
+	Strict *bool `json:"strict,omitempty"`
 }
 
 // ToolCall represents a tool call in a message
