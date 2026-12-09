@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,6 +136,24 @@ const (
 	KindGroup = "group"
 )
 
+// Upstream wire-protocol values of a model's SECONDARY binding
+// (`ModelConfig.APIType`; responses-api-adapter / wi-ac82df5d). The wire
+// key is `api_type` (decisions.md D-5 ruling — the brief-literal name).
+//
+// The flag is a property of the SECONDARY binding ONLY: the primary
+// path never consults it. The DB column is `models.api_type`
+// (migration 036, TEXT NOT NULL DEFAULT <empty string>); absent / NULL /
+// empty all mean chat_completions.
+const (
+	// APITypeChatCompletions is the default protocol: OpenAI
+	// /chat/completions (also the value an absent/empty flag resolves
+	// to).
+	APITypeChatCompletions = "chat_completions"
+	// APITypeResponses selects the OpenAI /v1/responses protocol for the
+	// secondary binding.
+	APITypeResponses = "responses"
+)
+
 // IsImageGen reports whether the model is served by the image
 // generation endpoint. Empty Kind is treated as chat.
 func (m *ModelConfig) IsImageGen() bool {
@@ -156,6 +175,75 @@ func (m *ModelConfig) IsDecision() bool {
 // misroute guards pass them through to the normal chat paths.
 func (m *ModelConfig) IsGroup() bool {
 	return m != nil && m.Kind == KindGroup
+}
+
+// NormalizeAPIType maps a PERSISTED api_type onto the serve-time wire
+// protocol of the secondary binding. READ/SERVE semantics ONLY — it
+// never decides write acceptance (that is ValidateAPIType's surface) and
+// never rewrites the stored value:
+//
+//   - "" / "chat_completions" ⇒ "chat_completions"
+//   - "responses"             ⇒ "responses"
+//   - anything else (a corrupt or hand-inserted row) ⇒ "chat_completions"
+//     PLUS a server-log WARN naming the offending value.
+//
+// Never break serving on a bad row, never serve a garbage protocol. The
+// one production consumer is the executor's secondary-branch read
+// (pkg/proxy/race_executor.go); the admin GET returns the stored value
+// raw and does NOT normalize.
+func NormalizeAPIType(s string) string {
+	switch s {
+	case "", APITypeChatCompletions:
+		return APITypeChatCompletions
+	case APITypeResponses:
+		return APITypeResponses
+	default:
+		log.Printf("[WARN] [models] unknown api_type %q on a model row — serving %q (valid values: %q, %q; the write path rejects unknown values, so this row was persisted outside the write gate)",
+			s, APITypeChatCompletions, APITypeChatCompletions, APITypeResponses)
+		return APITypeChatCompletions
+	}
+}
+
+// ValidateAPIType enforces the WRITE-surface api_type rule — the ONE
+// source of truth called from `ModelsConfig.Validate` (JSON-file
+// backend), `ModelsManager.validateModelAgainstCredentials` (the DB
+// store mirror) and the admin POST/PUT gates, so the three sites cannot
+// drift. It is STRICT — a typo'd or hand-built value is REJECTED, never
+// silently downgraded to another wire protocol (the read-side
+// NormalizeAPIType is the defensive twin and is never consulted here):
+//
+//   - "" (absent / null / empty) ⇒ accepted — resolves to chat_completions
+//   - "chat_completions"         ⇒ accepted, with or without a secondary
+//     (the always-send FE must be able to save a plain chat model)
+//   - "responses"                ⇒ accepted ONLY when
+//     secondary_upstream_model is non-empty: api_type is a property of
+//     the secondary binding, so the binding must exist. (The internal=true
+//     requirement is enforced transitively by the secondary rule.)
+//   - any other value            ⇒ rejected
+//   - image-gen / decision / group kinds carry no secondary binding ⇒
+//     any non-empty api_type is rejected (ValidateKindRules mirrors the
+//     same rule per kind, beside the secondary_upstream_model rejection).
+//
+// Returns nil for a nil model (nil-safe like ValidateKindRules).
+func ValidateAPIType(m *ModelConfig) error {
+	if m == nil || m.APIType == "" {
+		return nil
+	}
+	switch m.Kind {
+	case KindImageGen, KindDecision, KindGroup:
+		return fmt.Errorf("model %s: kind %q does not support api_type", m.ID, m.Kind)
+	}
+	switch m.APIType {
+	case APITypeChatCompletions:
+		return nil
+	case APITypeResponses:
+		if m.SecondaryUpstreamModel == "" {
+			return fmt.Errorf("model %s: api_type=responses requires secondary_upstream_model", m.ID)
+		}
+		return nil
+	default:
+		return fmt.Errorf("model %s: unknown api_type %q (expected %q or %q)", m.ID, m.APIType, APITypeChatCompletions, APITypeResponses)
+	}
 }
 
 // ValidateKindRules enforces the `kind` discriminator rules
@@ -186,6 +274,8 @@ func (m *ModelConfig) IsGroup() bool {
 //   - internalProvider == "minimax" (Phase 1 ships minimax-only)
 //   - FallbackChain empty
 //   - SecondaryUpstreamModel == ""
+//   - APIType == "" (responses-api-adapter: no secondary binding ⇒ no
+//     secondary wire protocol)
 //   - PeakHourEnabled == false
 //   - ReleaseStreamChunkDeadline == 0 (no stream chunks in image resp)
 //
@@ -193,15 +283,16 @@ func (m *ModelConfig) IsGroup() bool {
 // §5.6 validateDecisionRules): Internal == true, InternalModel
 // != "", Credentials non-empty, internalProvider ∈ {"openai",
 // "typesafe", "openrouter"} (recommended identity B), FallbackChain empty,
-// SecondaryUpstreamModel == "", PeakHourEnabled == false,
+// SecondaryUpstreamModel == "", APIType == "", PeakHourEnabled == false,
 // ReleaseStreamChunkDeadline == 0. (D9 — the historical
 // ultimate-switching exclusion flag — was retired with the
 // ultimate model subsystem; the DB column stays, inert.)
 //
 // The group rule set (G1-G8 field-level subset; load-balance-groups
 // commission / §5.1, §5.2): Internal == true (G1), FallbackChain
-// empty, SecondaryUpstreamModel == "", PeakHourEnabled == false,
-// ReleaseStreamChunkDeadline == 0 (G6), and ShadowModelID != the
+// empty, SecondaryUpstreamModel == "", APIType == "",
+// PeakHourEnabled == false, ReleaseStreamChunkDeadline == 0 (G6), and
+// ShadowModelID != the
 // group's own ID (G8 self-part). (G7 — the historical
 // ultimate-switching exclusion flag — was retired with the
 // ultimate model subsystem; the DB column stays, inert.) The
@@ -260,6 +351,11 @@ func validateImageGenRules(m *ModelConfig, internalProvider string) error {
 	if m.SecondaryUpstreamModel != "" {
 		return fmt.Errorf("model %s: kind %q does not support secondary_upstream_model", m.ID, KindImageGen)
 	}
+	// responses-api-adapter: api_type is a property of the secondary
+	// binding — an image-gen row has none.
+	if m.APIType != "" {
+		return fmt.Errorf("model %s: kind %q does not support api_type", m.ID, KindImageGen)
+	}
 	if m.PeakHourEnabled {
 		return fmt.Errorf("model %s: kind %q does not support peak_hour_enabled", m.ID, KindImageGen)
 	}
@@ -308,6 +404,11 @@ func validateDecisionRules(m *ModelConfig, internalProvider string) error {
 	// D6
 	if m.SecondaryUpstreamModel != "" {
 		return fmt.Errorf("model %s: kind %q does not support secondary_upstream_model", m.ID, KindDecision)
+	}
+	// D6 twin (responses-api-adapter): api_type is a property of the
+	// secondary binding — a decision row has none.
+	if m.APIType != "" {
+		return fmt.Errorf("model %s: kind %q does not support api_type", m.ID, KindDecision)
 	}
 	// D7
 	if m.PeakHourEnabled {
@@ -387,6 +488,18 @@ type ModelConfig struct {
 
 	// Secondary upstream model for retry logic (only valid for internal=true)
 	SecondaryUpstreamModel string `json:"secondary_upstream_model,omitempty"`
+
+	// APIType is the upstream wire protocol of the SECONDARY binding
+	// (responses-api-adapter / wi-ac82df5d): "" or "chat_completions"
+	// (the default) = OpenAI /chat/completions; "responses" = OpenAI
+	// /v1/responses. Sibling of SecondaryUpstreamModel — it configures
+	// THAT binding and nothing else: the primary path never consults it.
+	// Absent / NULL / empty all mean chat_completions (no rewrite on read;
+	// the admin GET returns the stored value raw). The two validation
+	// surfaces are split by design: WRITE is strict (ValidateAPIType —
+	// unknown ⇒ reject), READ/SERVE is defensive (NormalizeAPIType —
+	// unknown persisted ⇒ chat_completions + WARN).
+	APIType string `json:"api_type,omitempty"`
 
 	// Kind discriminates between chat and image-generation models
 	// (ImgGen Models commission / BE-D1). `chat` (default; also
@@ -1131,6 +1244,15 @@ func (mc *ModelsConfig) Validate() error {
 			if !model.Internal {
 				return fmt.Errorf("model %s: secondary_upstream_model requires internal to be true", model.ID)
 			}
+		}
+
+		// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
+		// gate (strict), beside the secondary gate it extends. The shared
+		// helper is the same one the DB store mirror and the admin
+		// POST/PUT gates call. Group rows never reach here (the group
+		// branch above routes to ValidateKindRules).
+		if err := ValidateAPIType(&model); err != nil {
+			return err
 		}
 
 		// Validate peak hour configuration

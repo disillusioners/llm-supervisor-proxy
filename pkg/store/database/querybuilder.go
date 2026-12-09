@@ -94,8 +94,8 @@ func (q *QueryBuilder) InsertModel() string {
 		return `INSERT INTO models (id, name, enabled, fallback_chain_json, truncate_params_json,
 			internal, credentials_json, credential_id, internal_base_url, internal_model, release_stream_chunk_deadline,
 			peak_hour_enabled, peak_hour_start, peak_hour_end, peak_hour_timezone, peak_hour_model,
-			secondary_upstream_model, kind, members_json, shadow_model_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+			secondary_upstream_model, kind, members_json, shadow_model_id, api_type)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 			ON CONFLICT (id) DO UPDATE SET
 				name = EXCLUDED.name,
 				enabled = EXCLUDED.enabled,
@@ -116,13 +116,14 @@ func (q *QueryBuilder) InsertModel() string {
 				kind = EXCLUDED.kind,
 				members_json = EXCLUDED.members_json,
 				shadow_model_id = EXCLUDED.shadow_model_id,
+				api_type = EXCLUDED.api_type,
 				updated_at = NOW()`
 	}
 	return `INSERT OR REPLACE INTO models (id, name, enabled, fallback_chain_json, truncate_params_json,
 		internal, credentials_json, credential_id, internal_base_url, internal_model, release_stream_chunk_deadline,
 		peak_hour_enabled, peak_hour_start, peak_hour_end, peak_hour_timezone, peak_hour_model,
-		secondary_upstream_model, kind, members_json, shadow_model_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		secondary_upstream_model, kind, members_json, shadow_model_id, api_type)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 }
 
 // UpdateModel returns the appropriate UPDATE query for a model.
@@ -153,8 +154,9 @@ func (q *QueryBuilder) UpdateModel() string {
 			kind = $17,
 			members_json = $18,
 			shadow_model_id = $19,
+			api_type = $20,
 			updated_at = NOW()
-		WHERE id = $20`
+		WHERE id = $21`
 	}
 	return `UPDATE models SET
 			name = ?,
@@ -176,6 +178,7 @@ func (q *QueryBuilder) UpdateModel() string {
 			kind = ?,
 			members_json = ?,
 			shadow_model_id = ?,
+			api_type = ?,
 			updated_at = datetime('now')
 		WHERE id = ?`
 }
@@ -198,7 +201,7 @@ func (q *QueryBuilder) GetModelByID() string {
 			peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
 			coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
 			coalesce(secondary_upstream_model, ''),
-			coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+			coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 		FROM models WHERE id = $1`
 	}
 	return `SELECT id, name, enabled, fallback_chain_json, truncate_params_json, created_at, updated_at,
@@ -208,7 +211,7 @@ func (q *QueryBuilder) GetModelByID() string {
 		peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
 		coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
 		coalesce(secondary_upstream_model, ''),
-		coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+		coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 	FROM models WHERE id = ?`
 }
 
@@ -222,7 +225,7 @@ func (q *QueryBuilder) GetModelByName() string {
 			peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
 			coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
 			coalesce(secondary_upstream_model, ''),
-			coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+			coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 		FROM models WHERE name = $1`
 	}
 	return `SELECT id, name, enabled, fallback_chain_json, truncate_params_json, created_at, updated_at,
@@ -232,7 +235,7 @@ func (q *QueryBuilder) GetModelByName() string {
 		peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
 		coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
 		coalesce(secondary_upstream_model, ''),
-		coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+		coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 	FROM models WHERE name = ?`
 }
 
@@ -246,7 +249,7 @@ func (q *QueryBuilder) GetAllModels() string {
             peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
             coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
             coalesce(secondary_upstream_model, ''),
-            coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+            coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
         FROM models ORDER BY name`
 	}
 	return `SELECT id, name, enabled, fallback_chain_json, truncate_params_json, created_at, updated_at,
@@ -256,7 +259,7 @@ func (q *QueryBuilder) GetAllModels() string {
         peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
         coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
         coalesce(secondary_upstream_model, ''),
-        coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+        coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
     FROM models ORDER BY name`
 }
 
@@ -270,7 +273,7 @@ func (q *QueryBuilder) GetEnabledModels() string {
 			peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
 			coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
 			coalesce(secondary_upstream_model, ''),
-			coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+			coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 		FROM models WHERE enabled = true ORDER BY name`
 	}
 	return `SELECT id, name, enabled, fallback_chain_json, truncate_params_json, created_at, updated_at,
@@ -280,6 +283,6 @@ func (q *QueryBuilder) GetEnabledModels() string {
 		peak_hour_enabled, coalesce(peak_hour_start, ''), coalesce(peak_hour_end, ''),
 		coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
 		coalesce(secondary_upstream_model, ''),
-		coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+		coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 	FROM models WHERE enabled = 1 ORDER BY name`
 }

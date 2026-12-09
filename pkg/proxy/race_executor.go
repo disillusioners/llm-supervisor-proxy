@@ -514,6 +514,15 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// Check if we should use secondary upstream model (for modelTypeSecond)
 	useSecondary := req.UseSecondaryUpstream()
 
+	// responses-api-adapter / wi-ac82df5d (E3): the secondary binding's
+	// upstream wire protocol, hoisted OUT of the secondary block below so
+	// it survives to the provider-construction seam. "" on every
+	// non-secondary attempt (primary / credFailover) — the primary path
+	// never consults the row's api_type. Set with READ/SERVE semantics
+	// (models.NormalizeAPIType): an unknown PERSISTED value serves
+	// chat_completions with a WARN, never a failure.
+	var apiType string
+
 	var internalModel string
 	var resolved models.ResolvedCredential
 	var resolvedOK bool
@@ -543,8 +552,12 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 			resolved, resolvedOK = cfg.ModelsConfig.ResolveInternalConfigWithAffinity(req.modelID, req.conversationKey)
 			if resolvedOK {
 				internalModel = modelConfig.SecondaryUpstreamModel
-				log.Printf("[SECONDARY] Using secondary upstream model %s instead of %s for model %s",
-					internalModel, modelConfig.InternalModel, req.modelID)
+				// E3: read the binding's wire protocol in the SAME step as
+				// the model-name swap, so apiType and internalModel always
+				// describe the same (secondary) binding.
+				apiType = models.NormalizeAPIType(modelConfig.APIType)
+				log.Printf("[SECONDARY] Using secondary upstream model %s instead of %s for model %s (api_type=%s)",
+					internalModel, modelConfig.InternalModel, req.modelID, apiType)
 
 				// Publish event for frontend tracking
 				if cfg.EventBus != nil {
@@ -556,6 +569,10 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 							"model_id":        req.modelID,
 							"primary_model":   modelConfig.InternalModel,
 							"secondary_model": modelConfig.SecondaryUpstreamModel,
+							// Additive (responses-api-adapter): the normalized
+							// wire protocol of the secondary binding. No
+							// existing consumer reads this key.
+							"api_type": apiType,
 						},
 					})
 				}

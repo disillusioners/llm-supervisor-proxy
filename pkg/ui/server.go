@@ -71,6 +71,15 @@ type Model struct {
 	PeakHourModel    string `json:"peak_hour_model"`
 	// Secondary upstream model for retry logic
 	SecondaryUpstreamModel string `json:"secondary_upstream_model,omitempty"`
+	// APIType is the upstream wire protocol of the SECONDARY binding
+	// (responses-api-adapter / wi-ac82df5d): "" or "chat_completions"
+	// (default) = /chat/completions; "responses" = /v1/responses. The
+	// wire key is `api_type`; omitempty so existing payloads round-trip
+	// unchanged. WRITE validation is strict (models.ValidateAPIType —
+	// unknown ⇒ 400) at POST and PUT. PUT is a FULL-ROW replace like
+	// every other field: an absent api_type on PUT CLEARS a stored
+	// "responses" (direct API clients must always send it; the FE does).
+	APIType string `json:"api_type,omitempty"`
 	// Group membership + ID-space claim (load-balance-groups /
 	// migration 031): kind=="group" rows only. Members is the flat
 	// [{model_id, weight}] list; ShadowModelID the optional claim.
@@ -1132,6 +1141,14 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 				groupReject(`kind "group" does not support secondary_upstream_model`)
 				return
 			}
+			// G6 twin (responses-api-adapter): a group row has no secondary
+			// binding, so it carries no api_type. Runs here — BEFORE the
+			// shared api_type gate further down — so the G-rule phrasing wins
+			// for group rows exactly like the secondary rule above.
+			if newModel.APIType != "" {
+				groupReject(`kind "group" does not support api_type`)
+				return
+			}
 			if newModel.PeakHourEnabled {
 				groupReject(`kind "group" does not support peak_hour_enabled`)
 				return
@@ -1265,6 +1282,32 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+
+		// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
+		// gate (STRICT, beside the secondary gate it extends). The SAME
+		// shared helper serves ModelsConfig.Validate and the DB store
+		// mirror, so the three sites cannot drift: absent/empty ⇒
+		// accepted (chat_completions); "chat_completions"/"responses" ⇒
+		// accepted (responses requires a secondary); ANY OTHER value ⇒
+		// 400 — never a silent downgrade of the wire protocol. Non-chat
+		// kinds carry no secondary binding ⇒ any non-empty value is
+		// rejected (group rows were already handled by the G6 mirror).
+		if err := models.ValidateAPIType(&models.ModelConfig{
+			ID:                     newModel.ID,
+			Kind:                   newModel.Kind,
+			APIType:                newModel.APIType,
+			SecondaryUpstreamModel: newModel.SecondaryUpstreamModel,
+		}); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		// WARN-only (server log, NO client-visible change): a known
+		// responses-incompatible provider. Not a rejection — there is no
+		// introspectable provider capability registry (decisions.md AR
+		// §6); the narrow runtime backstop is the provider factory.
+		s.warnAPITypeIncompatibleProvider(newModel.ID, newModel.APIType, newModel.Credentials)
 
 		// Phase 4 multi-credential validation. validateCredentials
 		// stamps positions into the slice on acceptance — so the
@@ -1526,6 +1569,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			PeakHourTimezone:           newModel.PeakHourTimezone,
 			PeakHourModel:              newModel.PeakHourModel,
 			SecondaryUpstreamModel:     newModel.SecondaryUpstreamModel,
+			APIType:                    newModel.APIType,
 			Members:                    newModel.Members,
 			ShadowModelID:              newModel.ShadowModelID,
 		}
@@ -1692,6 +1736,15 @@ func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
 				groupReject(`kind "group" does not support secondary_upstream_model`)
 				return
 			}
+			// G6 twin (responses-api-adapter; PUT twin of the POST mirror):
+			// a group row has no secondary binding, so it carries no
+			// api_type. Runs here — BEFORE the shared api_type gate further
+			// down — so the G-rule phrasing wins for group rows exactly
+			// like the secondary rule above.
+			if updatedModel.APIType != "" {
+				groupReject(`kind "group" does not support api_type`)
+				return
+			}
 			if updatedModel.PeakHourEnabled {
 				groupReject(`kind "group" does not support peak_hour_enabled`)
 				return
@@ -1824,6 +1877,23 @@ func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+
+		// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
+		// gate (PUT twin of the POST gate above; same shared helper).
+		// NOTE: PUT is a full-row replace — an ABSENT api_type is the
+		// accepted empty value and CLEARS a stored "responses".
+		if err := models.ValidateAPIType(&models.ModelConfig{
+			ID:                     updatedModel.ID,
+			Kind:                   updatedModel.Kind,
+			APIType:                updatedModel.APIType,
+			SecondaryUpstreamModel: updatedModel.SecondaryUpstreamModel,
+		}); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		s.warnAPITypeIncompatibleProvider(updatedModel.ID, updatedModel.APIType, updatedModel.Credentials)
 
 		// Phase 4 multi-credential validation. Same rules as POST
 		// (see validateCredentials above). Positions are stamped
@@ -2035,6 +2105,7 @@ func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
 			PeakHourTimezone:           updatedModel.PeakHourTimezone,
 			PeakHourModel:              updatedModel.PeakHourModel,
 			SecondaryUpstreamModel:     updatedModel.SecondaryUpstreamModel,
+			APIType:                    updatedModel.APIType,
 			Members:                    updatedModel.Members,
 			ShadowModelID:              updatedModel.ShadowModelID,
 		}
@@ -2301,9 +2372,50 @@ func modelConfigToDTO(mc *models.ModelConfig) Model {
 		PeakHourTimezone:           mc.PeakHourTimezone,
 		PeakHourModel:              mc.PeakHourModel,
 		SecondaryUpstreamModel:     mc.SecondaryUpstreamModel,
+		APIType:                    mc.APIType, // RAW stored value — the admin GET does not normalize
 		Members:                    mc.Members,
 		ShadowModelID:              mc.ShadowModelID,
 	}
+}
+
+// apiTypeResponsesIncompatibleProviders lists the providers that are
+// KNOWN not to speak the chat-lane /v1/responses wire (decisions.md /
+// architecture-recommendation §6: no general provider allowlist — the
+// factory's not-implemented refusals are the narrow runtime backstop;
+// minimax additionally has its own translation gate). Responses bound to
+// one of these is a configuration smell worth a server-log line, never a
+// rejection (a hard-coded list would need an edit on every config-only
+// provider addition and would block the primary follow-up).
+var apiTypeResponsesIncompatibleProviders = map[string]bool{
+	"minimax":   true,
+	"9router":   true,
+	"anthropic": true,
+	"gemini":    true,
+	"typesafe":  true,
+}
+
+// warnAPITypeIncompatibleProvider emits a SERVER-LOG WARN (no
+// client-visible behaviour) when api_type=responses is combined with a
+// known-incompatible provider. The provider is resolved the way the
+// existing model→credential gates resolve it (flatPrimaryCredential: the
+// first FLATTENED ref, so a credential-GROUP primary resolves to the
+// group's first member — same provider as the group). Unresolvable
+// provider identity (no credential, dangling ref) ⇒ no warning — this is
+// advisory only.
+func (s *Server) warnAPITypeIncompatibleProvider(modelID, apiType string, refs []models.CredentialRef) {
+	if apiType != models.APITypeResponses {
+		return
+	}
+	pcred := s.flatPrimaryCredential(modelID, refs)
+	if pcred == nil {
+		return
+	}
+	provider := strings.ToLower(pcred.Provider)
+	if !apiTypeResponsesIncompatibleProviders[provider] {
+		return
+	}
+	log.Printf("[WARN] [models] model %s: api_type=responses is configured with provider %q, which is not known to support the /v1/responses wire — the secondary binding may fail at request time (accepted as configured; no provider allowlist is enforced)",
+		modelID, provider)
 }
 
 // handleValidateModel handles POST /fe/api/models/validate
