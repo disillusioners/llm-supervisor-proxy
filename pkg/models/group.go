@@ -49,7 +49,8 @@ type GroupMember struct {
 }
 
 // validateGroupRules enforces the FIELD-level subset of the group
-// rule set (§5.1): G1, G6, G7, and the self-referential half of G8.
+// rule set (§5.1): G1, G6 (incl. the api_type twin — a group row has no
+// secondary binding), G7, and the self-referential half of G8.
 // Pulled out of ValidateKindRules for readability, mirroring
 // validateImageGenRules / validateDecisionRules.
 //
@@ -77,6 +78,11 @@ func validateGroupRules(m *ModelConfig, internalProvider string) error {
 	}
 	if m.SecondaryUpstreamModel != "" {
 		return fmt.Errorf("model %s: kind %q does not support secondary_upstream_model", m.ID, KindGroup)
+	}
+	// G6 twin (responses-api-adapter): api_type is a property of the
+	// secondary binding — a group row has none.
+	if m.APIType != "" {
+		return fmt.Errorf("model %s: kind %q does not support api_type", m.ID, KindGroup)
 	}
 	if m.PeakHourEnabled {
 		return fmt.Errorf("model %s: kind %q does not support peak_hour_enabled", m.ID, KindGroup)

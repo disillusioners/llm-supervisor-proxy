@@ -770,6 +770,7 @@ func TestHandleInternalStream_Success(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -813,6 +814,7 @@ func TestHandleInternalStream_WithThinking(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -876,6 +878,7 @@ func TestHandleInternalStream_ThinkingAccumulation(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -967,6 +970,7 @@ func TestHandleInternalStream_WithToolCalls(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1004,6 +1008,7 @@ func TestHandleInternalStream_ProviderError(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -1038,6 +1043,7 @@ func TestHandleInternalStream_ErrorEvent(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -1065,6 +1071,7 @@ func TestHandleInternalStream_EmptyStream(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 
 	// Should error because stream ended without "done" signal
@@ -1111,6 +1118,7 @@ func TestHandleInternalStream_WithToolRepair(t *testing.T) {
 		cfg.ToolRepair,
 		cfg.StreamDeadline,
 		[]byte(`{"messages":[{"role":"user","content":"test"}]}`),
+		false,
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

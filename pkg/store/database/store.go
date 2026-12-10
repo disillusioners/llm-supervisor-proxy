@@ -553,6 +553,12 @@ type dbModelRow struct {
 	// read.
 	MembersJSON   string
 	ShadowModelID string
+	// Upstream wire protocol of the SECONDARY binding (migration 036,
+	// responses-api-adapter): "" = chat_completions, "responses" =
+	// /v1/responses. Stored RAW (no normalization in the store — the
+	// admin GET returns the persisted value; NormalizeAPIType is the
+	// serve-path reader).
+	APIType string
 }
 
 // dbCredentialRow represents a row from the credentials table
@@ -1026,6 +1032,7 @@ func (m *ModelsManager) scanModelsContext(ctx context.Context, query string, arg
 			&dbModel.Kind,
 			&dbModel.MembersJSON,
 			&dbModel.ShadowModelID,
+			&dbModel.APIType,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scan error: %w", err)
@@ -1049,6 +1056,7 @@ func (m *ModelsManager) scanModelsContext(ctx context.Context, query string, arg
 			Kind:                       dbModel.Kind,
 			Members:                    parseGroupMembersJSON(dbModel.MembersJSON),
 			ShadowModelID:              dbModel.ShadowModelID,
+			APIType:                    dbModel.APIType,
 		}
 
 		// Parse fallback chain
@@ -1117,7 +1125,7 @@ func (m *ModelsManager) getModelRowByID(modelID string) *models.ModelConfig {
 		coalesce(internal_base_url, ''), coalesce(internal_model, ''),
 		peak_hour_enabled, peak_hour_start, peak_hour_end,
 		coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
-		coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+		coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 		FROM models WHERE id = ?`
 
 	if m.store.Dialect == "postgres" {
@@ -1126,7 +1134,7 @@ func (m *ModelsManager) getModelRowByID(modelID string) *models.ModelConfig {
 			coalesce(internal_base_url, ''), coalesce(internal_model, ''),
 			peak_hour_enabled, peak_hour_start, peak_hour_end,
 			coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
-			coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+			coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 			FROM models WHERE id = $1`
 	}
 
@@ -1153,6 +1161,7 @@ func (m *ModelsManager) getModelRowByID(modelID string) *models.ModelConfig {
 		&dbModel.Kind,
 		&dbModel.MembersJSON,
 		&dbModel.ShadowModelID,
+		&dbModel.APIType,
 	)
 	if err != nil {
 		return nil
@@ -1176,6 +1185,7 @@ func (m *ModelsManager) getModelRowByID(modelID string) *models.ModelConfig {
 		Kind:                       dbModel.Kind,
 		Members:                    parseGroupMembersJSON(dbModel.MembersJSON),
 		ShadowModelID:              dbModel.ShadowModelID,
+		APIType:                    dbModel.APIType,
 	}
 
 	// Parse fallback chain
@@ -1201,7 +1211,7 @@ func (m *ModelsManager) GetModelByName(modelName string) *models.ModelConfig {
 		coalesce(internal_base_url, ''), coalesce(internal_model, ''),
 		peak_hour_enabled, peak_hour_start, peak_hour_end,
 		coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
-		coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+		coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 		FROM models WHERE name = ?`
 
 	if m.store.Dialect == "postgres" {
@@ -1210,7 +1220,7 @@ func (m *ModelsManager) GetModelByName(modelName string) *models.ModelConfig {
 			coalesce(internal_base_url, ''), coalesce(internal_model, ''),
 			peak_hour_enabled, peak_hour_start, peak_hour_end,
 			coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
-			coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')
+			coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')
 			FROM models WHERE name = $1`
 	}
 
@@ -1237,6 +1247,7 @@ func (m *ModelsManager) GetModelByName(modelName string) *models.ModelConfig {
 		&dbModel.Kind,
 		&dbModel.MembersJSON,
 		&dbModel.ShadowModelID,
+		&dbModel.APIType,
 	)
 	if err != nil {
 		return nil
@@ -1260,6 +1271,7 @@ func (m *ModelsManager) GetModelByName(modelName string) *models.ModelConfig {
 		Kind:                       dbModel.Kind,
 		Members:                    parseGroupMembersJSON(dbModel.MembersJSON),
 		ShadowModelID:              dbModel.ShadowModelID,
+		APIType:                    dbModel.APIType,
 	}
 
 	// Parse fallback chain
@@ -1348,14 +1360,14 @@ const modelSelectColumnsPG = `id, name, enabled, fallback_chain_json, truncate_p
 			coalesce(internal_base_url, ''), coalesce(internal_model, ''),
 			peak_hour_enabled, peak_hour_start, peak_hour_end,
 			coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
-			coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')`
+			coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')`
 
 const modelSelectColumnsSQLite = `id, name, enabled, fallback_chain_json, truncate_params_json, created_at, updated_at,
 		coalesce(release_stream_chunk_deadline, 0), coalesce(internal, 0), coalesce(credentials_json, '[]'),
 		coalesce(internal_base_url, ''), coalesce(internal_model, ''),
 		peak_hour_enabled, peak_hour_start, peak_hour_end,
 		coalesce(peak_hour_timezone, ''), coalesce(peak_hour_model, ''),
-		coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, '')`
+		coalesce(secondary_upstream_model, ''), coalesce(kind, ''), coalesce(members_json, '[]'), coalesce(shadow_model_id, ''), coalesce(api_type, '')`
 
 // modelSelectQuery returns the dialect-appropriate single-model
 // SELECT used by the strict reads (same shape the legacy GetModel /
@@ -1389,6 +1401,7 @@ func dbModelRowToConfig(dbModel *dbModelRow) *models.ModelConfig {
 		Kind:                       dbModel.Kind,
 		Members:                    parseGroupMembersJSON(dbModel.MembersJSON),
 		ShadowModelID:              dbModel.ShadowModelID,
+		APIType:                    dbModel.APIType,
 	}
 
 	// Parse fallback chain
@@ -1435,6 +1448,7 @@ func (m *ModelsManager) getModelStrict(ctx context.Context, query, arg string) (
 		&dbModel.Kind,
 		&dbModel.MembersJSON,
 		&dbModel.ShadowModelID,
+		&dbModel.APIType,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1518,6 +1532,7 @@ func (m *ModelsManager) GetTruncateParams(modelID string) []string {
 		&dbModel.Kind,
 		&dbModel.MembersJSON,
 		&dbModel.ShadowModelID,
+		&dbModel.APIType,
 	)
 	if err != nil {
 		return nil
@@ -1568,6 +1583,7 @@ func (m *ModelsManager) GetFallbackChain(modelID string) []string {
 		&dbModel.Kind,
 		&dbModel.MembersJSON,
 		&dbModel.ShadowModelID,
+		&dbModel.APIType,
 	)
 	if err != nil {
 		return nil
@@ -1633,7 +1649,7 @@ func (m *ModelsManager) AddModel(model models.ModelConfig) error {
 	query := m.qb.GetModelByID()
 	row := m.store.DB.QueryRowContext(context.Background(), query, model.ID)
 	var dummy string
-	err := row.Scan(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)
+	err := row.Scan(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)
 	if err == nil {
 		return models.ErrDuplicateModelID
 	}
@@ -1675,6 +1691,7 @@ func (m *ModelsManager) AddModel(model models.ModelConfig) error {
 		model.Kind,
 		membersJSON,         // members_json (JSON text, migration 031)
 		model.ShadowModelID, // shadow_model_id (ID-space claim, migration 031)
+		model.APIType,       // api_type (secondary binding wire protocol, migration 036)
 	)
 	if err != nil {
 		return err // no engine invalidation on write failure (P2-4)
@@ -1781,7 +1798,7 @@ func (m *ModelsManager) UpdateModel(modelID string, model models.ModelConfig) er
 	query := m.qb.GetModelByID()
 	row := m.store.DB.QueryRowContext(context.Background(), query, modelID)
 	var dummy string
-	err := row.Scan(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)
+	err := row.Scan(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)
 	if err != nil {
 		return models.ErrModelNotFound
 	}
@@ -1821,6 +1838,7 @@ func (m *ModelsManager) UpdateModel(modelID string, model models.ModelConfig) er
 		model.Kind,
 		membersJSON,         // members_json (JSON text, migration 031)
 		model.ShadowModelID, // shadow_model_id (ID-space claim, migration 031)
+		model.APIType,       // api_type (secondary binding wire protocol, migration 036)
 		modelID,
 	)
 	if err != nil {
@@ -1859,7 +1877,7 @@ func (m *ModelsManager) RemoveModel(modelID string) error {
 	query := m.qb.GetModelByID()
 	row := m.store.DB.QueryRowContext(context.Background(), query, modelID)
 	var dummy string
-	err := row.Scan(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)
+	err := row.Scan(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)
 	if err != nil {
 		return models.ErrModelNotFound
 	}
@@ -2091,6 +2109,17 @@ func (m *ModelsManager) validateModelAgainstCredentials(model models.ModelConfig
 		if !model.Internal {
 			return fmt.Errorf("model %s: secondary_upstream_model requires internal to be true", model.ID)
 		}
+	}
+
+	// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
+	// gate (store mirror of ModelsConfig.Validate; the SAME shared helper
+	// the admin POST/PUT gates call, so the three sites cannot drift).
+	// Strict: unknown ⇒ reject; responses requires a secondary; non-chat
+	// kinds carry no secondary binding ⇒ rejected. Group rows never reach
+	// here (validateBeforeWrite routes them to validateGroupWrite, whose
+	// ValidateKindRules group arm carries the same api_type rejection).
+	if err := models.ValidateAPIType(&model); err != nil {
+		return err
 	}
 
 	// Validate peak hour configuration

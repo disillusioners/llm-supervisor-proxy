@@ -238,9 +238,10 @@ func TestQueryBuilder_InsertModel(t *testing.T) {
 		// store-layer write-path and Round-2 reviewer punch-list #12.
 		// Ship-blocker fix 2026-10-06: kind grew it to 19; migration 031
 		// grew it to 21; wi-7769a812 part 3 retired
-		// exclude_from_ultimate_switching, bringing it to 20.
-		if countOccurrences(got, "$") != 20 {
-			t.Errorf("PostgreSQL InsertModel() should have 20 placeholders (17 cols + kind + 2 group cols), got: %d", countOccurrences(got, "$"))
+		// exclude_from_ultimate_switching, bringing it to 20; migration 036
+		// (responses-api-adapter, models.api_type) grew it to 21.
+		if countOccurrences(got, "$") != 21 {
+			t.Errorf("PostgreSQL InsertModel() should have 21 placeholders (17 cols + kind + 2 group cols + api_type), got: %d", countOccurrences(got, "$"))
 		}
 	})
 }
@@ -262,9 +263,10 @@ func TestQueryBuilder_UpdateModel(t *testing.T) {
 		// credential_id alongside credentials_json in the same UPDATE
 		// statement; migration 031 (load-balance-groups / P1.4) adds
 		// members_json + shadow_model_id as SET columns 18-19;
-		// wi-7769a812 part 3 retired exclude_from_ultimate_switching.
-		if countOccurrences(got, "?") != 20 {
-			t.Errorf("SQLite UpdateModel() should have 20 placeholders (19 SET cols + WHERE id), got: %d", countOccurrences(got, "?"))
+		// wi-7769a812 part 3 retired exclude_from_ultimate_switching;
+		// migration 036 (responses-api-adapter) adds api_type as SET column 20.
+		if countOccurrences(got, "?") != 21 {
+			t.Errorf("SQLite UpdateModel() should have 21 placeholders (20 SET cols + WHERE id), got: %d", countOccurrences(got, "?"))
 		}
 	})
 
@@ -275,11 +277,12 @@ func TestQueryBuilder_UpdateModel(t *testing.T) {
 		if !contains(got, "$1") || !contains(got, "$18") {
 			t.Errorf("PostgreSQL UpdateModel() should use $N placeholders, got: %v", got)
 		}
-		// Verify it has 20 placeholders (19 SET columns incl. kind + the two
-		// group columns + WHERE id = $20 — migration 031, P1.4;
-		// wi-7769a812 part 3 retired exclude_from_ultimate_switching)
-		if countOccurrences(got, "$") != 20 {
-			t.Errorf("PostgreSQL UpdateModel() should have 20 placeholders (19 SET cols + WHERE id), got: %d", countOccurrences(got, "$"))
+		// Verify it has 21 placeholders (20 SET columns incl. kind + the two
+		// group columns + api_type + WHERE id = $21 — migration 031, P1.4;
+		// wi-7769a812 part 3 retired exclude_from_ultimate_switching;
+		// migration 036 (responses-api-adapter) adds api_type)
+		if countOccurrences(got, "$") != 21 {
+			t.Errorf("PostgreSQL UpdateModel() should have 21 placeholders (20 SET cols + WHERE id), got: %d", countOccurrences(got, "$"))
 		}
 	})
 }
