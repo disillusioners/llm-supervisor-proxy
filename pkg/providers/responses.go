@@ -252,13 +252,17 @@ type responsesToolChoiceFunction struct {
 func buildResponsesRequest(req *ChatCompletionRequest) *responsesRequest {
 	out := &responsesRequest{
 		Model: req.Model,
-		// Input is a REQUIRED field on this wire (POST /responses requestBody is
-		// required and the response item list is the model input). Initialize
-		// it to an empty slice so a request whose messages all fold into
-		// instructions (system-only) or that carries no messages marshals as
-		// "input":[] and never the invalid "input":null. A nil slice marshals
-		// to null; an initialized empty slice to []. Every message that maps to
-		// an item still appends, so non-empty histories are byte-identical.
+		// Input is always emitted, as an empty array at minimum. Upstream
+		// rejects a request with no input in practice, and a nil slice
+		// marshals to the invalid "input":null (neither a string nor an array
+		// on this wire) — so an initialized empty slice marshals to the
+		// minimal well-typed value "input":[] for a request whose messages all
+		// fold into instructions (system-only) or that carries no messages.
+		// Empty-array ACCEPTANCE is not documented in the published API
+		// reference (the OpenAPI schema sets it only as a requestBody-level
+		// requirement, not a per-field one); the real-upstream leg (Leg B)
+		// confirms it. Every message that maps to an item still appends, so
+		// non-empty histories are byte-identical.
 		Input:           []any{},
 		MaxOutputTokens: req.MaxTokens,
 		Metadata:        req.Metadata,
