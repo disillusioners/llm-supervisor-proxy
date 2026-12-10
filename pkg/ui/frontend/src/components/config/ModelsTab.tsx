@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
-import type { Model, InternalProvider, CredentialRef } from '../../types';
+import type { Model, InternalProvider, CredentialRef, ApiType } from '../../types';
 import { escapeHtml } from '../../utils/helpers';
 import { ModelForm } from './ModelForm';
 
@@ -95,6 +95,7 @@ export function ModelsTab({
     internal_base_url?: string;
     internal_model?: string;
     secondary_upstream_model?: string;
+    api_type?: ApiType;
     release_stream_chunk_deadline?: string;
   }) => {
     try {
@@ -113,6 +114,7 @@ export function ModelsTab({
           internal_base_url: data.internal_base_url,
           internal_model: data.internal_model,
           secondary_upstream_model: data.secondary_upstream_model || '',
+          api_type: data.api_type,
           release_stream_chunk_deadline: data.release_stream_chunk_deadline,
           credentials: data.credentials,
         });
@@ -129,6 +131,7 @@ export function ModelsTab({
           internal_base_url: data.internal_base_url,
           internal_model: data.internal_model,
           secondary_upstream_model: data.secondary_upstream_model || '',
+          api_type: data.api_type,
           release_stream_chunk_deadline: data.release_stream_chunk_deadline,
           peak_hour_enabled: data.peak_hour_enabled,
           peak_hour_start: data.peak_hour_start,

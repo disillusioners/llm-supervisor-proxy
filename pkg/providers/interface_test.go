@@ -177,3 +177,183 @@ func jsonMustMarshal(v interface{}) []byte {
 	}
 	return b
 }
+
+// =============================================================================
+// Responses wire adapter (wi-ac82df5d) — additive-widening pins.
+//
+// Three fields were added to the typed chat-completions surface:
+//   - ReasoningDetailEntry.Data            (B5 — encrypted-reasoning carry)
+//   - ChatCompletionRequest.ReasoningEffort / .Metadata (B4 — ruled)
+//   - ToolFunction.Strict                  (R2 — ruled)
+//
+// Every one is omitempty and nil/zero on all existing lanes. The pins
+// below assert the two halves of that contract: ZERO VALUE ⇒ the wire is
+// byte-identical to the pre-widening bytes; SET ⇒ exactly the documented
+// key appears and nothing else moves.
+// =============================================================================
+
+// TestChatMessage_EncryptedDetailDataRoundTrip pins the B5 hydration
+// carrier: a reasoning_details entry carrying an encrypted blob survives
+// marshal → unmarshal with data intact, and an entry without data emits
+// NO data key (omitempty) so every existing entry shape is unchanged.
+func TestChatMessage_EncryptedDetailDataRoundTrip(t *testing.T) {
+	const blob = "gAAAAAAb0X9yZ2VyLXJlYXNvbmluZy1ibG9i"
+	msg := ChatMessage{
+		Role: "assistant",
+		ReasoningDetails: []ReasoningDetailEntry{
+			{Type: "reasoning.encrypted", ID: "rs_abc", Data: blob},
+			{Type: "reasoning.text", ID: "reasoning-text-1", Format: "MiniMax-response-v1", Text: "think"},
+		},
+	}
+
+	wire, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	const wantWire = `{"role":"assistant","content":null,"reasoning_details":[{"type":"reasoning.encrypted","id":"rs_abc","data":"gAAAAAAb0X9yZ2VyLXJlYXNvbmluZy1ibG9i"},{"type":"reasoning.text","id":"reasoning-text-1","format":"MiniMax-response-v1","text":"think"}]}`
+	if string(wire) != wantWire {
+		t.Fatalf("wire mismatch:\n got %s\nwant %s", wire, wantWire)
+	}
+
+	var back ChatMessage
+	if err := json.Unmarshal(wire, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(back.ReasoningDetails) != 2 {
+		t.Fatalf("len(ReasoningDetails) = %d, want 2", len(back.ReasoningDetails))
+	}
+	if back.ReasoningDetails[0].Type != "reasoning.encrypted" || back.ReasoningDetails[0].ID != "rs_abc" {
+		t.Errorf("encrypted entry identity lost on round-trip: %+v", back.ReasoningDetails[0])
+	}
+	if back.ReasoningDetails[0].Data != blob {
+		t.Errorf("encrypted entry Data = %q, want %q (the replay blob must survive)", back.ReasoningDetails[0].Data, blob)
+	}
+	if back.ReasoningDetails[1].Data != "" {
+		t.Errorf("reasoning.text entry must not hydrate data, got %q", back.ReasoningDetails[1].Data)
+	}
+
+	// Absent-when-empty: an entry with no data emits no data key.
+	noData, err := json.Marshal(ReasoningDetailEntry{Type: "reasoning.encrypted", ID: "rs_abc"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(noData) != `{"type":"reasoning.encrypted","id":"rs_abc"}` {
+		t.Errorf("empty Data must be omitted: %s", noData)
+	}
+}
+
+// TestHydrateReasoningDetails_DataExtracted pins the request-side
+// hydration branch: a client-echoed reasoning_details[].data survives
+// HydrateReasoningDetails into ReasoningDetailEntry.Data. This is the
+// map→struct path the race executor uses (race_executor.go:1279), so it
+// is the exact seam where the replay would otherwise die.
+func TestHydrateReasoningDetails_DataExtracted(t *testing.T) {
+	// The exact JSON a client echoes back (decoded as the executor does).
+	const echoed = `{"role":"assistant","content":"ok","reasoning_details":[{"type":"reasoning.encrypted","id":"rs_abc","data":"blob-bytes"}]}`
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(echoed), &raw); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	entries := HydrateReasoningDetails(raw)
+	if len(entries) != 1 {
+		t.Fatalf("len(entries) = %d, want 1", len(entries))
+	}
+	if entries[0].Type != "reasoning.encrypted" || entries[0].ID != "rs_abc" || entries[0].Data != "blob-bytes" {
+		t.Fatalf("hydrated entry = %+v, want {reasoning.encrypted rs_abc blob-bytes}", entries[0])
+	}
+
+	// Re-marshal proves the blob now rides the typed request wire.
+	out, err := json.Marshal(ChatMessage{Role: "assistant", ReasoningDetails: entries})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(out), `"data":"blob-bytes"`) {
+		t.Errorf("hydrated Data lost on re-marshal: %s", out)
+	}
+
+	// MiniMax reasoning.text entries (no data key) hydrate unchanged.
+	textOnly := map[string]any{"reasoning_details": []any{map[string]any{"type": "reasoning.text", "text": "think"}}}
+	got := HydrateReasoningDetails(textOnly)
+	if len(got) != 1 || got[0].Data != "" || got[0].Text != "think" {
+		t.Errorf("reasoning.text hydration changed: %+v", got)
+	}
+}
+
+// TestChatCompletionRequest_Widening_ZeroValueByteIdentical pins B4 + R2
+// from the zero-value side: a representative chat-completions request that
+// exercises every pre-existing field marshals to EXACTLY the pre-widening
+// bytes — no reasoning_effort, no metadata, no tools[].function.strict.
+func TestChatCompletionRequest_Widening_ZeroValueByteIdentical(t *testing.T) {
+	maxTokens := 100
+	temp := 0.7
+	topP := 0.9
+	n := 1
+	req := ChatCompletionRequest{
+		Model:            "gpt-4o",
+		Messages:         []ChatMessage{{Role: "system", Content: "sys"}, {Role: "user", Content: "hi"}},
+		MaxTokens:        &maxTokens,
+		Temperature:      &temp,
+		TopP:             &topP,
+		N:                &n,
+		Stream:           false,
+		Tools:            []Tool{{Type: "function", Function: ToolFunction{Name: "f", Description: "d", Parameters: map[string]interface{}{"type": "object"}}}},
+		ToolChoice:       "auto",
+		PresencePenalty:  &temp,
+		FrequencyPenalty: &temp,
+		LogitBias:        map[string]float64{"50256": -100},
+		User:             "u",
+	}
+	got, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	const want = `{"model":"gpt-4o","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":100,"temperature":0.7,"top_p":0.9,"n":1,"stream":false,"presence_penalty":0.7,"frequency_penalty":0.7,"logit_bias":{"50256":-100},"user":"u","tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"}}}],"tool_choice":"auto"}`
+	if string(got) != want {
+		t.Fatalf("zero-value widening changed the wire:\n got %s\nwant %s", got, want)
+	}
+	for _, forbidden := range []string{"reasoning_effort", "metadata", "strict"} {
+		if strings.Contains(string(got), forbidden) {
+			t.Errorf("wire unexpectedly contains %q", forbidden)
+		}
+	}
+}
+
+// TestChatCompletionRequest_Widening_SetEmitsExactKeys pins B4 + R2 from
+// the set side: ReasoningEffort / Metadata / Strict emit exactly their
+// documented keys, in struct order, and Strict distinguishes true from
+// false (pointer type — explicit false is a real value, not "absent").
+func TestChatCompletionRequest_Widening_SetEmitsExactKeys(t *testing.T) {
+	strict := true
+	got, err := json.Marshal(ChatCompletionRequest{
+		Model:           "m",
+		ReasoningEffort: "high",
+		Metadata:        map[string]interface{}{"k": "v"},
+		Tools:           []Tool{{Type: "function", Function: ToolFunction{Name: "f", Strict: &strict}}},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	// Field order is the struct order: ReasoningEffort and Metadata sit
+	// after ReasoningSplit, so they marshal after tools/tool_choice.
+	const want = `{"model":"m","messages":null,"stream":false,"tools":[{"type":"function","function":{"name":"f","strict":true}}],"reasoning_effort":"high","metadata":{"k":"v"}}`
+	if string(got) != want {
+		t.Fatalf("set widening wire mismatch:\n got %s\nwant %s", got, want)
+	}
+
+	strictFalse := false
+	gotFalse, err := json.Marshal(ToolFunction{Name: "f", Strict: &strictFalse})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(gotFalse) != `{"name":"f","strict":false}` {
+		t.Errorf("explicit strict:false must be emitted: %s", gotFalse)
+	}
+	gotNil, err := json.Marshal(ToolFunction{Name: "f"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(gotNil) != `{"name":"f"}` {
+		t.Errorf("nil strict must be omitted: %s", gotNil)
+	}
+}

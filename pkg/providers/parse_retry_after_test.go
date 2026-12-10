@@ -24,10 +24,10 @@ func TestParseRetryAfter_Clamp(t *testing.T) {
 	now := time.Now()
 
 	cases := []struct {
-		name     string
-		header   string
-		want     time.Duration
-		epsilon  time.Duration // tolerance for the HTTP-date future branch (date parse + now drift)
+		name    string
+		header  string
+		want    time.Duration
+		epsilon time.Duration // tolerance for the HTTP-date future branch (date parse + now drift)
 	}{
 		{
 			name:   "empty header returns 0",

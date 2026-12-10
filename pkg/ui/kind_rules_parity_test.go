@@ -158,7 +158,14 @@ func marshalBrokenModel(broken models.ModelConfig) string {
 		"internal_model":           broken.InternalModel,
 		"fallback_chain":           broken.FallbackChain,
 		"secondary_upstream_model": broken.SecondaryUpstreamModel,
-		"peak_hour_enabled":        broken.PeakHourEnabled,
+		// responses-api-adapter (S11): the payload builder MUST carry
+		// api_type, or every parity case below silently omits the new
+		// gate (the decoder drops unknown/absent fields — a case that
+		// never sends api_type can never detect a drifted api_type gate).
+		// Always present (like secondary_upstream_model); "" is the
+		// accepted absent value.
+		"api_type":          broken.APIType,
+		"peak_hour_enabled": broken.PeakHourEnabled,
 	}
 	if len(broken.Credentials) > 0 {
 		payload["credentials"] = []map[string]interface{}{{"credential_id": broken.Credentials[0].CredentialID, "weight": 1, "position": 0}}
@@ -272,6 +279,15 @@ func TestKindRules_Parity_AllThreeSitesInSync(t *testing.T) {
 			name:   "D6_decision_rejects_secondary_upstream_model",
 			substr: "does not support secondary_upstream_model",
 			mutate: func(m *models.ModelConfig) { m.SecondaryUpstreamModel = "x" },
+		},
+		{
+			// D6 twin (responses-api-adapter): a decision row has no
+			// secondary binding, so it carries no api_type. Only the
+			// api_type rule is broken (no secondary set) — the three
+			// sites must agree on the api_type phrase.
+			name:   "D6_decision_rejects_api_type",
+			substr: `kind "decision" does not support api_type`,
+			mutate: func(m *models.ModelConfig) { m.APIType = models.APITypeChatCompletions },
 		},
 		{
 			name:   "D7_decision_rejects_peak_hour_enabled",
@@ -494,6 +510,11 @@ func marshalGroupModel(m models.ModelConfig) string {
 	if m.SecondaryUpstreamModel != "" {
 		payload["secondary_upstream_model"] = m.SecondaryUpstreamModel
 	}
+	// responses-api-adapter (S11): carried when set, or the group api_type
+	// parity case could never detect a drifted gate.
+	if m.APIType != "" {
+		payload["api_type"] = m.APIType
+	}
 	if m.PeakHourEnabled {
 		payload["peak_hour_enabled"] = true
 	}
@@ -629,6 +650,13 @@ func TestKindRules_Parity_Group_AllThreeSitesInSync(t *testing.T) {
 			name:   "G6_group_rejects_secondary_upstream_model",
 			substr: "does not support secondary_upstream_model",
 			mutate: func(m *models.ModelConfig) { m.SecondaryUpstreamModel = "x" },
+		},
+		{
+			// G6 twin (responses-api-adapter): a group row has no
+			// secondary binding, so it carries no api_type.
+			name:   "G6_group_rejects_api_type",
+			substr: `kind "group" does not support api_type`,
+			mutate: func(m *models.ModelConfig) { m.APIType = models.APITypeResponses },
 		},
 		{
 			name:   "G6_group_rejects_peak_hour_enabled",
@@ -1469,4 +1497,170 @@ func TestKindRules_Parity_Group_DecisionMembers_MixedProviders(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("the PUT mirror must accept a decision group with mixed providers (status=%d, err=%q)", status, errSubstr)
 	}
+}
+
+// ───────────────────────────────────────────────────────────────
+// responses-api-adapter / wi-ac82df5d — the api_type gate across the
+// three enforcement sites (phase1-plan.md T1.9 / S11).
+//
+// The WRITE-surface api_type rule lives in ONE shared helper
+// (models.ValidateAPIType) that ModelsConfig.Validate, the DB store
+// mirror and the POST/PUT inline gates all call — unlike the kind
+// rules above there is no inline duplication to drift. The parity lock
+// is kept anyway: it pins that every site actually ROUTES the rule
+// (a site that forgot to call the helper is the drift this catches)
+// and that the kind twins (ValidateKindRules) phrase it identically.
+// ───────────────────────────────────────────────────────────────
+
+// validateAPITypeRulesCaller is the helper reference for the api_type
+// matrix: the shared kind rules first (the per-kind api_type twins),
+// then the shared api_type rule. Returns "" on success.
+func validateAPITypeRulesCaller(m models.ModelConfig, primaryProvider string) string {
+	if err := models.ValidateKindRules(&m, primaryProvider); err != nil {
+		return err.Error()
+	}
+	if err := models.ValidateAPIType(&m); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// TestAPITypeRules_Parity_AllThreeSitesInSync — helper ≡ POST ≡ PUT for
+// the api_type WRITE rule:
+//
+//	unknown value (chat row)                    ⇒ "unknown api_type"
+//	responses without a secondary (chat row)    ⇒ "api_type=responses requires secondary_upstream_model"
+//	image-gen + api_type (no secondary binding)  ⇒ the kind phrase
+//
+// Each case breaks exactly ONE rule. A positive control (chat +
+// responses WITH a secondary) POSTs 201 / PUTs 200 so the matrix is not
+// vacuously green on a gate that rejects everything.
+func TestAPITypeRules_Parity_AllThreeSitesInSync(t *testing.T) {
+	type ruleCase struct {
+		name   string
+		substr string
+		mutate func(*models.ModelConfig)
+	}
+
+	// A valid internal CHAT row (the apiTypeModelPayload shape).
+	chatBase := func() models.ModelConfig {
+		return models.ModelConfig{
+			ID:                     "decision-1",
+			Name:                   "API Type Base",
+			Enabled:                true,
+			Kind:                   models.KindChat,
+			Internal:               true,
+			InternalModel:          "glm-5.0",
+			Credentials:            decisionRefs("openai-cred"),
+			SecondaryUpstreamModel: "glm-4-flash",
+		}
+	}
+	// A valid image-gen row (minimax primary, no aux features).
+	imgGenBase := func() models.ModelConfig {
+		return models.ModelConfig{
+			ID:            "decision-1",
+			Name:          "API Type ImgGen Base",
+			Enabled:       true,
+			Kind:          models.KindImageGen,
+			Internal:      true,
+			InternalModel: "image-01",
+			Credentials:   decisionRefs("minimax-cred"),
+		}
+	}
+
+	cases := []ruleCase{
+		{
+			name:   "API1_unknown_api_type_rejected",
+			substr: "unknown api_type",
+			mutate: func(m *models.ModelConfig) { m.APIType = "weird" },
+		},
+		{
+			name:   "API2_responses_requires_secondary_upstream_model",
+			substr: "api_type=responses requires secondary_upstream_model",
+			mutate: func(m *models.ModelConfig) { m.APIType = models.APITypeResponses; m.SecondaryUpstreamModel = "" },
+		},
+	}
+
+	run := func(t *testing.T, tc ruleCase, base models.ModelConfig, provider string) {
+		t.Helper()
+		ts := newModelTestServer()
+		addDecisionCreds(ts)
+		srv := ts.serve()
+		defer srv.Close()
+
+		broken := base
+		tc.mutate(&broken)
+
+		// --- Helper reference ---
+		helperErr := validateAPITypeRulesCaller(broken, provider)
+		if helperErr == "" {
+			t.Fatalf("helper accepted the broken model — the api_type rule under test did not fire")
+		}
+		if !strings.Contains(helperErr, tc.substr) {
+			t.Fatalf("helper err %q does not contain %q", helperErr, tc.substr)
+		}
+
+		// --- POST gate ---
+		postStatus, postErr := postDecisionModel(t, srv.URL, marshalBrokenModel(broken))
+		if postStatus != http.StatusBadRequest {
+			t.Errorf("POST ACCEPTED the broken model (status=%d, err=%q) — the POST api_type gate has drifted", postStatus, postErr)
+		} else if !strings.Contains(postErr, tc.substr) {
+			t.Errorf("POST err %q does not contain %q — the POST api_type gate has drifted", postErr, tc.substr)
+		}
+		if ts.mockModels.GetModel("decision-1") != nil {
+			t.Error("the rejected POST reached the store")
+		}
+
+		// --- PUT gate (the clean row exists, so a 400 is the gate's) ---
+		if err := ts.mockModels.AddModel(base); err != nil {
+			t.Fatalf("seed base row: %v", err)
+		}
+		putStatus, putErr := putDecisionModel(t, srv.URL, "decision-1", marshalBrokenModel(broken))
+		if putStatus != http.StatusBadRequest {
+			t.Errorf("PUT ACCEPTED the broken model (status=%d, err=%q) — the PUT api_type gate has drifted", putStatus, putErr)
+		} else if !strings.Contains(putErr, tc.substr) {
+			t.Errorf("PUT err %q does not contain %q — the PUT api_type gate has drifted", putErr, tc.substr)
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { run(t, tc, chatBase(), "openai") })
+	}
+
+	// The image-gen kind twin (the decision / group twins live in their
+	// own matrices above: D6_decision_rejects_api_type /
+	// G6_group_rejects_api_type).
+	t.Run("K1_image_gen_rejects_api_type", func(t *testing.T) {
+		run(t, ruleCase{
+			name:   "K1_image_gen_rejects_api_type",
+			substr: `kind "image-gen" does not support api_type`,
+			mutate: func(m *models.ModelConfig) { m.APIType = models.APITypeChatCompletions },
+		}, imgGenBase(), "minimax")
+	})
+
+	// Positive control: chat + responses WITH a secondary is accepted at
+	// both gates (and stores the flag) — anti-vacuous.
+	t.Run("positive_chat_responses_with_secondary_accepted", func(t *testing.T) {
+		ts := newModelTestServer()
+		addDecisionCreds(ts)
+		srv := ts.serve()
+		defer srv.Close()
+
+		valid := chatBase()
+		valid.APIType = models.APITypeResponses
+		if helperErr := validateAPITypeRulesCaller(valid, "openai"); helperErr != "" {
+			t.Fatalf("helper rejected the valid responses row: %q", helperErr)
+		}
+		status, errSub := postDecisionModel(t, srv.URL, marshalBrokenModel(valid))
+		if status != http.StatusCreated {
+			t.Fatalf("POST of a valid responses row: status = %d, want 201 (err=%q)", status, errSub)
+		}
+		if stored := ts.mockModels.GetModel("decision-1"); stored == nil || stored.APIType != models.APITypeResponses {
+			t.Errorf("the valid responses write did not persist: %+v", stored)
+		}
+		putStatus, putErr := putDecisionModel(t, srv.URL, "decision-1", marshalBrokenModel(valid))
+		if putStatus != http.StatusOK {
+			t.Fatalf("PUT of a valid responses row: status = %d, want 200 (err=%q)", putStatus, putErr)
+		}
+	})
 }
