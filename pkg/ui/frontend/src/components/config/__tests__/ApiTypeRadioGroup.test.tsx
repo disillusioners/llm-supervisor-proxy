@@ -83,7 +83,7 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
 
   it('getByLabelText resolves each option', () => {
     const onChange = vi.fn();
-    const { container } = render(
+    const { getByLabelText } = render(
       <ApiTypeRadioGroup
         name="api_type"
         value="chat_completions"
@@ -93,11 +93,30 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
         testIdPrefix="model-form-api-type"
       />,
     );
-    // each input has an associated label wrapping it
-    const chat = container.querySelector('[data-testid="api-type-chat-completions"]') as HTMLInputElement;
-    const resp = container.querySelector('[data-testid="api-type-responses"]') as HTMLInputElement;
-    expect(chat.labels && chat.labels.length > 0).toBe(true);
-    expect(resp.labels && resp.labels.length > 0).toBe(true);
+    // Real accessible-name matcher with normalized exact label text: the label
+    // now wraps ONLY the input + path span (helper is a sibling description).
+    // DISCRIMINATION PROOF: before the label-scope fix the helper text joined
+    // the accessible name and this exact match FAILED.
+    const chat = getByLabelText('v1/chat/completions') as HTMLInputElement;
+    const responses = getByLabelText('v1/responses') as HTMLInputElement;
+    expect(chat.type).toBe('radio');
+    expect(responses.type).toBe('radio');
+    // each input's aria-describedby id resolves to the helper element carrying
+    // the verbatim helper text (helper = description, not part of the name)
+    const chatHelperId = chat.getAttribute('aria-describedby');
+    const responsesHelperId = responses.getAttribute('aria-describedby');
+    expect(chatHelperId).toBe('api-type-chat-completions-helper');
+    expect(responsesHelperId).toBe('api-type-responses-helper');
+    const chatHelper = document.getElementById(chatHelperId!);
+    const responsesHelper = document.getElementById(responsesHelperId!);
+    expect(chatHelper).not.toBeNull();
+    expect(responsesHelper).not.toBeNull();
+    expect(chatHelper!.textContent).toBe(
+      'Already supported by the proxy. Default for any newly created model.',
+    );
+    expect(responsesHelper!.textContent).toBe(
+      'New upstream protocol — served by the adapter this commission implements.',
+    );
   });
 
   it('neither option is disabled', () => {

@@ -37,22 +37,22 @@ export function ApiTypeRadioGroup({
         const optionTestId = `api-type-${opt.value.replace(/_/g, '-')}`;
         const helperId = `${optionTestId}-helper`;
         return (
-          <label key={opt.value} class="block">
-            <input
-              type="radio"
-              name={name}
-              value={opt.value}
-              checked={value === opt.value}
-              onChange={() => onChange(opt.value)}
-              data-testid={optionTestId}
-              aria-describedby={helperId}
-              class="mr-2 focus:ring-purple-500"
-            />
-            <span class="text-sm text-gray-300">{opt.label}</span>
-            <p id={helperId} class="text-xs text-gray-400 mt-1">
-              {renderHelper(opt.helper)}
-            </p>
-          </label>
+          <div key={opt.value}>
+            <label class="block">
+              <input
+                type="radio"
+                name={name}
+                value={opt.value}
+                checked={value === opt.value}
+                onChange={() => onChange(opt.value)}
+                data-testid={optionTestId}
+                aria-describedby={helperId}
+                class="mr-2 focus:ring-purple-500"
+              />
+              <span class="text-sm text-gray-300">{opt.label}</span>
+            </label>
+            <p id={helperId} class="text-xs text-gray-400 mt-1">{renderHelper(opt.helper)}</p>
+          </div>
         );
       })}
     </fieldset>
