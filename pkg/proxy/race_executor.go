@@ -773,12 +773,20 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		// on useResponses, so every non-responses lane keeps its
 		// byte-identical body (nil Strict ⇒ omitempty drops the key).
 		//
-		// Match by function NAME, not index: conversion can drop a
-		// non-function tool (responsesTools skips non-"function" entries),
-		// so the typed slice and the raw body are not positionally
-		// aligned. strict:false is a real value and is carried as false;
-		// an absent or non-bool key leaves Strict nil (key omitted).
+		// Match by function NAME, not by index. Today's
+		// convertToProviderRequest allocates len(tools) and fills it
+		// index-by-index, so positional order DOES hold there; but the
+		// ResponsesProvider drops non-function tools LATER (responsesTools
+		// skips non-"function" entries), and a future converter change could
+		// drop entries too — either would decouple raw-body position from the
+		// typed slice. Name matching is exact for unique names regardless, and
+		// the from-cursor below consumes duplicate names IN ORDER, so two
+		// same-named functions get their own strict values rather than both
+		// writing the first typed entry. strict:false is a real value and is
+		// carried as false; an absent or non-bool key leaves Strict nil (key
+		// omitted).
 		if tools, ok := bodyMap["tools"].([]interface{}); ok {
+			from := 0
 			for _, t := range tools {
 				tMap, ok := t.(map[string]interface{})
 				if !ok {
@@ -796,10 +804,14 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 				if !ok {
 					continue
 				}
-				for i := range providerReq.Tools {
+				// Consume matches in order: resume each scan where the
+				// previous match left off, so duplicate function names map to
+				// successive typed entries (last-write-wins would lose data).
+				for i := from; i < len(providerReq.Tools); i++ {
 					if providerReq.Tools[i].Function.Name == name {
 						s := strictVal
 						providerReq.Tools[i].Function.Strict = &s
+						from = i + 1
 						break
 					}
 				}
@@ -1317,11 +1329,12 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 				// Initial-role emission for an ENCRYPTED-ONLY stream: no
 				// content, thinking or tool delta preceded this done, so
 				// firstChunk is still true. The details chunk would otherwise
-				// be the first client-visible chunk with no role. Prepend the
-				// CC role chunk exactly like the content/thinking/tool arms;
-				// on streams that already emitted a delta firstChunk is false
-				// ⇒ no change. The CC lane never enters here (this whole arm
-				// is useResponses-guarded).
+				// be the first client-visible chunk with no role. Prepend a
+				// bare CC role chunk the same way the THINKING and TOOL arms
+				// do (the CONTENT arm instead inlines role with its first
+				// delta); on streams that already emitted a delta firstChunk
+				// is false ⇒ no change. The CC lane never enters here (this
+				// whole arm is useResponses-guarded).
 				if firstChunk {
 					if err := writeRoleChunk(); err != nil {
 						return err

@@ -1167,6 +1167,38 @@ func TestResponsesLane_ToolsStrict_Reachability(t *testing.T) {
 		}
 	})
 
+	// (a) A non-function tool interleaved between two function tools must not
+	// shift the strict match: the second function tool's strict:true lands on
+	// it (and nowhere else). The provider drops the non-function tool later.
+	t.Run("interleaved-non-function-shifts-nothing", func(t *testing.T) {
+		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"tools":[`+
+			`{"type":"function","function":{"name":"f1"}},`+
+			`{"type":"web_search"},`+
+			`{"type":"function","function":{"name":"f2","strict":true}}]}`)
+		if strings.Contains(body, "web_search") {
+			t.Fatalf("non-function tool must not reach the responses wire:\n%s", body)
+		}
+		if !strings.Contains(body, `{"type":"function","name":"f1"}`) {
+			t.Fatalf("f1 must be present with NO strict key:\n%s", body)
+		}
+		if !strings.Contains(body, `{"type":"function","name":"f2","strict":true}`) {
+			t.Fatalf("strict:true must land on the second function tool (f2):\n%s", body)
+		}
+	})
+
+	// (b) Two SAME-NAMED function tools with [strict:true, strict:false] must
+	// carry their own values IN ORDER — the from-cursor consumes matches in
+	// sequence instead of last-write-wins clobbering the first entry.
+	t.Run("duplicate-names-consume-in-order", func(t *testing.T) {
+		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"tools":[`+
+			`{"type":"function","function":{"name":"f","strict":true}},`+
+			`{"type":"function","function":{"name":"f","strict":false}}]}`)
+		const want = `"tools":[{"type":"function","name":"f","strict":true},{"type":"function","name":"f","strict":false}]`
+		if !strings.Contains(body, want) {
+			t.Fatalf("duplicate names must carry strict in order:\n got %s\nwant %s", body, want)
+		}
+	})
+
 	t.Run("user-carried", func(t *testing.T) {
 		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"user":"u-42"}`)
 		if !strings.Contains(body, `"user":"u-42"`) {
