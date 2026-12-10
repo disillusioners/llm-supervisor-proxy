@@ -1042,3 +1042,62 @@ func TestResponsesLane_Matrix(t *testing.T) {
 		t.Run(r.name, r.run)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// TestResponsesLane_ToolsStrict_Reachability — AC-STRICT-1 / R2 reachability
+// ---------------------------------------------------------------------------
+
+// TestResponsesLane_ToolsStrict_Reachability is the merge-gating reachability
+// golden for tools[].function.strict. It drives the REAL path end-to-end
+// (executeInternalRequest -> convertToProviderRequest -> the gated B4-style
+// strict setter -> ResponsesProvider -> httptest upstream) and asserts the
+// flattened top-level `strict` lands on the OUTBOUND /responses body. The
+// hand-built provider test (pkg/providers TestResponsesRequest_ToolsStrictTrue_
+// Flattens) constructs the typed request directly and cannot see a dead
+// converter, so this is the leg that proves the converter now populates it.
+// The `user` field rides the same gated read and is asserted here too.
+func TestResponsesLane_ToolsStrict_Reachability(t *testing.T) {
+	run := func(t *testing.T, rawBody string) string {
+		t.Helper()
+		srv, cap := laneServer(t, func(w http.ResponseWriter, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, responsesTextJSON("ok"))
+		})
+		if _, err := runLane(t, srv, models.APITypeResponses, false, []byte(rawBody)); err != nil {
+			t.Fatalf("executeInternalRequest: %v", err)
+		}
+		return string(cap.body)
+	}
+
+	t.Run("strict-true-on-the-wire", func(t *testing.T) {
+		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"},"strict":true}}]}`)
+		const want = `"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"},"strict":true}]`
+		if !strings.Contains(body, want) {
+			t.Fatalf("strict:true not carried to the wire:\n got %s\nwant %s", body, want)
+		}
+		if strings.Contains(body, `"function":{`) {
+			t.Fatalf("tools must stay flattened, not nested under function: %s", body)
+		}
+	})
+
+	t.Run("strict-false-carried-as-false", func(t *testing.T) {
+		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"},"strict":false}}]}`)
+		if !strings.Contains(body, `"strict":false`) {
+			t.Fatalf("strict:false must be carried as false, not dropped:\n%s", body)
+		}
+	})
+
+	t.Run("strict-absent-omits-key", func(t *testing.T) {
+		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]}`)
+		if strings.Contains(body, `"strict"`) {
+			t.Fatalf("an absent strict key must be omitted on the wire:\n%s", body)
+		}
+	})
+
+	t.Run("user-carried", func(t *testing.T) {
+		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"user":"u-42"}`)
+		if !strings.Contains(body, `"user":"u-42"`) {
+			t.Fatalf("user not carried to the wire:\n%s", body)
+		}
+	})
+}

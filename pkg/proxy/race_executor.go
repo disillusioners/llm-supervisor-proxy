@@ -764,6 +764,54 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		if tc, exists := bodyMap["tool_choice"]; exists {
 			providerReq.ToolChoice = tc
 		}
+		// R2/AC-STRICT-1 — carry tools[].function.strict onto the typed
+		// tool so the ResponsesProvider flattens it onto the wire. The
+		// shared converter (convertToProviderRequest) never reads strict,
+		// so without this gated post-conversion setter a client's
+		// strict:true/false is silently dropped. This is the same B4
+		// mechanism used for reasoning_effort/top_p/metadata above: gated
+		// on useResponses, so every non-responses lane keeps its
+		// byte-identical body (nil Strict ⇒ omitempty drops the key).
+		//
+		// Match by function NAME, not index: conversion can drop a
+		// non-function tool (responsesTools skips non-"function" entries),
+		// so the typed slice and the raw body are not positionally
+		// aligned. strict:false is a real value and is carried as false;
+		// an absent or non-bool key leaves Strict nil (key omitted).
+		if tools, ok := bodyMap["tools"].([]interface{}); ok {
+			for _, t := range tools {
+				tMap, ok := t.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				fn, ok := tMap["function"].(map[string]interface{})
+				if !ok {
+					continue
+				}
+				name, _ := fn["name"].(string)
+				if name == "" {
+					continue
+				}
+				strictVal, ok := fn["strict"].(bool)
+				if !ok {
+					continue
+				}
+				for i := range providerReq.Tools {
+					if providerReq.Tools[i].Function.Name == name {
+						s := strictVal
+						providerReq.Tools[i].Function.Strict = &s
+						break
+					}
+				}
+			}
+		}
+		// `user` — the typed request carries User (interface.go) and the
+		// ResponsesProvider forwards it under the same key, but the shared
+		// converter never reads body["user"]. Same gated one-line read
+		// (nil ⇒ key omitted on every non-responses lane).
+		if v, ok := bodyMap["user"].(string); ok && v != "" {
+			providerReq.User = v
+		}
 	}
 
 	// E8/W6 — on every NON-responses lane the encrypted-reasoning blob
