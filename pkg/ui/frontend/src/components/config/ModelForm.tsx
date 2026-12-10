@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'preact/hooks';
 import { getCredentials, getCredentialGroups, useProviders } from '../../hooks/useApi';
 import { guardedFetch } from '../../utils/apiFetch';
-import type { Model, Credential, CredentialRef, CredentialGroup } from '../../types';
+import type { Model, Credential, CredentialRef, CredentialGroup, ApiType } from '../../types';
+import { ApiTypeRadioGroup } from './ApiTypeRadioGroup';
 import { MultiCredentialEditor } from './MultiCredentialEditor';
 
 const MAX_CREDENTIALS = 16;
@@ -107,6 +108,7 @@ interface ModelFormProps {
     internal_base_url?: string;
     internal_model?: string;
     secondary_upstream_model?: string;
+    api_type?: ApiType;
     release_stream_chunk_deadline?: string;
     peak_hour_enabled?: boolean;
     peak_hour_start?: string;
@@ -139,6 +141,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
     internal_base_url: string;
     internal_model: string;
     secondary_upstream_model: string;
+    api_type: ApiType;
     release_stream_chunk_deadline: string;
     peak_hour_enabled: boolean;
     peak_hour_start: string;
@@ -155,6 +158,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
     internal_base_url: '',
     internal_model: '',
     secondary_upstream_model: '',
+    api_type: 'chat_completions',
     release_stream_chunk_deadline: '',
     peak_hour_enabled: false,
     peak_hour_start: '',
@@ -240,6 +244,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
         internal_base_url: initialData.internal_base_url || '',
         internal_model: initialData.internal_model ?? '',
         secondary_upstream_model: initialData.secondary_upstream_model ?? '',
+        api_type: initialData.api_type === 'responses' ? 'responses' : 'chat_completions',
         release_stream_chunk_deadline: initialData.release_stream_chunk_deadline ?? '',
         peak_hour_enabled: initialData.peak_hour_enabled ?? false,
         peak_hour_start: initialData.peak_hour_start ?? '',
@@ -259,6 +264,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
         internal_base_url: '',
         internal_model: '',
         secondary_upstream_model: '',
+        api_type: 'chat_completions',
         release_stream_chunk_deadline: '',
         peak_hour_enabled: false,
         peak_hour_start: '',
@@ -419,6 +425,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
         internal_base_url: formData.internal_base_url ? formData.internal_base_url : undefined,
         internal_model: formData.internal_model ? formData.internal_model : undefined,
         secondary_upstream_model: formData.secondary_upstream_model || '',
+        api_type: formData.api_type,
         release_stream_chunk_deadline: formData.release_stream_chunk_deadline || undefined,
         peak_hour_enabled: formData.peak_hour_enabled,
         peak_hour_start: formData.peak_hour_enabled ? formData.peak_hour_start : undefined,
@@ -697,6 +704,18 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
               Leave empty to retry with the same model.
             </p>
           </div>
+
+          <ApiTypeRadioGroup
+            name="api_type"
+            value={formData.api_type}
+            legend="Upstream API Protocol"
+            options={[
+              { value: 'chat_completions', label: 'v1/chat/completions', helper: 'Already supported by the proxy. **Default** for any newly created model.' },
+              { value: 'responses', label: 'v1/responses', helper: 'New upstream protocol — served by the adapter this commission implements.' },
+            ]}
+            onChange={(v) => handleInputChange('api_type', v)}
+            testIdPrefix="model-form-api-type"
+          />
 
           {/* Peak Hour Auto-Switch Section */}
           <div class="border-t border-gray-600/50 pt-3">

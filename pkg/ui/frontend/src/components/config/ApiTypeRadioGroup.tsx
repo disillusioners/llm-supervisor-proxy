@@ -1,0 +1,60 @@
+import type { ApiType } from '../../types';
+
+export interface ApiTypeRadioGroupProps {
+  name: string;
+  value: ApiType;
+  legend: string;
+  options: { value: ApiType; label: string; helper: string }[];
+  onChange: (value: ApiType) => void;
+  testIdPrefix: string;
+}
+
+// Render a helper string that may contain **bold** spans (e.g. "**Default**").
+function renderHelper(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, i) => {
+    const m = part.match(/^\*\*(.+)\*\*$/);
+    if (m) {
+      return <strong key={i}>{m[1]}</strong>;
+    }
+    return <span key={i}>{part}</span>;
+  });
+}
+
+export function ApiTypeRadioGroup({
+  name,
+  value,
+  legend,
+  options,
+  onChange,
+  testIdPrefix,
+}: ApiTypeRadioGroupProps) {
+  const groupId = `${testIdPrefix}-group`;
+  return (
+    <fieldset class="bg-gray-800/50 rounded-md p-4 space-y-3 border border-gray-600/50" data-testid={groupId}>
+      <legend class="block text-sm font-medium text-gray-300 mb-1">{legend}</legend>
+      {options.map((opt) => {
+        const optionTestId = `api-type-${opt.value.replace(/_/g, '-')}`;
+        const helperId = `${optionTestId}-helper`;
+        return (
+          <label key={opt.value} class="block">
+            <input
+              type="radio"
+              name={name}
+              value={opt.value}
+              checked={value === opt.value}
+              onChange={() => onChange(opt.value)}
+              data-testid={optionTestId}
+              aria-describedby={helperId}
+              class="mr-2 focus:ring-purple-500"
+            />
+            <span class="text-sm text-gray-300">{opt.label}</span>
+            <p id={helperId} class="text-xs text-gray-400 mt-1">
+              {renderHelper(opt.helper)}
+            </p>
+          </label>
+        );
+      })}
+    </fieldset>
+  );
+}
