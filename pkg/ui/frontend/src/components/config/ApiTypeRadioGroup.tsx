@@ -1,5 +1,14 @@
 import type { ApiType } from '../../types';
 
+/**
+ * Protocol selector for a model's secondary binding.
+ *
+ * Test-id scheme (fixed): the group container is `${testIdPrefix}-group`; each
+ * option is `api-type-<value>` with snake_case `_` → `-` (e.g.
+ * `api-type-chat-completions`, `api-type-responses`). The option ids are
+ * intentionally prefix-independent — a future mount that needs distinct option
+ * ids must derive them from `testIdPrefix` instead of duplicating the literals.
+ */
 export interface ApiTypeRadioGroupProps {
   name: string;
   value: ApiType;
@@ -47,7 +56,7 @@ export function ApiTypeRadioGroup({
                 onChange={() => onChange(opt.value)}
                 data-testid={optionTestId}
                 aria-describedby={helperId}
-                class="mr-2 focus:ring-purple-500"
+                class="mr-2 w-4 h-4 border-gray-600 bg-gray-700 focus:ring-2 focus:ring-purple-500 focus:ring-offset-gray-800"
               />
               <span class="text-sm text-gray-300">{opt.label}</span>
             </label>

@@ -29,6 +29,8 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
     );
     const group = container.querySelector('[data-testid="model-form-api-type-group"]');
     expect(group).not.toBeNull();
+    expect(group!.tagName).toBe('FIELDSET');
+    expect(group!.querySelector('legend')?.textContent).toBe('Upstream API Protocol');
     const chat = container.querySelector('[data-testid="api-type-chat-completions"]') as HTMLInputElement;
     const resp = container.querySelector('[data-testid="api-type-responses"]') as HTMLInputElement;
     expect(chat).not.toBeNull();

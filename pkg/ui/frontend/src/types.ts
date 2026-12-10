@@ -137,6 +137,7 @@ export type ProxyConfig = AppConfig;
 
 export type InternalProvider = 'openai' | 'zhipu' | 'azure' | 'zai' | 'minimax' | '9router' | 'grok' | 'deepseek' | 'opencode' | 'opencode-go' | 'typesafe' | 'lightllm' | 'openrouter';
 
+/** ApiType is the upstream wire protocol of a model's secondary binding. */
 export type ApiType = 'chat_completions' | 'responses';
 
 export interface Model {

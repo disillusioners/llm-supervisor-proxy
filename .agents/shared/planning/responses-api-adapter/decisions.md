@@ -1313,6 +1313,9 @@ as planned (no objection raised) — they are not rulings._
   - **Exact Responses in-stream error shape** — the precise payload of `response.failed`/`error` (field names, nesting) is dev-leg observable; the D-9 mapping table's Message-fallback (raw body) keeps classification working regardless.
 - No builds/tests/git were run (contract); all citations are read-only worktree reads.
 
+## F5 — hydration refinement (accepted requirement-superset)
+`ModelForm` hydrates `api_type` with a strict ternary — `=== 'responses' ? 'responses' : 'chat_completions'` — instead of the plan's `??` fallback. This is an accepted superset of the plan: corrupt or empty persisted values are coerced to the `chat_completions` default rather than being fed into a write the backend would reject. It is behaviour-neutral for every value the store can legitimately hold (`api_type` is `TEXT NOT NULL DEFAULT ''`). Adjudicated in the Tidier pass (2026-12-10, iteration 001).
+
 ---
 
 ## References
