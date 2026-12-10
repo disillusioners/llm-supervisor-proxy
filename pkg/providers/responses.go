@@ -260,9 +260,10 @@ func buildResponsesRequest(req *ChatCompletionRequest) *responsesRequest {
 		// fold into instructions (system-only) or that carries no messages.
 		// Empty-array ACCEPTANCE is not documented in the published API
 		// reference (the OpenAPI schema sets it only as a requestBody-level
-		// requirement, not a per-field one); the real-upstream leg (Leg B)
-		// confirms it. Every message that maps to an item still appends, so
-		// non-empty histories are byte-identical.
+		// requirement, not a per-field one) and is not yet confirmed against a
+		// real upstream (Leg B, P3 — pending); [] is the minimal well-typed
+		// value and null is never valid on this wire. Every message that maps
+		// to an item still appends, so non-empty histories are byte-identical.
 		Input:           []any{},
 		MaxOutputTokens: req.MaxTokens,
 		Metadata:        req.Metadata,
