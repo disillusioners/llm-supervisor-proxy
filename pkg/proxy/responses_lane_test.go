@@ -852,6 +852,7 @@ func TestExecutorTouchBudget(t *testing.T) {
 		t.Fatalf("could not locate the touch #1 region bounds (markerOneLine=%d markerAfterOne=%d)", markerOneLine, markerAfterOne)
 	}
 	roleGuarded := false
+	firstChunkCleared := false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		ifStmt, ok := n.(*ast.IfStmt)
 		if !ok {
@@ -868,12 +869,19 @@ func TestExecutorTouchBudget(t *testing.T) {
 			return true
 		}
 		ast.Inspect(ifStmt.Body, func(m ast.Node) bool {
-			call, ok := m.(*ast.CallExpr)
-			if !ok {
-				return true
+			if call, ok := m.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "writeRoleChunk" {
+					roleGuarded = true
+				}
 			}
-			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "writeRoleChunk" {
-				roleGuarded = true
+			if as, ok := m.(*ast.AssignStmt); ok && as.Tok == token.ASSIGN {
+				if len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+					if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name == "firstChunk" {
+						if rid, ok := as.Rhs[0].(*ast.Ident); ok && rid.Name == "false" {
+							firstChunkCleared = true
+						}
+					}
+				}
 			}
 			return true
 		})
@@ -881,6 +889,9 @@ func TestExecutorTouchBudget(t *testing.T) {
 	})
 	if !roleGuarded {
 		t.Fatal("touch #1 region must contain a bare `if firstChunk { … writeRoleChunk() … }` (encrypted-only role-first fix)")
+	}
+	if !firstChunkCleared {
+		t.Fatal("touch #1 region's bare `if firstChunk { … }` must also assign `firstChunk = false` after writeRoleChunk()")
 	}
 
 	// (c) No inline lane-guard conjunction may evade the count.
@@ -1142,6 +1153,21 @@ func TestResponsesLane_ToolsStrict_Reachability(t *testing.T) {
 		return string(cap.body)
 	}
 
+	// runCC drives the same real path but on an APITypeChatCompletions model,
+	// so useResponses is false: the gated strict/user setter must NOT run and
+	// neither key may reach the captured outbound chat-completions body.
+	runCC := func(t *testing.T, rawBody string) string {
+		t.Helper()
+		srv, cap := laneServer(t, func(w http.ResponseWriter, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"glm-4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+		})
+		if _, err := runLane(t, srv, models.APITypeChatCompletions, false, []byte(rawBody)); err != nil {
+			t.Fatalf("executeInternalRequest: %v", err)
+		}
+		return string(cap.body)
+	}
+
 	t.Run("strict-true-on-the-wire", func(t *testing.T) {
 		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"},"strict":true}}]}`)
 		const want = `"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"},"strict":true}]`
@@ -1203,6 +1229,38 @@ func TestResponsesLane_ToolsStrict_Reachability(t *testing.T) {
 		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"user":"u-42"}`)
 		if !strings.Contains(body, `"user":"u-42"`) {
 			t.Fatalf("user not carried to the wire:\n%s", body)
+		}
+	})
+
+	// CC-lane byte-identity pin (NFR-5): on a chat-completions model the gated
+	// strict/user setter must NOT run, so neither key reaches the outbound
+	// chat-completions body even when the request carries them.
+	t.Run("cc-lane-strict-and-user-absent", func(t *testing.T) {
+		body := runCC(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"user":"u-42","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"},"strict":true}}]}`)
+		if strings.Contains(body, `"strict"`) {
+			t.Fatalf("strict must NOT reach the CC-lane outbound body:\n%s", body)
+		}
+		if strings.Contains(body, `"user":`) {
+			t.Fatalf("user must NOT reach the CC-lane outbound body:\n%s", body)
+		}
+	})
+
+	// Stronger duplicate/interleave hazard: a non-function tool sandwiched
+	// between two same-named function tools with opposite strict values must
+	// keep strict:true on the first and strict:false on the second (in order).
+	// A naive from-0 matcher would clobber the first with false and drop strict
+	// on the second.
+	t.Run("interleaved-duplicate-names-consume-in-order", func(t *testing.T) {
+		body := run(t, `{"messages":[{"role":"user","content":"hi"}],"stream":false,"tools":[`+
+			`{"type":"function","function":{"name":"f","strict":true}},`+
+			`{"type":"web_search"},`+
+			`{"type":"function","function":{"name":"f","strict":false}}]}`)
+		if strings.Contains(body, "web_search") {
+			t.Fatalf("non-function tool must not reach the responses wire:\n%s", body)
+		}
+		const want = `"tools":[{"type":"function","name":"f","strict":true},{"type":"function","name":"f","strict":false}]`
+		if !strings.Contains(body, want) {
+			t.Fatalf("interleaved duplicate names must carry strict in order:\n got %s\nwant %s", body, want)
 		}
 	})
 }
