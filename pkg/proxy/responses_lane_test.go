@@ -665,28 +665,47 @@ func TestResponsesLane_ClientContractUnchanged(t *testing.T) {
 	}
 }
 
-// TestResponsesLane_SeamCleanup — the seam vars are restored (S13 discipline:
-// a stale stub would poison later tests). Stubs both vars, restores them, and
-// asserts the restore is exact (compare via reflect code pointer, the only
-// way to compare func values in Go).
+// TestResponsesLane_SeamCleanup — the seam vars are restored after a stub's
+// t.Cleanup runs (S13 discipline: a stale stub would poison later tests).
+//
+// It installs the stubs through the real seamStubBoth helper, which registers
+// its restore on the SUBTEST's *testing.T. It then PROVES the stub is in effect
+// by driving each seam and checking the stub sentinel comes back, and after
+// t.Run returns (the subtest's cleanups have run) asserts both seam vars hold
+// the exact originals again (compared via reflect code pointer — the only way
+// to compare func values in Go).
+//
+// NOTE: it deliberately does NOT assert the captured baseline equals the
+// PRODUCTION function pointers. Other tests in this package are known to leak
+// stubs, so "baseline == production" would be order-dependent (it would fail
+// after any leaking test ran first); "restored == baseline" is order-safe.
 func TestResponsesLane_SeamCleanup(t *testing.T) {
-	orig3 := newProviderClient
-	orig4 := newProviderClientWithAPIType
-	origPtr := reflect.ValueOf(orig3).Pointer()
-	origTypePtr := reflect.ValueOf(orig4).Pointer()
+	origPtr := reflect.ValueOf(newProviderClient).Pointer()
+	origTypePtr := reflect.ValueOf(newProviderClientWithAPIType).Pointer()
 
-	newProviderClient = func(string, string, string) (providers.Provider, error) { return nil, nil }
-	newProviderClientWithAPIType = func(string, string, string, string) (providers.Provider, error) { return nil, nil }
+	sentinel := newMockProvider()
 
-	// Simulate t.Cleanup restoring the saved originals.
-	newProviderClient = orig3
-	newProviderClientWithAPIType = orig4
+	t.Run("stub-in-effect-then-restored", func(t *testing.T) {
+		seamStubBoth(t, sentinel) // registers t.Cleanup on the SUBTEST's t
 
-	if reflect.ValueOf(newProviderClient).Pointer() != origPtr {
-		t.Fatal("newProviderClient was not restored to its original")
+		// Prove the stub is in effect by driving BOTH seams.
+		gotVar, err := newProviderClient("openai", "k", "http://127.0.0.1:1/v1")
+		if err != nil || gotVar != sentinel {
+			t.Fatalf("newProviderClient stub not in effect (err=%v, got==sentinel=%v)", err, gotVar == sentinel)
+		}
+		gotType, err := newProviderClientWithAPIType("openai", "k", "http://127.0.0.1:1/v1", models.APITypeResponses)
+		if err != nil || gotType != sentinel {
+			t.Fatalf("newProviderClientWithAPIType stub not in effect (err=%v, got==sentinel=%v)", err, gotType == sentinel)
+		}
+	})
+
+	// The subtest's t.Cleanup ran when t.Run returned; both seam vars must be
+	// the exact captured originals again.
+	if got := reflect.ValueOf(newProviderClient).Pointer(); got != origPtr {
+		t.Fatalf("newProviderClient not restored after subtest cleanup (got %#x want %#x)", got, origPtr)
 	}
-	if reflect.ValueOf(newProviderClientWithAPIType).Pointer() != origTypePtr {
-		t.Fatal("newProviderClientWithAPIType was not restored to its original")
+	if got := reflect.ValueOf(newProviderClientWithAPIType).Pointer(); got != origTypePtr {
+		t.Fatalf("newProviderClientWithAPIType not restored after subtest cleanup (got %#x want %#x)", got, origTypePtr)
 	}
 }
 
