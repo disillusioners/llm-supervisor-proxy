@@ -251,7 +251,15 @@ type responsesToolChoiceFunction struct {
 // input on every turn.
 func buildResponsesRequest(req *ChatCompletionRequest) *responsesRequest {
 	out := &responsesRequest{
-		Model:           req.Model,
+		Model: req.Model,
+		// Input is a REQUIRED field on this wire (POST /responses requestBody is
+		// required and the response item list is the model input). Initialize
+		// it to an empty slice so a request whose messages all fold into
+		// instructions (system-only) or that carries no messages marshals as
+		// "input":[] and never the invalid "input":null. A nil slice marshals
+		// to null; an initialized empty slice to []. Every message that maps to
+		// an item still appends, so non-empty histories are byte-identical.
+		Input:           []any{},
 		MaxOutputTokens: req.MaxTokens,
 		Metadata:        req.Metadata,
 		Include:         []string{responsesIncludeEncryptedReasoning},

@@ -787,3 +787,43 @@ func TestResponsesRequest_ToolOutputNormalTextPartUnchanged(t *testing.T) {
 		t.Errorf("output = ...\n got %s\nwant %s", body, wantOutput)
 	}
 }
+
+// TestResponsesRequest_SystemOnly_EmitsEmptyInputArray: a request whose only
+// messages are leading system messages folds entirely into instructions and
+// so appends NOTHING to input. input is a required field on this wire, so the
+// body must carry "input":[] (never the invalid "input":null the nil slice
+// produced before the fix). The instructions are still carried.
+func TestResponsesRequest_SystemOnly_EmitsEmptyInputArray(t *testing.T) {
+	body := string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
+		Model: "gpt-test",
+		Messages: []ChatMessage{
+			{Role: "system", Content: "You are terse."},
+			{Role: "system", Content: "Answer in one word."},
+		},
+	}).Body)
+	if !strings.Contains(body, `"input":[]`) {
+		t.Errorf(`system-only body must carry "input":[]: %s`, body)
+	}
+	if strings.Contains(body, `"input":null`) {
+		t.Errorf(`system-only body must never carry "input":null: %s`, body)
+	}
+	if !strings.Contains(body, `"instructions":"You are terse.\n\nAnswer in one word."`) {
+		t.Errorf("system-only body must carry the joined instructions: %s", body)
+	}
+}
+
+// TestResponsesRequest_ZeroMessages_EmitsEmptyInputArray: the builder accepts a
+// request with no messages (nothing upstream of buildResponsesRequest rejects
+// an empty Messages slice on this lane), and must still emit "input":[].
+func TestResponsesRequest_ZeroMessages_EmitsEmptyInputArray(t *testing.T) {
+	body := string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
+		Model:    "gpt-test",
+		Messages: nil,
+	}).Body)
+	if !strings.Contains(body, `"input":[]`) {
+		t.Errorf(`zero-message body must carry "input":[]: %s`, body)
+	}
+	if strings.Contains(body, `"input":null`) {
+		t.Errorf(`zero-message body must never carry "input":null: %s`, body)
+	}
+}
