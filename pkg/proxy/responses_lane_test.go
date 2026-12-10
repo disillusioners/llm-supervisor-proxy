@@ -810,6 +810,60 @@ func TestExecutorTouchBudget(t *testing.T) {
 		t.Fatalf("total guard occurrences = %d, want 5 (touch #2 owns the thinking AND tool arms)", totalGuards)
 	}
 
+	// (b2) Ground truth for the encrypted-only role fix: the touch #1 region
+	// must contain a BARE `if firstChunk { ... writeRoleChunk() ... }` — the
+	// role chunk prepended before the reasoning_details chunk when no content/
+	// thinking/tool delta preceded the done. This does not add a useResponses
+	// occurrence (the guard uses firstChunk), so the count above is unchanged.
+	markerOneLine, markerAfterOne := -1, -1
+	for line := start; line <= end; line++ {
+		if line-1 >= len(origLines) {
+			break
+		}
+		if m := markerRe.FindStringSubmatch(origLines[line-1]); m != nil {
+			n, _ := strconv.Atoi(m[1])
+			if n == 1 && markerOneLine == -1 {
+				markerOneLine = line
+			} else if markerOneLine != -1 && markerAfterOne == -1 {
+				markerAfterOne = line
+			}
+		}
+	}
+	if markerOneLine == -1 || markerAfterOne == -1 {
+		t.Fatalf("could not locate the touch #1 region bounds (markerOneLine=%d markerAfterOne=%d)", markerOneLine, markerAfterOne)
+	}
+	roleGuarded := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		ifStmt, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		// A BARE firstChunk condition (not `useResponses && firstChunk`, which
+		// is the touch #2 shape and lives in another region).
+		cond, ok := ifStmt.Cond.(*ast.Ident)
+		if !ok || cond.Name != "firstChunk" {
+			return true
+		}
+		ln := fset.Position(ifStmt.Pos()).Line
+		if ln < markerOneLine || ln >= markerAfterOne {
+			return true
+		}
+		ast.Inspect(ifStmt.Body, func(m ast.Node) bool {
+			call, ok := m.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "writeRoleChunk" {
+				roleGuarded = true
+			}
+			return true
+		})
+		return true
+	})
+	if !roleGuarded {
+		t.Fatal("touch #1 region must contain a bare `if firstChunk { … writeRoleChunk() … }` (encrypted-only role-first fix)")
+	}
+
 	// (c) No inline lane-guard conjunction may evade the count.
 	codeBody := strings.Join(codeLines[start:end], "\n") // lines after the signature
 	for _, forbidden := range []string{"APITypeResponses", "useSecondary", "apiType"} {
@@ -1100,4 +1154,39 @@ func TestResponsesLane_ToolsStrict_Reachability(t *testing.T) {
 			t.Fatalf("user not carried to the wire:\n%s", body)
 		}
 	})
+}
+
+// TestResponsesLane_EncryptedOnly_RealProvider_RoleFirst is the lane-level twin
+// of the encrypted-only role fix: a REAL ResponsesProvider stream that carries
+// only an encrypted reasoning item (no text delta) must render a role-first CC
+// stream — first client-visible chunk delta.role="assistant", then the
+// reasoning_details chunk, then finish, then [DONE]. The AC-CHK-1 matrix row
+// is unaffected (its fixture also carries a text delta, so firstChunk is
+// already false by the time the done arm runs).
+func TestResponsesLane_EncryptedOnly_RealProvider_RoleFirst(t *testing.T) {
+	srv, _ := laneServer(t, func(w http.ResponseWriter, _ []byte) {
+		writeSSE(w,
+			`{"type":"response.created","response":{"id":"r","model":"glm-4-flash","created_at":1}}`,
+			`{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_only","encrypted_content":"ENC-ONLY"},"output_index":0}`,
+			`{"type":"response.completed","response":{"id":"r","model":"glm-4-flash","created_at":1,"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+	})
+	req, err := runLane(t, srv, models.APITypeResponses, true, []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	if err != nil {
+		t.Fatalf("executeInternalRequest: %v", err)
+	}
+	out := req.buffer.GetAllRawBytes()
+	if role, _ := firstChunkDeltaRole(out); role != "assistant" {
+		t.Fatalf("first client-visible chunk role = %q, want assistant (encrypted-only real provider):\n%s", role, out)
+	}
+	if !strings.Contains(string(out), `"reasoning_details"`) {
+		t.Fatalf("reasoning_details chunk missing:\n%s", out)
+	}
+	s := string(out)
+	roleIdx := strings.Index(s, `"role":"assistant"`)
+	detailsIdx := strings.Index(s, `"reasoning_details"`)
+	finishIdx := strings.Index(s, `"finish_reason":"stop"`)
+	doneIdx := strings.LastIndex(s, "data: [DONE]")
+	if !(roleIdx >= 0 && roleIdx < detailsIdx && detailsIdx < finishIdx && finishIdx < doneIdx) {
+		t.Fatalf("bad sequence (role=%d details=%d finish=%d done=%d):\n%s", roleIdx, detailsIdx, finishIdx, doneIdx, s)
+	}
 }

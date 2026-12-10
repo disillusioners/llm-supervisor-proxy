@@ -1314,6 +1314,20 @@ func handleInternalStream(ctx context.Context, provider providers.Provider, req 
 			if useResponses && event.Response != nil && len(event.Response.Choices) > 0 &&
 				event.Response.Choices[0].Message != nil &&
 				len(event.Response.Choices[0].Message.ReasoningDetails) > 0 {
+				// Initial-role emission for an ENCRYPTED-ONLY stream: no
+				// content, thinking or tool delta preceded this done, so
+				// firstChunk is still true. The details chunk would otherwise
+				// be the first client-visible chunk with no role. Prepend the
+				// CC role chunk exactly like the content/thinking/tool arms;
+				// on streams that already emitted a delta firstChunk is false
+				// ⇒ no change. The CC lane never enters here (this whole arm
+				// is useResponses-guarded).
+				if firstChunk {
+					if err := writeRoleChunk(); err != nil {
+						return err
+					}
+					firstChunk = false
+				}
 				detailsChunk := map[string]interface{}{
 					"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
 					"object":  "chat.completion.chunk",

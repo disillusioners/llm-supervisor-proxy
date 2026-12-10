@@ -198,3 +198,67 @@ func TestResponsesLane_NoDetails_ByteIdenticalToCC(t *testing.T) {
 		t.Fatalf("no-details stream must not carry a reasoning_details chunk:\n%s", got)
 	}
 }
+
+// TestResponsesLane_EncryptedOnly_FirstChunkRole — an ENCRYPTED-ONLY responses
+// stream (a done carrying ReasoningDetails with no preceding content/thinking/
+// tool delta) must prepend the CC role chunk, so the FIRST client-visible
+// chunk carries delta.role="assistant". Sequence:
+// role chunk -> reasoning_details chunk -> finish chunk -> data: [DONE].
+func TestResponsesLane_EncryptedOnly_FirstChunkRole(t *testing.T) {
+	events := []providers.StreamEvent{
+		{
+			Type:         "done",
+			FinishReason: "stop",
+			Response: &providers.ChatCompletionResponse{
+				Choices: []providers.Choice{{
+					Index: 0,
+					Message: &providers.ChatMessage{
+						Role: "assistant",
+						ReasoningDetails: []providers.ReasoningDetailEntry{
+							{Type: providers.ReasoningEncryptedType, ID: "rs_only", Data: "blob-only"},
+						},
+					},
+					FinishReason: "stop",
+				}},
+			},
+		},
+	}
+	req, err := runResponsesStream(t, events, true)
+	if err != nil {
+		t.Fatalf("handleInternalStream: %v", err)
+	}
+	out := req.buffer.GetAllRawBytes()
+
+	if role, _ := firstChunkDeltaRole(out); role != "assistant" {
+		t.Fatalf("first chunk role = %q, want assistant (encrypted-only stream):\n%s", role, out)
+	}
+
+	objs := sseObjects(out)
+	chunkDelta := func(o map[string]interface{}) map[string]interface{} {
+		choices, _ := o["choices"].([]interface{})
+		if len(choices) == 0 {
+			return nil
+		}
+		ch, _ := choices[0].(map[string]interface{})
+		d, _ := ch["delta"].(map[string]interface{})
+		return d
+	}
+	if len(objs) != 3 {
+		t.Fatalf("want exactly 3 CC chunks (role, details, finish), got %d:\n%s", len(objs), out)
+	}
+	if _, ok := chunkDelta(objs[0])["reasoning_details"]; ok {
+		t.Fatalf("chunk 0 must be the bare role chunk, not the details chunk:\n%s", out)
+	}
+	if _, ok := chunkDelta(objs[1])["reasoning_details"]; !ok {
+		t.Fatalf("chunk 1 must carry reasoning_details:\n%s", out)
+	}
+
+	s := string(out)
+	roleIdx := strings.Index(s, `"role":"assistant"`)
+	detailsIdx := strings.Index(s, `"reasoning_details"`)
+	finishIdx := strings.Index(s, `"finish_reason":"stop"`)
+	doneIdx := strings.LastIndex(s, "data: [DONE]")
+	if !(roleIdx >= 0 && roleIdx < detailsIdx && detailsIdx < finishIdx && finishIdx < doneIdx) {
+		t.Fatalf("bad sequence (role=%d details=%d finish=%d done=%d):\n%s", roleIdx, detailsIdx, finishIdx, doneIdx, s)
+	}
+}
