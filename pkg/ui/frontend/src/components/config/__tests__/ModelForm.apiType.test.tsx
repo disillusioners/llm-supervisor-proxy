@@ -199,9 +199,12 @@ describe('ModelForm — api_type is a MODEL-LEVEL control (ruling 2026-12-11)', 
       <ModelForm mode="add" onSave={vi.fn()} onCancel={vi.fn()} onStatus={vi.fn()} />,
     );
     await waitFor(() => {
-      if (!container.querySelector('[data-testid="model-form-api-type-group"]')) {
-        throw new Error('api-type group not rendered');
-      }
+      // Binds the query result to a local BEFORE the null check on purpose:
+      // Tailwind's content scanner reads test files too, and a negation
+      // operator glued onto the word "container" parses as the
+      // important-modifier layout utility — a bogus rule in the shipped CSS.
+      const group = container.querySelector('[data-testid="model-form-api-type-group"]');
+      if (!group) throw new Error('api-type group not rendered');
     });
     const group = container.querySelector('[data-testid="model-form-api-type-group"]') as HTMLElement;
     const upstreamModelInput = inputForLabel(container, 'Upstream Model Name');
