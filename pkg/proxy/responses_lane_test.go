@@ -729,6 +729,11 @@ func TestResponsesLane_SeamCleanup(t *testing.T) {
 //
 // Non-vacuity: a fifth numbered marker ⇒ RED; an inline conjunction guard ⇒
 // RED; an extra comment mentioning useResponses inside a region ⇒ still GREEN.
+//
+// api-type-01 (2026-12-11): the primary-leg responses branch lives in
+// executeInternalRequest and adds NO occurrence inside handleInternalStream
+// — the budget stays at 6 (it is NOT relaxed) and the renderer carries
+// none of the branch's identifiers.
 func TestExecutorTouchBudget(t *testing.T) {
 	const srcFile = "race_executor.go"
 	src, err := os.ReadFile(srcFile)
@@ -900,6 +905,47 @@ func TestExecutorTouchBudget(t *testing.T) {
 		if strings.Contains(codeBody, forbidden) {
 			t.Fatalf("handleInternalStream body contains %q — an inline lane-guard conjunction would evade the touch count (use the useResponses parameter + marker regions)", forbidden)
 		}
+	}
+
+	// ------------------------------------------------------------------
+	// api-type-01 (2026-12-11) — the NEW BRANCH (the primary-leg
+	// responses lane) does NOT touch the renderer, so the touch budget
+	// above is NOT RELAXED. It stays at 1 parameter + 5 guards = 6, and
+	// the renderer still carries none of the branch's identifiers: the
+	// branch lives entirely in executeInternalRequest, which computes the
+	// lane flag and hands it to the renderer as the SAME useResponses
+	// parameter it has always taken.
+	// ------------------------------------------------------------------
+	for _, forbidden := range []string{"secondaryLeg", "primaryAPIType", "primaryResponses", "seamAPIType"} {
+		if strings.Contains(codeBody, forbidden) {
+			t.Fatalf("handleInternalStream body contains %q — the api-type-01 branch must stay in executeInternalRequest (the touch budget is NOT relaxed: it stays at 6)", forbidden)
+		}
+	}
+
+	// The branch itself: executeInternalRequest owns the primary-leg
+	// binding, the leg guard and the seam argument.
+	var execFn *ast.FuncDecl
+	for _, d := range file.Decls {
+		if f, ok := d.(*ast.FuncDecl); ok && f.Name.Name == "executeInternalRequest" {
+			execFn = f
+			break
+		}
+	}
+	if execFn == nil {
+		t.Fatal("executeInternalRequest not found in race_executor.go")
+	}
+	execStart := fset.Position(execFn.Pos()).Line
+	execEnd := fset.Position(execFn.End()).Line
+	execCode := strings.Join(codeLines[execStart-1:execEnd], "\n")
+	for _, want := range []string{"secondaryLeg", "primaryAPIType", "primaryResponses", "seamAPIType", "models.APITypeResponses"} {
+		if !strings.Contains(execCode, want) {
+			t.Fatalf("executeInternalRequest lacks %q — the api-type-01 primary-leg branch is missing (the flag must be effective on its own)", want)
+		}
+	}
+	// The branch is GUARDED: the primary-leg binding is read only when the
+	// attempt is NOT on the secondary leg — the guard must survive.
+	if !strings.Contains(execCode, "!secondaryLeg") {
+		t.Fatal("executeInternalRequest lost the !secondaryLeg guard — the primary-leg binding must never open on the secondary leg")
 	}
 }
 

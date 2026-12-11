@@ -118,6 +118,37 @@ func seamConfig(id, apiType, baseURL string) *ConfigSnapshot {
 	}
 }
 
+// seamConfigNoSecondary is seamConfig's sibling for a row with NO
+// secondary upstream — the api-type-01 shape (the model's OWN upstream is
+// the leg the flag binds to).
+func seamConfigNoSecondary(id, apiType, baseURL string) *ConfigSnapshot {
+	mc := models.NewModelsConfig()
+	mc.Models = []models.ModelConfig{{
+		ID:            id,
+		Name:          "Seam Model",
+		Enabled:       true,
+		Internal:      true,
+		Credentials:   models.TestRefs("seam-cred"),
+		InternalModel: "glm-5.0",
+		APIType:       apiType,
+	}}
+	mc.Credentials = models.NewCredentialsConfig()
+	_ = mc.Credentials.AddCredential(models.CredentialConfig{
+		ID:       "seam-cred",
+		Provider: "openai",
+		APIKey:   "test-key",
+		BaseURL:  baseURL,
+	})
+	return &ConfigSnapshot{
+		ModelID:            id,
+		ModelsConfig:       mc,
+		IdleTimeout:        60 * time.Second,
+		StreamDeadline:     110 * time.Second,
+		MaxGenerationTime:  300 * time.Second,
+		RaceMaxBufferBytes: 1024 * 1024,
+	}
+}
+
 // seamStubBoth swaps BOTH construction seams for one returning p and records
 // the api_type argument each newProviderClientWithAPIType call carried.
 func seamStubBoth(t *testing.T, p providers.Provider) (recordedAPITypes *[]string) {
@@ -270,6 +301,67 @@ func TestResponsesLane_PrimaryPath_ByteIdentical(t *testing.T) {
 	responses := run(models.APITypeResponses)
 	if string(absent) != string(responses) {
 		t.Fatalf("primary request differs by api_type:\n absent=%s\n responses=%s", absent, responses)
+	}
+
+	// api-type-01 (2026-12-11) — the BRANCH GUARD. The fixture above carries
+	// a secondary upstream, so its PRIMARY leg binds nothing: the primary
+	// path is byte-identical whether the row is flagged or not.
+	//
+	// The mirror image is a row with NO secondary upstream: there the
+	// PRIMARY leg IS the leg the flag binds to. This block pins BOTH
+	// halves of the new branch:
+	//
+	//   - DEAD CODE until a row is flagged: with api_type="" the seam
+	//     still receives "" and the request carries NO responses-lane
+	//     setters — and its bytes are identical to the v211 primary-leg
+	//     request (the fixture WITH a secondary, whose primary leg v211
+	//     never touched);
+	//   - LIVE once a row is flagged: with api_type=responses the seam
+	//     receives "responses" and the responses-lane setters fire — the
+	//     flag is effective on its own.
+	runNoSecondary := func(apiType string) ([]byte, []string) {
+		cap := &seamCaptureProvider{
+			chatResp: &providers.ChatCompletionResponse{
+				ID: "p-1", Object: "chat.completion", Created: 1, Model: "glm-5.0",
+				Choices: []providers.Choice{{Index: 0, Message: &providers.ChatMessage{Role: "assistant", Content: "hi"}, FinishReason: "stop"}},
+			},
+		}
+		types := seamStubBoth(t, cap)
+		cfg := seamConfigNoSecondary("seam-model", apiType, "")
+		req := newUpstreamRequest(1, modelTypeMain, "seam-model", 1024*1024)
+		body := []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":false,"top_p":0.5,"metadata":{"k":"v"},"reasoning_effort":"high","max_completion_tokens":42}`)
+		if err := executeInternalRequest(context.Background(), cfg, body, req, false); err != nil {
+			t.Fatalf("executeInternalRequest: %v", err)
+		}
+		captured := cap.captured()
+		if captured == nil {
+			t.Fatal("provider captured no request")
+		}
+		b, err := json.Marshal(captured)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b, *types
+	}
+
+	// — DEAD CODE: the "" lane on a row with no secondary binding.
+	emptyBytes, emptyTypes := runNoSecondary("")
+	if len(emptyTypes) != 1 || emptyTypes[0] != "" {
+		t.Fatalf("no-secondary '' lane seam api_type = %v, want [\"\"] (the new branch must be DEAD CODE until a row is flagged)", emptyTypes)
+	}
+	emptyCaptured := &seamCaptureProvider{}
+	_ = emptyCaptured
+	if string(emptyBytes) != string(absent) {
+		t.Fatalf("the no-secondary '' lane is not byte-identical to the v211 primary leg:\n got=%s\nwant=%s", string(emptyBytes), string(absent))
+	}
+
+	// — LIVE: the same row, flagged ⇒ the primary leg IS the responses lane.
+	flaggedBytes, flaggedTypes := runNoSecondary(models.APITypeResponses)
+	if len(flaggedTypes) != 1 || flaggedTypes[0] != models.APITypeResponses {
+		t.Fatalf("no-secondary flagged lane seam api_type = %v, want [responses] (the flag must be effective on its own)", flaggedTypes)
+	}
+	if string(flaggedBytes) == string(emptyBytes) {
+		t.Fatalf("the flagged primary leg is byte-identical to the '' lane — the flag had no effect on its own:\n%s", string(flaggedBytes))
 	}
 }
 
