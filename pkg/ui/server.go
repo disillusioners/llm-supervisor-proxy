@@ -1288,10 +1288,12 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		// shared helper serves ModelsConfig.Validate and the DB store
 		// mirror, so the three sites cannot drift: absent/empty ⇒
 		// accepted (chat_completions); "chat_completions"/"responses" ⇒
-		// accepted (responses requires a secondary); ANY OTHER value ⇒
-		// 400 — never a silent downgrade of the wire protocol. Non-chat
-		// kinds carry no secondary binding ⇒ any non-empty value is
-		// rejected (group rows were already handled by the G6 mirror).
+		// accepted (api-type-01: api_type is a MODEL-LEVEL property —
+		// "responses" is accepted with OR without a secondary binding);
+		// ANY OTHER value ⇒ 400 — never a silent downgrade of the wire
+		// protocol. Non-chat kinds carry no upstream wire ⇒ any non-empty
+		// value is rejected (group rows were already handled by the G6
+		// mirror).
 		if err := models.ValidateAPIType(&models.ModelConfig{
 			ID:                     newModel.ID,
 			Kind:                   newModel.Kind,
@@ -1879,7 +1881,9 @@ func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
-		// gate (PUT twin of the POST gate above; same shared helper).
+		// gate (PUT twin of the POST gate above; same shared helper —
+		// api-type-01: "responses" is accepted with OR without a secondary
+		// binding).
 		// NOTE: PUT is a full-row replace — an ABSENT api_type is the
 		// accepted empty value and CLEARS a stored "responses".
 		if err := models.ValidateAPIType(&models.ModelConfig{
@@ -2414,7 +2418,7 @@ func (s *Server) warnAPITypeIncompatibleProvider(modelID, apiType string, refs [
 	if !apiTypeResponsesIncompatibleProviders[provider] {
 		return
 	}
-	log.Printf("[WARN] [models] model %s: api_type=responses is configured with provider %q, which is not known to support the /v1/responses wire — the secondary binding may fail at request time (accepted as configured; no provider allowlist is enforced)",
+	log.Printf("[WARN] [models] model %s: api_type=responses is configured with provider %q, which is not known to support the /v1/responses wire — the model's upstream call may fail at request time (accepted as configured; no provider allowlist is enforced)",
 		modelID, provider)
 }
 

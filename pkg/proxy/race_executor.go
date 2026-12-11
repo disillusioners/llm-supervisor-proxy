@@ -52,6 +52,13 @@ var newProviderClient = providers.NewProvider
 // existing test stubs keep applying and the primary path stays
 // byte-identical. The empty/non-responses branch MUST call the VAR, not
 // providers.NewProvider directly.
+//
+// api-type-01 (2026-12-11): the seam is reached with "responses" from
+// EITHER leg — the secondary leg of a row with a secondary upstream (v211)
+// or the primary leg of a row with NO secondary upstream (the model's own
+// upstream speaks the Responses wire). Every other call still passes "" on
+// the primary path and the normalized secondary value on the secondary
+// path, so the "" lane stays byte-identical to v211.
 var newProviderClientWithAPIType = func(providerType, apiKey, baseURL, apiType string) (providers.Provider, error) {
 	if apiType == models.APITypeResponses {
 		return providers.NewProviderWithAPIType(providerType, apiKey, baseURL, apiType)
@@ -529,14 +536,33 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// Check if we should use secondary upstream model (for modelTypeSecond)
 	useSecondary := req.UseSecondaryUpstream()
 
-	// responses-api-adapter / wi-ac82df5d (E3): the secondary binding's
+	// responses-api-adapter / wi-ac82df5d (E3): the SECONDARY binding's
 	// upstream wire protocol, hoisted OUT of the secondary block below so
 	// it survives to the provider-construction seam. "" on every
-	// non-secondary attempt (primary / credFailover) — the primary path
-	// never consults the row's api_type. Set with READ/SERVE semantics
-	// (models.NormalizeAPIType): an unknown PERSISTED value serves
-	// chat_completions with a WARN, never a failure.
+	// non-secondary attempt (primary / credFailover). Set with READ/SERVE
+	// semantics (models.NormalizeAPIType): an unknown PERSISTED value
+	// serves chat_completions with a WARN, never a failure.
+	//
+	// api-type-01 (2026-12-11) — api_type is a MODEL-LEVEL property and is
+	// EFFECTIVE ON ITS OWN: it names the wire protocol the model's upstream
+	// speaks, INDEPENDENT of secondary_upstream_model. It binds to exactly
+	// ONE leg:
+	//
+	//   - the row HAS a secondary upstream ⇒ the SECONDARY leg binds it
+	//     (the PRIMARY leg of such a row stays on the plain
+	//     chat-completions wire — byte-identical to v211);
+	//   - the row has NO secondary upstream  ⇒ the PRIMARY leg binds it.
+	//
+	// primaryAPIType is the PRIMARY leg's binding (read below, from the
+	// in-memory CACHED models config). secondaryLeg records WHICH leg this
+	// attempt is on: it is set ONLY when the secondary block below swapped
+	// the model to the row's SecondaryUpstreamModel (the SECONDARY leg).
+	// Every other attempt — including a "second" attempt on a row with no
+	// secondary binding — calls the model's OWN upstream and is therefore
+	// on the PRIMARY leg.
 	var apiType string
+	var primaryAPIType string
+	var secondaryLeg bool
 
 	var internalModel string
 	var resolved models.ResolvedCredential
@@ -571,6 +597,10 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 				// the model-name swap, so apiType and internalModel always
 				// describe the same (secondary) binding.
 				apiType = models.NormalizeAPIType(modelConfig.APIType)
+				// api-type-01: this attempt is on the SECONDARY leg — the
+				// leg the flag binds to when the row HAS a secondary
+				// upstream.
+				secondaryLeg = true
 				log.Printf("[SECONDARY] Using secondary upstream model %s instead of %s for model %s (api_type=%s)",
 					internalModel, modelConfig.InternalModel, req.modelID, apiType)
 
@@ -598,6 +628,32 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// Fallback to normal resolution if secondary not used or not configured
 	if !resolvedOK {
 		resolved, resolvedOK = cfg.ModelsConfig.ResolveInternalConfigWithAffinity(req.modelID, req.conversationKey)
+	}
+
+	// api-type-01 — the PRIMARY leg's binding. Read ONLY when this attempt
+	// is on the PRIMARY leg (the secondary block above did not swap the
+	// model) and ONLY for a row with NO secondary upstream: a row WITH one
+	// binds api_type to the secondary leg, so its primary leg stays on the
+	// plain chat-completions wire (byte-identical to v211).
+	//
+	// The read is IN-MEMORY and CACHED: directGetModel is the SAME accessor
+	// the secondary path uses, over the in-memory cached models config — NO
+	// DB read, NO new lock, no store mutex on the request path (the known
+	// live hazard: the store's write mutex held across a DB read stalls the
+	// request path). READ/SERVE semantics (models.NormalizeAPIType):
+	// absent / null / empty resolve to chat_completions and NEVER rewrite
+	// the stored row.
+	//
+	// The `mc.APIType != ""` guard keeps the "" lane DEAD CODE: an absent /
+	// empty flag never reaches NormalizeAPIType, never leaves this block
+	// with a non-empty binding, and never reaches the responses lane.
+	if !secondaryLeg && cfg.ModelsConfig != nil {
+		if mc := directGetModel(cfg, req.modelID); mc != nil && mc.SecondaryUpstreamModel == "" && mc.APIType != "" {
+			primaryAPIType = models.NormalizeAPIType(mc.APIType)
+			if primaryAPIType == models.APITypeResponses {
+				log.Printf("[API-TYPE] model %s: primary leg uses the responses wire (api_type=responses, no secondary upstream)", req.modelID)
+			}
+		}
 	}
 
 	// D1 (wi-4d2c8e17) — UPSTREAM-layer reader. Reorder credential
@@ -642,17 +698,39 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		internalModel = resolved.InternalModel
 	}
 
-	// E4/T1.16 — the responses lane is active ONLY on a secondary binding
-	// whose wire protocol is "responses". Structurally gated by
-	// UseSecondaryUpstream (NFR-3): the primary path (and every
-	// non-responses binding) leaves this false, so the seam routes through
-	// the newProviderClient VAR and the primary path stays byte-identical.
-	useResponses := useSecondary && apiType == models.APITypeResponses
+	// E4/T1.16 — the responses lane is active ONLY on the leg whose binding
+	// carries the "responses" wire protocol:
+	//
+	//   - the SECONDARY leg of a row with a secondary upstream (v211 — the
+	//     secondary binding's wire protocol);
+	//   - the PRIMARY leg of a row with NO secondary upstream (api-type-01
+	//     — the model's own upstream speaks the Responses wire).
+	//
+	// Every other binding leaves this false, so the seam routes through the
+	// newProviderClient VAR and the lane stays byte-identical to v211.
+	//
+	// primaryResponses is the api-type-01 branch. It is DEAD CODE until a
+	// row carries api_type=responses WITHOUT a secondary upstream: the
+	// binding above is only ever non-empty when the stored flag is
+	// non-empty, and only "responses" opens the branch.
+	primaryResponses := !secondaryLeg && primaryAPIType == models.APITypeResponses
+	useResponses := (useSecondary && apiType == models.APITypeResponses) || primaryResponses
+
+	// The construction seam's apiType argument keeps its v211 semantics:
+	// "" on the primary path, the normalized SECONDARY binding's value on
+	// the secondary path. The PRIMARY leg passes "responses" ONLY when the
+	// primary leg is the binding that carries the responses wire — every
+	// other primary-leg row keeps passing "" (never "chat_completions"), so
+	// the "" lane stays byte-identical to v211.
+	seamAPIType := apiType
+	if primaryResponses {
+		seamAPIType = models.APITypeResponses
+	}
 
 	// Create provider client. The api_type-aware seam overlays the
 	// Responses wire when useResponses; otherwise it delegates to the
 	// newProviderClient VAR (byte-identical primary path, test stubs intact).
-	providerClient, err := newProviderClientWithAPIType(provider, apiKey, baseURL, apiType)
+	providerClient, err := newProviderClientWithAPIType(provider, apiKey, baseURL, seamAPIType)
 	if err != nil {
 		return fmt.Errorf("failed to create provider: %w", err)
 	}
