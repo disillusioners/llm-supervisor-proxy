@@ -137,7 +137,9 @@ export type ProxyConfig = AppConfig;
 
 export type InternalProvider = 'openai' | 'zhipu' | 'azure' | 'zai' | 'minimax' | '9router' | 'grok' | 'deepseek' | 'opencode' | 'opencode-go' | 'typesafe' | 'lightllm' | 'openrouter';
 
-/** ApiType is the upstream wire protocol of a model's secondary binding. */
+/** ApiType is the upstream wire protocol of a model — a MODEL-LEVEL property
+ *  (independent of secondary_upstream_model): it applies to the secondary
+ *  upstream when one is set, otherwise to the model's own (primary) upstream. */
 export type ApiType = 'chat_completions' | 'responses';
 
 export interface Model {
@@ -171,8 +173,11 @@ export interface Model {
   internal_base_url?: string; // Base URL override (optional)
   internal_model?: string;     // Actual model name at provider
   secondary_upstream_model?: string; // Alternative upstream model for retries
-  // Upstream wire protocol for the SECONDARY binding (wi-ac82df5d).
+  // Upstream wire protocol — MODEL-LEVEL, independent of
+  // secondary_upstream_model (wi-ac82df5d; model-level ruling 2026-12-11).
   // 'chat_completions' (default) = /v1/chat/completions; 'responses' = /v1/responses.
+  // Applies to the SECONDARY leg when a secondary upstream is set, otherwise
+  // to the model's own (primary) leg.
   // Absent/null/empty resolves to 'chat_completions' (legacy default, no migration).
   api_type?: ApiType;
   // Release stream chunk deadline

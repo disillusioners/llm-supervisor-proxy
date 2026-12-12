@@ -6,8 +6,9 @@ package models
 //
 //   - WRITE (ModelsConfig.Validate + the JSON-file AddModel/UpdateModel
 //     write path): STRICT. Absent/null/empty ⇒ accepted;
-//     "chat_completions"/"responses" ⇒ accepted ("responses" requires a
-//     secondary); ANY OTHER value ⇒ REJECTED. A typo'd value must fail
+//     "chat_completions"/"responses" ⇒ accepted (api-type-01: "responses"
+//     is a MODEL-LEVEL property — accepted WITH OR WITHOUT a secondary
+//     binding); ANY OTHER value ⇒ REJECTED. A typo'd value must fail
 //     loudly — never a silent downgrade of the wire protocol.
 //   - READ/SERVE (NormalizeAPIType): DEFENSIVE. ""/"chat_completions" ⇒
 //     chat_completions; "responses" ⇒ responses; an unknown PERSISTED
@@ -140,45 +141,87 @@ func TestAPITypeValidation_UnknownRejected(t *testing.T) {
 	}
 }
 
-// TestValidate_APIType_ResponsesRequiresSecondary — "responses" is a
-// property of the SECONDARY binding: without a secondary_upstream_model
-// the write is rejected with a message naming BOTH (the internal=true
-// requirement is enforced transitively by the existing secondary rule).
-func TestValidate_APIType_ResponsesRequiresSecondary(t *testing.T) {
+// TestValidate_APIType_ResponsesIsModelLevel — api-type-01 (2026-12-11):
+// api_type is a MODEL-LEVEL property and is EFFECTIVE ON ITS OWN. The
+// cross-field coupling is GONE: "responses" is ACCEPTED with OR without a
+// secondary_upstream_model (the write gate no longer demands the binding).
+//
+// The write surface stays STRICT in every other respect:
+//   - an unknown token is still REJECTED (never silently downgraded);
+//   - absent / "" resolves to chat_completions (NormalizeAPIType, the
+//     read-side twin);
+//   - the image-gen / decision / group kinds still reject any non-empty
+//     api_type (TestValidate_APIType_KindRejections — untouched);
+//   - the SECONDARY field's own rule is untouched: a secondary on a
+//     non-internal row still trips "secondary_upstream_model requires
+//     internal to be true".
+func TestValidate_APIType_ResponsesIsModelLevel(t *testing.T) {
 	noSecondary := func(m *ModelConfig) { m.SecondaryUpstreamModel = "" }
 
-	// The shared helper.
+	// --- the shared helper: responses WITHOUT a secondary is ACCEPTED ---
 	m := ModelConfig{ID: "m", Kind: KindChat, Internal: true, APIType: APITypeResponses}
-	if err := ValidateAPIType(&m); err == nil {
-		t.Fatal("ValidateAPIType accepted api_type=responses without a secondary binding")
-	} else if !strings.Contains(err.Error(), "api_type=responses") || !strings.Contains(err.Error(), "secondary_upstream_model") {
-		t.Errorf("ValidateAPIType error = %q, want it to name BOTH api_type=responses and secondary_upstream_model", err.Error())
+	if err := ValidateAPIType(&m); err != nil {
+		t.Errorf("ValidateAPIType rejected api_type=responses without a secondary binding: %v (api_type is a MODEL-LEVEL property — it must be effective on its own)", err)
 	}
+	// ... and WITH a secondary it is still accepted.
 	m.SecondaryUpstreamModel = "glm-4-flash"
 	if err := ValidateAPIType(&m); err != nil {
 		t.Errorf("ValidateAPIType rejected api_type=responses WITH a secondary: %v", err)
 	}
 
-	// Through Validate() — the models-layer write path.
-	if err := apiTypeTestConfig(func(m *ModelConfig) { m.APIType = APITypeResponses; noSecondary(m) }).Validate(); err == nil {
-		t.Error("Validate() accepted api_type=responses without secondary_upstream_model")
-	} else if !strings.Contains(err.Error(), "api_type=responses requires secondary_upstream_model") {
-		t.Errorf("Validate() error = %q, want \"api_type=responses requires secondary_upstream_model\"", err.Error())
+	// --- through Validate() — the models-layer write path ---
+	if err := apiTypeTestConfig(func(m *ModelConfig) { m.APIType = APITypeResponses; noSecondary(m) }).Validate(); err != nil {
+		t.Errorf("Validate() rejected api_type=responses without secondary_upstream_model: %v", err)
 	}
 	if err := apiTypeTestConfig(func(m *ModelConfig) { m.APIType = APITypeResponses }).Validate(); err != nil {
 		t.Errorf("Validate() rejected api_type=responses with a secondary: %v", err)
 	}
 
-	// Transitive internal requirement: responses + secondary + internal=false
-	// still trips the pre-existing secondary rule (the binding cannot
-	// exist on a non-internal row).
+	// --- the JSON-file write path persists it (AddModel / UpdateModel) ---
+	config := apiTypeTestConfig(func(m *ModelConfig) { m.APIType = APITypeResponses; noSecondary(m) })
+	if err := config.AddModel(ModelConfig{
+		ID: "api-type-no-secondary", Name: "API Type No Secondary", Enabled: true,
+		Internal: true, Credentials: TestRefs("test-cred"), InternalModel: "glm-5.0",
+		APIType: APITypeResponses,
+	}); err != nil {
+		t.Errorf("AddModel rejected api_type=responses without a secondary: %v", err)
+	} else if got := config.GetModel("api-type-no-secondary").APIType; got != APITypeResponses {
+		t.Errorf("stored api_type = %q, want %q", got, APITypeResponses)
+	}
+	updated := config.Models[0]
+	updated.APIType = APITypeResponses
+	updated.SecondaryUpstreamModel = ""
+	if err := config.UpdateModel("api-type-model", updated); err != nil {
+		t.Errorf("UpdateModel rejected api_type=responses without a secondary: %v", err)
+	}
+
+	// --- an unknown token is still REJECTED (the write surface stays strict) ---
+	for _, unknown := range []string{"weird", "RESPONSES", "chat-completions", " "} {
+		u := ModelConfig{ID: "m", Kind: KindChat, Internal: true, APIType: unknown}
+		err := ValidateAPIType(&u)
+		if err == nil {
+			t.Errorf("ValidateAPIType accepted the unknown api_type %q — the write surface must reject it, never downgrade it", unknown)
+		} else if !strings.Contains(err.Error(), "unknown api_type") {
+			t.Errorf("ValidateAPIType error for %q = %q, want \"unknown api_type\"", unknown, err.Error())
+		}
+	}
+
+	// --- absent / "" resolves to chat_completions (the read-side twin) ---
+	if got := NormalizeAPIType(""); got != APITypeChatCompletions {
+		t.Errorf("NormalizeAPIType(\"\") = %q, want %q", got, APITypeChatCompletions)
+	}
+	if got := NormalizeAPIType(APITypeResponses); got != APITypeResponses {
+		t.Errorf("NormalizeAPIType(%q) = %q, want %q", APITypeResponses, got, APITypeResponses)
+	}
+
+	// --- the SECONDARY field's own rule is untouched ---
 	err := apiTypeTestConfig(func(m *ModelConfig) { m.APIType = APITypeResponses; m.Internal = false }).Validate()
 	if err == nil || !strings.Contains(err.Error(), "secondary_upstream_model requires internal to be true") {
 		t.Errorf("responses + secondary on a non-internal row: err = %v, want the secondary-requires-internal rule", err)
 	}
 
-	// "chat_completions" with an EMPTY secondary is accepted — the
-	// always-send FE must be able to save a plain chat model.
+	// --- "chat_completions" with an EMPTY secondary is accepted — the
+	// always-send FE must be able to save a plain chat model ---
 	if err := apiTypeTestConfig(func(m *ModelConfig) { m.APIType = APITypeChatCompletions; noSecondary(m) }).Validate(); err != nil {
 		t.Errorf("Validate() rejected api_type=chat_completions with an empty secondary (harmless default): %v", err)
 	}

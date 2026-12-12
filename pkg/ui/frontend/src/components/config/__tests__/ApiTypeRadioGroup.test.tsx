@@ -10,9 +10,13 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
     cleanup();
   });
 
+  // Mirrors the options SHIPPED by ModelForm.tsx (pinned verbatim there by
+  // ModelForm.apiType.test.tsx). api_type is a MODEL-LEVEL property
+  // (ruling 2026-12-11) — this fixture carries the model-level helper text,
+  // superseding the wi-ac82df5d "secondary binding" wording.
   const options = [
-    { value: 'chat_completions' as const, label: 'v1/chat/completions', helper: 'Already supported by the proxy. **Default** for any newly created model.' },
-    { value: 'responses' as const, label: 'v1/responses', helper: 'New upstream protocol — served by the adapter this commission implements.' },
+    { value: 'chat_completions' as const, label: 'v1/chat/completions', helper: 'v1/chat/completions sends requests on the chat-completions wire. **Default**.' },
+    { value: 'responses' as const, label: 'v1/responses', helper: 'v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model\'s own upstream.' },
   ];
 
   it('renders group + both options with verbatim labels', () => {
@@ -39,8 +43,10 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
     expect(container.textContent).toContain('v1/chat/completions');
     expect(container.textContent).toContain('v1/responses');
     // helper text normalized (no asterisks)
-    expect(container.textContent).toContain('Already supported by the proxy. Default for any newly created model.');
-    expect(container.textContent).toContain('New upstream protocol — served by the adapter this commission implements.');
+    expect(container.textContent).toContain('v1/chat/completions sends requests on the chat-completions wire. Default.');
+    expect(container.textContent).toContain(
+      "v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model's own upstream.",
+    );
   });
 
   it('both inputs share the same name and are type=radio', () => {
@@ -114,10 +120,10 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
     expect(chatHelper).not.toBeNull();
     expect(responsesHelper).not.toBeNull();
     expect(chatHelper!.textContent).toBe(
-      'Already supported by the proxy. Default for any newly created model.',
+      'v1/chat/completions sends requests on the chat-completions wire. Default.',
     );
     expect(responsesHelper!.textContent).toBe(
-      'New upstream protocol — served by the adapter this commission implements.',
+      "v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model's own upstream.",
     );
   });
 

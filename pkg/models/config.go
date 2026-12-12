@@ -136,21 +136,28 @@ const (
 	KindGroup = "group"
 )
 
-// Upstream wire-protocol values of a model's SECONDARY binding
-// (`ModelConfig.APIType`; responses-api-adapter / wi-ac82df5d). The wire
+// Upstream wire-protocol values of a MODEL row (`ModelConfig.APIType`;
+// responses-api-adapter / wi-ac82df5d, api-type-01 2026-12-11). The wire
 // key is `api_type` (decisions.md D-5 ruling — the brief-literal name).
 //
-// The flag is a property of the SECONDARY binding ONLY: the primary
-// path never consults it. The DB column is `models.api_type`
-// (migration 036, TEXT NOT NULL DEFAULT <empty string>); absent / NULL /
-// empty all mean chat_completions.
+// api_type is a MODEL-LEVEL property: it names the wire protocol the
+// model's upstream speaks, and it is EFFECTIVE ON ITS OWN — it does NOT
+// require a secondary_upstream_model. At SERVE time it binds to exactly ONE
+// leg (pkg/proxy/race_executor.go): a row WITH a secondary upstream binds it
+// to the SECONDARY leg (its primary leg stays on the plain chat-completions
+// wire — byte-identical to v211); a row WITHOUT one binds it to the PRIMARY
+// leg, so that model's own upstream calls ride the Responses wire.
+//
+// The DB column is `models.api_type` (migration 036, TEXT NOT NULL DEFAULT
+// <empty string>); absent / NULL / empty all mean chat_completions.
 const (
 	// APITypeChatCompletions is the default protocol: OpenAI
 	// /chat/completions (also the value an absent/empty flag resolves
 	// to).
 	APITypeChatCompletions = "chat_completions"
 	// APITypeResponses selects the OpenAI /v1/responses protocol for the
-	// secondary binding.
+	// leg the flag binds to (the secondary leg when the row has a
+	// secondary upstream, the primary leg when it does not).
 	APITypeResponses = "responses"
 )
 
@@ -178,7 +185,7 @@ func (m *ModelConfig) IsGroup() bool {
 }
 
 // NormalizeAPIType maps a PERSISTED api_type onto the serve-time wire
-// protocol of the secondary binding. READ/SERVE semantics ONLY — it
+// protocol of the leg it binds to. READ/SERVE semantics ONLY — it
 // never decides write acceptance (that is ValidateAPIType's surface) and
 // never rewrites the stored value:
 //
@@ -188,9 +195,9 @@ func (m *ModelConfig) IsGroup() bool {
 //     PLUS a server-log WARN naming the offending value.
 //
 // Never break serving on a bad row, never serve a garbage protocol. The
-// one production consumer is the executor's secondary-branch read
-// (pkg/proxy/race_executor.go); the admin GET returns the stored value
-// raw and does NOT normalize.
+// consumers are the executor's leg-binding reads
+// (pkg/proxy/race_executor.go — the secondary leg and the primary leg);
+// the admin GET returns the stored value raw and does NOT normalize.
 func NormalizeAPIType(s string) string {
 	switch s {
 	case "", APITypeChatCompletions:
@@ -215,12 +222,18 @@ func NormalizeAPIType(s string) string {
 //   - "" (absent / null / empty) ⇒ accepted — resolves to chat_completions
 //   - "chat_completions"         ⇒ accepted, with or without a secondary
 //     (the always-send FE must be able to save a plain chat model)
-//   - "responses"                ⇒ accepted ONLY when
-//     secondary_upstream_model is non-empty: api_type is a property of
-//     the secondary binding, so the binding must exist. (The internal=true
-//     requirement is enforced transitively by the secondary rule.)
+//   - "responses"                ⇒ accepted, with OR without a secondary
+//     binding: api_type is a MODEL-LEVEL property (api-type-01,
+//     2026-12-11) — the wire protocol the model's upstream speaks — and it
+//     is EFFECTIVE ON ITS OWN. It is NOT a property of the secondary
+//     binding any more, so a secondary_upstream_model is NOT required.
+//     Which LEG it binds to at serve time is decided by the executor
+//     (pkg/proxy/race_executor.go): a row WITH a secondary upstream binds
+//     it to the SECONDARY leg, a row WITHOUT one binds it to the PRIMARY
+//     leg. (The internal=true requirement of the SECONDARY rule is
+//     unchanged — it still applies to the secondary field itself.)
 //   - any other value            ⇒ rejected
-//   - image-gen / decision / group kinds carry no secondary binding ⇒
+//   - image-gen / decision / group kinds carry no upstream wire to name ⇒
 //     any non-empty api_type is rejected (ValidateKindRules mirrors the
 //     same rule per kind, beside the secondary_upstream_model rejection).
 //
@@ -234,12 +247,10 @@ func ValidateAPIType(m *ModelConfig) error {
 		return fmt.Errorf("model %s: kind %q does not support api_type", m.ID, m.Kind)
 	}
 	switch m.APIType {
-	case APITypeChatCompletions:
-		return nil
-	case APITypeResponses:
-		if m.SecondaryUpstreamModel == "" {
-			return fmt.Errorf("model %s: api_type=responses requires secondary_upstream_model", m.ID)
-		}
+	case APITypeChatCompletions, APITypeResponses:
+		// api-type-01 (2026-12-11): api_type is a MODEL-LEVEL flag and is
+		// effective on its own — "responses" is accepted with OR without a
+		// secondary_upstream_model. The cross-field coupling is GONE.
 		return nil
 	default:
 		return fmt.Errorf("model %s: unknown api_type %q (expected %q or %q)", m.ID, m.APIType, APITypeChatCompletions, APITypeResponses)
@@ -274,8 +285,8 @@ func ValidateAPIType(m *ModelConfig) error {
 //   - internalProvider == "minimax" (Phase 1 ships minimax-only)
 //   - FallbackChain empty
 //   - SecondaryUpstreamModel == ""
-//   - APIType == "" (responses-api-adapter: no secondary binding ⇒ no
-//     secondary wire protocol)
+//   - APIType == "" (responses-api-adapter: api_type is a MODEL-LEVEL
+//     property — an image-gen row has no upstream wire to name)
 //   - PeakHourEnabled == false
 //   - ReleaseStreamChunkDeadline == 0 (no stream chunks in image resp)
 //
@@ -351,8 +362,8 @@ func validateImageGenRules(m *ModelConfig, internalProvider string) error {
 	if m.SecondaryUpstreamModel != "" {
 		return fmt.Errorf("model %s: kind %q does not support secondary_upstream_model", m.ID, KindImageGen)
 	}
-	// responses-api-adapter: api_type is a property of the secondary
-	// binding — an image-gen row has none.
+	// responses-api-adapter: api_type is a MODEL-LEVEL property — an
+	// image-gen row has no upstream wire to name.
 	if m.APIType != "" {
 		return fmt.Errorf("model %s: kind %q does not support api_type", m.ID, KindImageGen)
 	}
@@ -405,8 +416,8 @@ func validateDecisionRules(m *ModelConfig, internalProvider string) error {
 	if m.SecondaryUpstreamModel != "" {
 		return fmt.Errorf("model %s: kind %q does not support secondary_upstream_model", m.ID, KindDecision)
 	}
-	// D6 twin (responses-api-adapter): api_type is a property of the
-	// secondary binding — a decision row has none.
+	// D6 twin (responses-api-adapter): api_type is a MODEL-LEVEL property
+	// — a decision row has no upstream wire to name.
 	if m.APIType != "" {
 		return fmt.Errorf("model %s: kind %q does not support api_type", m.ID, KindDecision)
 	}
@@ -489,11 +500,20 @@ type ModelConfig struct {
 	// Secondary upstream model for retry logic (only valid for internal=true)
 	SecondaryUpstreamModel string `json:"secondary_upstream_model,omitempty"`
 
-	// APIType is the upstream wire protocol of the SECONDARY binding
-	// (responses-api-adapter / wi-ac82df5d): "" or "chat_completions"
-	// (the default) = OpenAI /chat/completions; "responses" = OpenAI
-	// /v1/responses. Sibling of SecondaryUpstreamModel — it configures
-	// THAT binding and nothing else: the primary path never consults it.
+	// APIType is the upstream wire protocol of the MODEL
+	// (responses-api-adapter / wi-ac82df5d; api-type-01 2026-12-11):
+	// "" or "chat_completions" (the default) = OpenAI /chat/completions;
+	// "responses" = OpenAI /v1/responses.
+	//
+	// It is a MODEL-LEVEL property, INDEPENDENT of
+	// SecondaryUpstreamModel: it names the wire protocol the model's own
+	// upstream speaks and it is EFFECTIVE ON ITS OWN (no secondary
+	// binding is required). At serve time it binds to exactly ONE leg
+	// (pkg/proxy/race_executor.go): a row WITH a secondary upstream binds
+	// it to the SECONDARY leg (its primary leg stays on chat-completions
+	// — byte-identical to v211); a row WITHOUT one binds it to the PRIMARY
+	// leg.
+	//
 	// Absent / NULL / empty all mean chat_completions (no rewrite on read;
 	// the admin GET returns the stored value raw). The two validation
 	// surfaces are split by design: WRITE is strict (ValidateAPIType —

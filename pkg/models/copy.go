@@ -70,8 +70,9 @@ func ValidateCopyID(newID string) error {
 //     REFS — the copy SHARES the credential rows, no secret is ever
 //     duplicated and the credentials table is NEVER written);
 //     release_stream_chunk_deadline; peak_hour_enabled / start / end
-//     / timezone / model; secondary_upstream_model (+ its api_type
-//     wire protocol); kind. The
+//     / timezone / model; secondary_upstream_model; api_type (the
+//     MODEL-LEVEL upstream wire protocol — copied verbatim, exactly
+//     like every other behaviour-defining field); kind. The
 //     provider is inherited implicitly through Credentials[0] (it is
 //     not a model-row field).
 //
@@ -139,8 +140,9 @@ func BuildModelCopy(src *ModelConfig, newID string) (*ModelConfig, error) {
 		PeakHourModel:    src.PeakHourModel,
 		// Secondary upstream — verbatim.
 		SecondaryUpstreamModel: src.SecondaryUpstreamModel,
-		// Secondary binding wire protocol — verbatim (api_type configures
-		// the secondary binding copied above).
+		// Upstream wire protocol — verbatim (api_type is a MODEL-LEVEL
+		// property: it is copied with the row, whichever leg it binds
+		// to at serve time).
 		APIType: src.APIType,
 		// Members is deliberately NOT copied: membership lives on the
 		// group row, so the copy is standalone by construction (and a

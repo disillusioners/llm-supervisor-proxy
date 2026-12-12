@@ -729,6 +729,19 @@ func TestResponsesLane_SeamCleanup(t *testing.T) {
 //
 // Non-vacuity: a fifth numbered marker ⇒ RED; an inline conjunction guard ⇒
 // RED; an extra comment mentioning useResponses inside a region ⇒ still GREEN.
+//
+// api-type-01 (2026-12-11): the primary-leg responses branch lives in
+// executeInternalRequest and adds NO occurrence inside handleInternalStream
+// — the budget stays at 6 (it is NOT relaxed) and the renderer carries
+// none of the branch's identifiers.
+//
+// api-type-01 guard-site pin (review round 1): the branch's `!secondaryLeg`
+// guard lives at TWO sites in executeInternalRequest — the
+// `primaryResponses := …` assignment and the `if` opening the primary-leg
+// binding read. Each site is bound to its OWN AST node (the assignment's
+// RHS / the if's condition), so a guard dropped from EITHER site ⇒ RED.
+// A whole-function substring check cannot tell the sites apart: it stays
+// GREEN while the literal survives at the other site.
 func TestExecutorTouchBudget(t *testing.T) {
 	const srcFile = "race_executor.go"
 	src, err := os.ReadFile(srcFile)
@@ -900,6 +913,115 @@ func TestExecutorTouchBudget(t *testing.T) {
 		if strings.Contains(codeBody, forbidden) {
 			t.Fatalf("handleInternalStream body contains %q — an inline lane-guard conjunction would evade the touch count (use the useResponses parameter + marker regions)", forbidden)
 		}
+	}
+
+	// ------------------------------------------------------------------
+	// api-type-01 (2026-12-11) — the NEW BRANCH (the primary-leg
+	// responses lane) does NOT touch the renderer, so the touch budget
+	// above is NOT RELAXED. It stays at 1 parameter + 5 guards = 6, and
+	// the renderer still carries none of the branch's identifiers: the
+	// branch lives entirely in executeInternalRequest, which computes the
+	// lane flag and hands it to the renderer as the SAME useResponses
+	// parameter it has always taken.
+	// ------------------------------------------------------------------
+	for _, forbidden := range []string{"secondaryLeg", "primaryAPIType", "primaryResponses", "seamAPIType"} {
+		if strings.Contains(codeBody, forbidden) {
+			t.Fatalf("handleInternalStream body contains %q — the api-type-01 branch must stay in executeInternalRequest (the touch budget is NOT relaxed: it stays at 6)", forbidden)
+		}
+	}
+
+	// The branch itself: executeInternalRequest owns the primary-leg
+	// binding, the leg guard and the seam argument.
+	var execFn *ast.FuncDecl
+	for _, d := range file.Decls {
+		if f, ok := d.(*ast.FuncDecl); ok && f.Name.Name == "executeInternalRequest" {
+			execFn = f
+			break
+		}
+	}
+	if execFn == nil {
+		t.Fatal("executeInternalRequest not found in race_executor.go")
+	}
+	execStart := fset.Position(execFn.Pos()).Line
+	execEnd := fset.Position(execFn.End()).Line
+	execCode := strings.Join(codeLines[execStart-1:execEnd], "\n")
+	for _, want := range []string{"secondaryLeg", "primaryAPIType", "primaryResponses", "seamAPIType", "models.APITypeResponses"} {
+		if !strings.Contains(execCode, want) {
+			t.Fatalf("executeInternalRequest lacks %q — the api-type-01 primary-leg branch is missing (the flag must be effective on its own)", want)
+		}
+	}
+	// The branch is GUARDED at TWO DISTINCT SITES, and each site is pinned
+	// to its OWN AST node. A whole-function substring check on
+	// "!secondaryLeg" cannot tell the sites apart: dropping the guard at
+	// ONE site leaves the literal present at the other and stays GREEN.
+	//
+	//   - ASSIGNMENT site — the single `primaryResponses := …` statement:
+	//     its right-hand side must carry the guard.
+	//   - READ-BLOCK site — the `if` opening the primary-leg binding read
+	//     (the OUTERMOST `if` enclosing the assignment to primaryAPIType):
+	//     its condition must carry the guard.
+	//
+	// The guard lost at EITHER site ⇒ RED, and the failure names the site.
+	//
+	// guardedConjunct reports whether expr is a `&&` with the literal
+	// negation `!secondaryLeg` as one of its two operands — the guard
+	// bound to THIS node, whatever else the node carries.
+	guardedConjunct := func(expr ast.Expr) bool {
+		bin, ok := expr.(*ast.BinaryExpr)
+		if !ok || bin.Op != token.LAND {
+			return false
+		}
+		for _, operand := range []ast.Expr{bin.X, bin.Y} {
+			if unary, ok := operand.(*ast.UnaryExpr); ok && unary.Op == token.NOT {
+				if id, ok := unary.X.(*ast.Ident); ok && id.Name == "secondaryLeg" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// assignsTo reports whether st is a single-target assignment to name.
+	assignsTo := func(st *ast.AssignStmt, name string) bool {
+		if len(st.Lhs) != 1 || len(st.Rhs) != 1 {
+			return false
+		}
+		id, ok := st.Lhs[0].(*ast.Ident)
+		return ok && id.Name == name
+	}
+	var flagAssigns []*ast.AssignStmt // every assignment to primaryResponses
+	var readBlock *ast.IfStmt         // the outermost `if` enclosing the primaryAPIType assignment
+	ast.Inspect(execFn.Body, func(n ast.Node) bool {
+		switch st := n.(type) {
+		case *ast.AssignStmt:
+			if assignsTo(st, "primaryResponses") {
+				flagAssigns = append(flagAssigns, st)
+			}
+		case *ast.IfStmt:
+			enclosesBinding := false
+			ast.Inspect(st.Body, func(m ast.Node) bool {
+				if as, ok := m.(*ast.AssignStmt); ok && assignsTo(as, "primaryAPIType") {
+					enclosesBinding = true
+					return false
+				}
+				return true
+			})
+			if enclosesBinding && (readBlock == nil || st.Pos() < readBlock.Pos()) {
+				readBlock = st
+			}
+		}
+		return true
+	})
+	if len(flagAssigns) != 1 {
+		t.Fatalf("executeInternalRequest assigns primaryResponses at %d sites, want exactly 1 (the assignment is a guard site)", len(flagAssigns))
+	}
+	if !guardedConjunct(flagAssigns[0].Rhs[0]) {
+		t.Errorf("executeInternalRequest:%d — the primaryResponses ASSIGNMENT lost its !secondaryLeg guard (the primary-leg responses lane must never open on the secondary leg)", fset.Position(flagAssigns[0].Pos()).Line)
+	}
+	if readBlock == nil {
+		t.Fatal("executeInternalRequest never assigns primaryAPIType — the primary-leg binding READ BLOCK is missing")
+	}
+	if !guardedConjunct(readBlock.Cond) {
+		t.Errorf("executeInternalRequest:%d — the primary-leg binding READ BLOCK lost its !secondaryLeg guard (the binding must never be read on the secondary leg)", fset.Position(readBlock.Pos()).Line)
 	}
 }
 

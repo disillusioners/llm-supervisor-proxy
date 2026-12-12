@@ -553,9 +553,10 @@ type dbModelRow struct {
 	// read.
 	MembersJSON   string
 	ShadowModelID string
-	// Upstream wire protocol of the SECONDARY binding (migration 036,
-	// responses-api-adapter): "" = chat_completions, "responses" =
-	// /v1/responses. Stored RAW (no normalization in the store — the
+	// Model-level upstream wire protocol (migration 036,
+	// responses-api-adapter; api-type-01: a MODEL-LEVEL property, NOT a
+	// property of the secondary binding): "" = chat_completions, "responses"
+	// = /v1/responses. Stored RAW (no normalization in the store — the
 	// admin GET returns the persisted value; NormalizeAPIType is the
 	// serve-path reader).
 	APIType string
@@ -1691,7 +1692,7 @@ func (m *ModelsManager) AddModel(model models.ModelConfig) error {
 		model.Kind,
 		membersJSON,         // members_json (JSON text, migration 031)
 		model.ShadowModelID, // shadow_model_id (ID-space claim, migration 031)
-		model.APIType,       // api_type (secondary binding wire protocol, migration 036)
+		model.APIType,       // api_type (model-level upstream wire protocol, migration 036)
 	)
 	if err != nil {
 		return err // no engine invalidation on write failure (P2-4)
@@ -1838,7 +1839,7 @@ func (m *ModelsManager) UpdateModel(modelID string, model models.ModelConfig) er
 		model.Kind,
 		membersJSON,         // members_json (JSON text, migration 031)
 		model.ShadowModelID, // shadow_model_id (ID-space claim, migration 031)
-		model.APIType,       // api_type (secondary binding wire protocol, migration 036)
+		model.APIType,       // api_type (model-level upstream wire protocol, migration 036)
 		modelID,
 	)
 	if err != nil {
@@ -2114,8 +2115,8 @@ func (m *ModelsManager) validateModelAgainstCredentials(model models.ModelConfig
 	// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
 	// gate (store mirror of ModelsConfig.Validate; the SAME shared helper
 	// the admin POST/PUT gates call, so the three sites cannot drift).
-	// Strict: unknown ⇒ reject; responses requires a secondary; non-chat
-	// kinds carry no secondary binding ⇒ rejected. Group rows never reach
+	// Strict: unknown ⇒ reject; non-chat kinds carry no upstream wire to
+	// name ⇒ any non-empty api_type is rejected. Group rows never reach
 	// here (validateBeforeWrite routes them to validateGroupWrite, whose
 	// ValidateKindRules group arm carries the same api_type rejection).
 	if err := models.ValidateAPIType(&model); err != nil {

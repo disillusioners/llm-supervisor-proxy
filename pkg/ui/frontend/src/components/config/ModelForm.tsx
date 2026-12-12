@@ -686,6 +686,24 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
             <p class="text-xs text-gray-400 mt-1">Actual model name at the provider (e.g., "gpt-4o" for OpenAI)</p>
           </div>
 
+          {/* Upstream API Protocol — a MODEL-LEVEL property, independent of the
+              optional secondary upstream below: the wire protocol this model's
+              upstream speaks. With a secondary upstream set it applies to the
+              SECONDARY leg; with none, to this model's own (primary) leg.
+              Deliberately placed next to the model's own upstream name, NOT
+              under the secondary-upstream field. */}
+          <ApiTypeRadioGroup
+            name="api_type"
+            value={formData.api_type}
+            legend="Upstream API Protocol"
+            options={[
+              { value: 'chat_completions', label: 'v1/chat/completions', helper: 'v1/chat/completions sends requests on the chat-completions wire. **Default**.' },
+              { value: 'responses', label: 'v1/responses', helper: 'v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model\'s own upstream.' },
+            ]}
+            onChange={(v) => handleInputChange('api_type', v)}
+            testIdPrefix="model-form-api-type"
+          />
+
           {/* Secondary Upstream Model - for retry */}
           <div>
             <label class="block text-sm font-medium text-gray-300 mb-1">
@@ -704,18 +722,6 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
               Leave empty to retry with the same model.
             </p>
           </div>
-
-          <ApiTypeRadioGroup
-            name="api_type"
-            value={formData.api_type}
-            legend="Upstream API Protocol"
-            options={[
-              { value: 'chat_completions', label: 'v1/chat/completions', helper: 'Already supported by the proxy. **Default** for any newly created model.' },
-              { value: 'responses', label: 'v1/responses', helper: 'New upstream protocol — served by the adapter this commission implements.' },
-            ]}
-            onChange={(v) => handleInputChange('api_type', v)}
-            testIdPrefix="model-form-api-type"
-          />
 
           {/* Peak Hour Auto-Switch Section */}
           <div class="border-t border-gray-600/50 pt-3">

@@ -166,7 +166,9 @@ func NewProvider(providerType, apiKey, baseURL string) (Provider, error) {
 }
 
 // NewProviderWithAPIType builds a provider for an upstream binding that
-// carries an api_type (the wire protocol of the secondary upstream binding).
+// carries an api_type — the MODEL-LEVEL upstream wire protocol, handed
+// over for whichever leg of the row is being served (the secondary leg
+// of a row with a secondary upstream, else the primary leg).
 //
 // apiType "" or "chat_completions" (or anything else that is not
 // "responses"): the result is EXACTLY what NewProvider(providerType,
