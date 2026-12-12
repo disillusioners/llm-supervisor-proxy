@@ -553,8 +553,12 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	//     chat-completions wire — byte-identical to v211);
 	//   - the row has NO secondary upstream  ⇒ the PRIMARY leg binds it.
 	//
-	// primaryAPIType is the PRIMARY leg's binding (read below, from the
-	// in-memory CACHED models config). secondaryLeg records WHICH leg this
+	// primaryAPIType is the PRIMARY leg's binding (read below in a
+	// CONFIGURATION-SCOPED step: a cache-enabled hit is an in-memory RLock
+	// on the modelscache with no store mutex; a miss or a claim-eviction is
+	// ONE store read under the store's read lock; with the cache layer
+	// disabled every call is that store read — the read block below carries
+	// the full wording). secondaryLeg records WHICH leg this
 	// attempt is on: it is set ONLY when the secondary block below swapped
 	// the model to the row's SecondaryUpstreamModel (the SECONDARY leg).
 	// Every other attempt — including a "second" attempt on a row with no

@@ -1287,7 +1287,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
-		// gate (STRICT, beside the secondary gate it extends). The SAME
+		// gate (STRICT, a MODEL-LEVEL gate in its own right). The SAME
 		// shared helper serves ModelsConfig.Validate and the DB store
 		// mirror, so the three sites cannot drift: absent/empty ⇒
 		// accepted (chat_completions); "chat_completions"/"responses" ⇒
