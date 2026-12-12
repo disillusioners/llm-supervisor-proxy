@@ -630,32 +630,6 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		resolved, resolvedOK = cfg.ModelsConfig.ResolveInternalConfigWithAffinity(req.modelID, req.conversationKey)
 	}
 
-	// api-type-01 — the PRIMARY leg's binding. Read ONLY when this attempt
-	// is on the PRIMARY leg (the secondary block above did not swap the
-	// model) and ONLY for a row with NO secondary upstream: a row WITH one
-	// binds api_type to the secondary leg, so its primary leg stays on the
-	// plain chat-completions wire (byte-identical to v211).
-	//
-	// The read is IN-MEMORY and CACHED: directGetModel is the SAME accessor
-	// the secondary path uses, over the in-memory cached models config — NO
-	// DB read, NO new lock, no store mutex on the request path (the known
-	// live hazard: the store's write mutex held across a DB read stalls the
-	// request path). READ/SERVE semantics (models.NormalizeAPIType):
-	// absent / null / empty resolve to chat_completions and NEVER rewrite
-	// the stored row.
-	//
-	// The `mc.APIType != ""` guard keeps the "" lane DEAD CODE: an absent /
-	// empty flag never reaches NormalizeAPIType, never leaves this block
-	// with a non-empty binding, and never reaches the responses lane.
-	if !secondaryLeg && cfg.ModelsConfig != nil {
-		if mc := directGetModel(cfg, req.modelID); mc != nil && mc.SecondaryUpstreamModel == "" && mc.APIType != "" {
-			primaryAPIType = models.NormalizeAPIType(mc.APIType)
-			if primaryAPIType == models.APITypeResponses {
-				log.Printf("[API-TYPE] model %s: primary leg uses the responses wire (api_type=responses, no secondary upstream)", req.modelID)
-			}
-		}
-	}
-
 	// D1 (wi-4d2c8e17) — UPSTREAM-layer reader. Reorder credential
 	// PREFERENCE away from a marked (credential|provider, model) pair to
 	// an unmarked credential for the same model; if every credential is
@@ -677,6 +651,40 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 
 	if !resolvedOK {
 		return fmt.Errorf("failed to resolve internal config for model %s", req.modelID)
+	}
+
+	// api-type-01 — the PRIMARY leg's binding. Read ONLY when this attempt
+	// is on the PRIMARY leg (the secondary block above did not swap the
+	// model) and ONLY for a row with NO secondary upstream: a row WITH one
+	// binds api_type to the secondary leg, so its primary leg stays on the
+	// plain chat-completions wire (byte-identical to v211).
+	//
+	// Placement: AFTER the resolution bail above, so an attempt that failed
+	// credential resolution returns before this read — a doomed attempt
+	// pays no model lookup (and emits no [API-TYPE] log).
+	//
+	// The read is CONFIGURATION-SCOPED. directGetModel is the SAME accessor
+	// the secondary path uses. On the default cache-enabled path
+	// (CACHE_LAYER_ENABLED on) a hit is an in-memory RLock on the
+	// modelscache with no store mutex (the known live hazard: the store's
+	// write mutex held across a DB read stalls the request path). It is NOT
+	// read-free in every configuration: a cache miss — or an entry a
+	// concurrent group write just evicted through the claim-eviction hook
+	// — falls through to ONE store read (SQL, under the store's read
+	// lock), and with the cache layer disabled EVERY call is that store
+	// read. READ/SERVE semantics (models.NormalizeAPIType): absent / null /
+	// empty resolve to chat_completions and NEVER rewrite the stored row.
+	//
+	// The `mc.APIType != ""` guard keeps the "" lane DEAD CODE: an absent /
+	// empty flag never reaches NormalizeAPIType, never leaves this block
+	// with a non-empty binding, and never reaches the responses lane.
+	if !secondaryLeg && cfg.ModelsConfig != nil {
+		if mc := directGetModel(cfg, req.modelID); mc != nil && mc.SecondaryUpstreamModel == "" && mc.APIType != "" {
+			primaryAPIType = models.NormalizeAPIType(mc.APIType)
+			if primaryAPIType == models.APITypeResponses {
+				log.Printf("[API-TYPE] model %s: primary leg uses the responses wire (api_type=responses, no secondary upstream)", req.modelID)
+			}
+		}
 	}
 
 	// Phase 3 / Task 18 (Round 3b B3) — a modelTypeCredFailover row
@@ -710,8 +718,8 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// newProviderClient VAR and the lane stays byte-identical to v211.
 	//
 	// primaryResponses is the api-type-01 branch. It is DEAD CODE until a
-	// row carries api_type=responses WITHOUT a secondary upstream: the
-	// binding above is only ever non-empty when the stored flag is
+	// row carries api_type=responses WITHOUT a secondary upstream:
+	// primaryAPIType is only ever non-empty when the stored flag is
 	// non-empty, and only "responses" opens the branch.
 	primaryResponses := !secondaryLeg && primaryAPIType == models.APITypeResponses
 	useResponses := (useSecondary && apiType == models.APITypeResponses) || primaryResponses
@@ -1111,10 +1119,11 @@ func contentString(content interface{}) string {
 
 // handleInternalStream handles streaming requests for internal providers.
 //
-// useResponses is the lane flag: true only for a secondary binding whose
-// wire protocol is "responses". Every responses-lane touch below is guarded
-// on it, so a chat-completions attempt (useResponses=false) is byte-identical
-// to the pre-widening renderer.
+// useResponses is the lane flag: true when the leg carrying this attempt
+// (secondary when present, otherwise primary) speaks responses. Every
+// responses-lane touch below is guarded on it, so a chat-completions
+// attempt (useResponses=false) is byte-identical to the pre-widening
+// renderer.
 func handleInternalStream(ctx context.Context, provider providers.Provider, req *providers.ChatCompletionRequest, upstreamReq *upstreamRequest, internalModel string, normCtx *normalizers.NormalizeContext, toolRepairConfig toolrepair.Config, streamDeadline time.Duration, rawBody []byte, useResponses bool) error {
 	// Snapshot the buffer once: Cancel() (client disconnect) releases the
 	// buffer field concurrently (cleanup sets it to nil), so this handler

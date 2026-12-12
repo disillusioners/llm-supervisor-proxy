@@ -233,7 +233,7 @@ func NormalizeAPIType(s string) string {
 //     leg. (The internal=true requirement of the SECONDARY rule is
 //     unchanged — it still applies to the secondary field itself.)
 //   - any other value            ⇒ rejected
-//   - image-gen / decision / group kinds carry no secondary binding ⇒
+//   - image-gen / decision / group kinds carry no upstream wire to name ⇒
 //     any non-empty api_type is rejected (ValidateKindRules mirrors the
 //     same rule per kind, beside the secondary_upstream_model rejection).
 //
@@ -285,8 +285,8 @@ func ValidateAPIType(m *ModelConfig) error {
 //   - internalProvider == "minimax" (Phase 1 ships minimax-only)
 //   - FallbackChain empty
 //   - SecondaryUpstreamModel == ""
-//   - APIType == "" (responses-api-adapter: no secondary binding ⇒ no
-//     secondary wire protocol)
+//   - APIType == "" (responses-api-adapter: api_type is a MODEL-LEVEL
+//     property — an image-gen row has no upstream wire to name)
 //   - PeakHourEnabled == false
 //   - ReleaseStreamChunkDeadline == 0 (no stream chunks in image resp)
 //
