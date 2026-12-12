@@ -108,8 +108,8 @@ var migrations = []migration{
 	{"035", "035_model_error_hourly_usage.up"},
 	// Amendment-1 trap (eighth occurrence): this registry is an ordered
 	// slice, NOT a directory scanner; this append activates the 036 SQL
-	// files (models.api_type — the secondary binding's upstream wire
-	// protocol, responses-api-adapter / wi-ac82df5d). Without this append
+	// files (models.api_type — the model-level upstream wire protocol,
+	// responses-api-adapter / wi-ac82df5d). Without this append
 	// the 036 files are silently inert and the column never lands: the
 	// 22-column model SELECTs then fail with "no such column: api_type"
 	// on every model read — and nothing in the build fails; the failure

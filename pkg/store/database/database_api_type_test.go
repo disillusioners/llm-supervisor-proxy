@@ -1280,6 +1280,10 @@ func TestStore_APIType_DummyScansAt22(t *testing.T) {
 // models.ValidateAPIType, plus the per-kind rules through
 // ValidateKindRules / validateGroupWrite). A rejected write leaves no
 // row and never mutates the stored value.
+//
+// api-type-01 (2026-12-11): the WRITE rule no longer couples api_type to
+// secondary_upstream_model — "responses" WITHOUT a secondary is ACCEPTED
+// (and persists verbatim) at both AddModel and UpdateModel.
 func TestStore_APIType_WritePathRejectsInvalid(t *testing.T) {
 	mgr, store := apiTypeStoreManager(t)
 
@@ -1293,11 +1297,18 @@ func TestStore_APIType_WritePathRejectsInvalid(t *testing.T) {
 		t.Error("the rejected AddModel reached the store")
 	}
 
-	// AddModel: responses without a secondary (the message names both).
-	noSecondary := apiTypeModel("api-type-reject-no-secondary", models.APITypeResponses, "")
-	err = mgr.AddModel(noSecondary)
-	if err == nil || !strings.Contains(err.Error(), "api_type=responses") || !strings.Contains(err.Error(), "secondary_upstream_model") {
-		t.Errorf("AddModel(responses without secondary): err = %v, want the responses-requires-secondary rejection", err)
+	// AddModel: responses WITHOUT a secondary is ACCEPTED (api-type-01,
+	// 2026-12-11: api_type is a MODEL-LEVEL property — it is effective on
+	// its own, so the write path must not demand a secondary binding). The
+	// row persists with the flag; the store never rewrites it.
+	noSecondary := apiTypeModel("api-type-accept-no-secondary", models.APITypeResponses, "")
+	if err = mgr.AddModel(noSecondary); err != nil {
+		t.Errorf("AddModel(responses without secondary): err = %v, want nil (api_type is a MODEL-LEVEL property — the write path must accept it)", err)
+	} else if got := mgr.GetModel(noSecondary.ID); got == nil || got.APIType != models.APITypeResponses {
+		t.Errorf("the accepted AddModel did not persist api_type=%q (got %+v)", models.APITypeResponses, got)
+	}
+	if raw := rawAPITypeColumn(t, store, noSecondary.ID); raw != models.APITypeResponses {
+		t.Errorf("stored api_type = %q, want %q", raw, models.APITypeResponses)
 	}
 
 	// Non-chat kinds (no secondary binding): image-gen / decision via
@@ -1362,11 +1373,15 @@ func TestStore_APIType_WritePathRejectsInvalid(t *testing.T) {
 	if raw := rawAPITypeColumn(t, store, row.ID); raw != models.APITypeResponses {
 		t.Errorf("the rejected UpdateModel changed the stored value: %q", raw)
 	}
-	// responses with the secondary REMOVED on update is rejected too.
+	// Removing the secondary from a responses row on update is ACCEPTED
+	// too (api-type-01) — and the stored value stays "responses".
 	bad2 := row
 	bad2.SecondaryUpstreamModel = ""
-	if err := mgr.UpdateModel(row.ID, bad2); err == nil || !strings.Contains(err.Error(), "requires secondary_upstream_model") {
-		t.Errorf("UpdateModel(responses without secondary): err = %v, want the rejection", err)
+	if err := mgr.UpdateModel(row.ID, bad2); err != nil {
+		t.Errorf("UpdateModel(responses without secondary): err = %v, want nil (api_type is a MODEL-LEVEL property — the write path must accept it)", err)
+	}
+	if raw := rawAPITypeColumn(t, store, row.ID); raw != models.APITypeResponses {
+		t.Errorf("stored api_type after the accepted UpdateModel = %q, want %q", raw, models.APITypeResponses)
 	}
 }
 

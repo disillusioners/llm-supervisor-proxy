@@ -1529,12 +1529,15 @@ func validateAPITypeRulesCaller(m models.ModelConfig, primaryProvider string) st
 // the api_type WRITE rule:
 //
 //	unknown value (chat row)                    ⇒ "unknown api_type"
-//	responses without a secondary (chat row)    ⇒ "api_type=responses requires secondary_upstream_model"
 //	image-gen + api_type (no secondary binding)  ⇒ the kind phrase
 //
 // Each case breaks exactly ONE rule. A positive control (chat +
 // responses WITH a secondary) POSTs 201 / PUTs 200 so the matrix is not
 // vacuously green on a gate that rejects everything.
+//
+// api-type-01 (2026-12-11): "responses" WITHOUT a secondary is no longer a
+// rejection — it is ACCEPTED by all three sites (API3 below). The retired
+// cross-field rule must not creep back in as a rejection.
 func TestAPITypeRules_Parity_AllThreeSitesInSync(t *testing.T) {
 	type ruleCase struct {
 		name   string
@@ -1574,12 +1577,12 @@ func TestAPITypeRules_Parity_AllThreeSitesInSync(t *testing.T) {
 			substr: "unknown api_type",
 			mutate: func(m *models.ModelConfig) { m.APIType = "weird" },
 		},
-		{
-			name:   "API2_responses_requires_secondary_upstream_model",
-			substr: "api_type=responses requires secondary_upstream_model",
-			mutate: func(m *models.ModelConfig) { m.APIType = models.APITypeResponses; m.SecondaryUpstreamModel = "" },
-		},
 	}
+	// api-type-01 (2026-12-11): the cross-field coupling is GONE —
+	// "responses" is a MODEL-LEVEL property, accepted with OR without a
+	// secondary binding. There is therefore NO rejection case for
+	// "responses without a secondary" any more; the ACCEPTANCE is pinned
+	// by the positive case below (API3).
 
 	run := func(t *testing.T, tc ruleCase, base models.ModelConfig, provider string) {
 		t.Helper()
@@ -1626,6 +1629,36 @@ func TestAPITypeRules_Parity_AllThreeSitesInSync(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { run(t, tc, chatBase(), "openai") })
 	}
+
+	// api-type-01 (2026-12-11): the helper, the POST gate and the PUT gate
+	// must all ACCEPT api_type=responses on a row with NO secondary
+	// binding — the cross-field coupling is gone. This is the positive
+	// twin of the retired "API2_responses_requires_secondary_upstream_model"
+	// rejection case.
+	t.Run("API3_responses_accepted_without_secondary", func(t *testing.T) {
+		ts := newModelTestServer()
+		addDecisionCreds(ts)
+		srv := ts.serve()
+		defer srv.Close()
+
+		row := chatBase()
+		row.APIType = models.APITypeResponses
+		row.SecondaryUpstreamModel = ""
+
+		if errMsg := validateAPITypeRulesCaller(row, "openai"); errMsg != "" {
+			t.Errorf("the shared api_type helper rejected api_type=responses without a secondary: %q", errMsg)
+		}
+
+		postStatus, postErr := postDecisionModel(t, srv.URL, marshalBrokenModel(row))
+		if postStatus != http.StatusCreated {
+			t.Errorf("POST rejected api_type=responses without a secondary (status=%d, err=%q) — the POST api_type gate has drifted", postStatus, postErr)
+		}
+
+		putStatus, putErr := putDecisionModel(t, srv.URL, "decision-1", marshalBrokenModel(row))
+		if putStatus != http.StatusOK {
+			t.Errorf("PUT rejected api_type=responses without a secondary (status=%d, err=%q) — the PUT api_type gate has drifted", putStatus, putErr)
+		}
+	})
 
 	// The image-gen kind twin (the decision / group twins live in their
 	// own matrices above: D6_decision_rejects_api_type /

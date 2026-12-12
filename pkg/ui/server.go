@@ -71,9 +71,11 @@ type Model struct {
 	PeakHourModel    string `json:"peak_hour_model"`
 	// Secondary upstream model for retry logic
 	SecondaryUpstreamModel string `json:"secondary_upstream_model,omitempty"`
-	// APIType is the upstream wire protocol of the SECONDARY binding
-	// (responses-api-adapter / wi-ac82df5d): "" or "chat_completions"
-	// (default) = /chat/completions; "responses" = /v1/responses. The
+	// APIType is the upstream wire protocol of the MODEL
+	// (responses-api-adapter / wi-ac82df5d; api-type-01 2026-12-11): "" or
+	// "chat_completions" (default) = /chat/completions; "responses" =
+	// /v1/responses. It binds to the secondary leg when a secondary upstream
+	// is set, otherwise to the primary leg. The
 	// wire key is `api_type`; omitempty so existing payloads round-trip
 	// unchanged. WRITE validation is strict (models.ValidateAPIType —
 	// unknown ⇒ 400) at POST and PUT. PUT is a FULL-ROW replace like
@@ -1141,10 +1143,11 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 				groupReject(`kind "group" does not support secondary_upstream_model`)
 				return
 			}
-			// G6 twin (responses-api-adapter): a group row has no secondary
-			// binding, so it carries no api_type. Runs here — BEFORE the
-			// shared api_type gate further down — so the G-rule phrasing wins
-			// for group rows exactly like the secondary rule above.
+			// G6 twin (responses-api-adapter): api_type is a MODEL-LEVEL
+			// property — a group row has no upstream wire to name. Runs
+			// here — BEFORE the shared api_type gate further down — so the
+			// G-rule phrasing wins for group rows exactly like the secondary
+			// rule above.
 			if newModel.APIType != "" {
 				groupReject(`kind "group" does not support api_type`)
 				return
@@ -1284,19 +1287,20 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
-		// gate (STRICT, beside the secondary gate it extends). The SAME
+		// gate (STRICT, a MODEL-LEVEL gate in its own right). The SAME
 		// shared helper serves ModelsConfig.Validate and the DB store
 		// mirror, so the three sites cannot drift: absent/empty ⇒
 		// accepted (chat_completions); "chat_completions"/"responses" ⇒
-		// accepted (responses requires a secondary); ANY OTHER value ⇒
-		// 400 — never a silent downgrade of the wire protocol. Non-chat
-		// kinds carry no secondary binding ⇒ any non-empty value is
-		// rejected (group rows were already handled by the G6 mirror).
+		// accepted (api-type-01: api_type is a MODEL-LEVEL property —
+		// "responses" is accepted with OR without a secondary binding);
+		// ANY OTHER value ⇒ 400 — never a silent downgrade of the wire
+		// protocol. Non-chat kinds carry no upstream wire ⇒ any non-empty
+		// value is rejected (group rows were already handled by the G6
+		// mirror).
 		if err := models.ValidateAPIType(&models.ModelConfig{
-			ID:                     newModel.ID,
-			Kind:                   newModel.Kind,
-			APIType:                newModel.APIType,
-			SecondaryUpstreamModel: newModel.SecondaryUpstreamModel,
+			ID:      newModel.ID,
+			Kind:    newModel.Kind,
+			APIType: newModel.APIType,
 		}); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -1737,10 +1741,10 @@ func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// G6 twin (responses-api-adapter; PUT twin of the POST mirror):
-			// a group row has no secondary binding, so it carries no
-			// api_type. Runs here — BEFORE the shared api_type gate further
-			// down — so the G-rule phrasing wins for group rows exactly
-			// like the secondary rule above.
+			// api_type is a MODEL-LEVEL property — a group row has no
+			// upstream wire to name. Runs here — BEFORE the shared api_type
+			// gate further down — so the G-rule phrasing wins for group rows
+			// exactly like the secondary rule above.
 			if updatedModel.APIType != "" {
 				groupReject(`kind "group" does not support api_type`)
 				return
@@ -1879,14 +1883,15 @@ func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// responses-api-adapter / wi-ac82df5d — the WRITE-surface api_type
-		// gate (PUT twin of the POST gate above; same shared helper).
+		// gate (PUT twin of the POST gate above; same shared helper —
+		// api-type-01: "responses" is accepted with OR without a secondary
+		// binding).
 		// NOTE: PUT is a full-row replace — an ABSENT api_type is the
 		// accepted empty value and CLEARS a stored "responses".
 		if err := models.ValidateAPIType(&models.ModelConfig{
-			ID:                     updatedModel.ID,
-			Kind:                   updatedModel.Kind,
-			APIType:                updatedModel.APIType,
-			SecondaryUpstreamModel: updatedModel.SecondaryUpstreamModel,
+			ID:      updatedModel.ID,
+			Kind:    updatedModel.Kind,
+			APIType: updatedModel.APIType,
 		}); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -2414,7 +2419,7 @@ func (s *Server) warnAPITypeIncompatibleProvider(modelID, apiType string, refs [
 	if !apiTypeResponsesIncompatibleProviders[provider] {
 		return
 	}
-	log.Printf("[WARN] [models] model %s: api_type=responses is configured with provider %q, which is not known to support the /v1/responses wire — the secondary binding may fail at request time (accepted as configured; no provider allowlist is enforced)",
+	log.Printf("[WARN] [models] model %s: api_type=responses is configured with provider %q, which is not known to support the /v1/responses wire — the model's upstream call may fail at request time (accepted as configured; no provider allowlist is enforced)",
 		modelID, provider)
 }
 

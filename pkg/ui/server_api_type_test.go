@@ -22,8 +22,9 @@ package ui
 // Surfaces pinned (phase1-plan.md §C + the Issue-1 ruling, split BY
 // SURFACE):
 //   - WRITE (POST/PUT) is STRICT: absent/null/empty ⇒ accepted;
-//     "chat_completions"/"responses" ⇒ accepted (responses requires a
-//     secondary); ANY OTHER value ⇒ 400. Never a silent downgrade.
+//     "chat_completions"/"responses" ⇒ accepted (api-type-01: "responses"
+//     is a MODEL-LEVEL property — accepted WITH OR WITHOUT a secondary
+//     binding); ANY OTHER value ⇒ 400. Never a silent downgrade.
 //   - GET emits the stored value RAW (modelConfigToDTO) and omits the
 //     key when empty (omitempty).
 //   - PUT is a FULL-ROW REPLACE: an absent api_type on PUT clears a
@@ -230,59 +231,58 @@ func TestServer_ModelDTO_APIType_WriteGate_UnknownRejectedAtPostAndPut(t *testin
 	}
 }
 
-// TestServer_ModelDTO_APIType_WriteGate_ResponsesRequiresSecondary —
-// "responses" is a property of the SECONDARY binding: without a
-// secondary_upstream_model the write is rejected (400, the message names
-// both) at POST and PUT; "chat_completions" with an empty secondary is
-// ACCEPTED (the always-send FE must be able to save a plain chat model).
+// TestServer_ModelDTO_APIType_WriteGate_ResponsesAcceptedWithoutSecondary —
+// api-type-01 (2026-12-11): "responses" is a MODEL-LEVEL property and is
+// EFFECTIVE ON ITS OWN — the write gate ACCEPTS it at POST and PUT with OR
+// without a secondary_upstream_model (the cross-field coupling is gone).
 //
-// Base-compilable (JSON only): on the base tree both responses payloads
-// are accepted ⇒ RED.
-func TestServer_ModelDTO_APIType_WriteGate_ResponsesRequiresSecondary(t *testing.T) {
+// The rest of the write surface is untouched: "chat_completions" with an
+// empty secondary is still ACCEPTED (the always-send FE must be able to save
+// a plain chat model) and an unknown token is still REJECTED with 400 (see
+// TestServer_ModelDTO_APIType_WriteGate_UnknownRejectedAtPostAndPut).
+//
+// Base-compilable (JSON only): on the base tree the responses-without-
+// secondary payload is rejected ⇒ RED.
+func TestServer_ModelDTO_APIType_WriteGate_ResponsesAcceptedWithoutSecondary(t *testing.T) {
 	ts := newModelTestServer()
 	srv := ts.serve()
 	defer srv.Close()
 
-	// --- POST: responses WITHOUT a secondary ⇒ 400 naming both ---
+	// --- POST: responses WITHOUT a secondary ⇒ 201 (accepted) ---
 	body := apiTypeModelPayload("api-type-no-secondary", "API Type No Secondary", "test-cred", "responses", "")
 	status, respBody := apiTypePost(t, srv, body)
-	if status != http.StatusBadRequest {
-		t.Errorf("POST api_type=responses without secondary: status = %d, want 400 (body: %s)", status, string(respBody))
+	if status != http.StatusCreated {
+		t.Fatalf("POST api_type=responses without secondary: status = %d, want 201 (api_type is a MODEL-LEVEL property — the write gate must accept it) (body: %s)", status, string(respBody))
 	}
-	if status == http.StatusBadRequest {
-		errMsg := apiTypeErrorString(t, respBody)
-		if !strings.Contains(errMsg, "api_type=responses") || !strings.Contains(errMsg, "secondary_upstream_model") {
-			t.Errorf("POST error = %q, want it to name BOTH api_type=responses and secondary_upstream_model", errMsg)
-		}
+	echo := apiTypeDecodeMap(t, respBody)
+	if got, ok := echo["api_type"]; !ok || got != "responses" {
+		t.Errorf("POST echo api_type = %v, want \"responses\"", got)
 	}
-	if ts.mockModels.GetModel("api-type-no-secondary") != nil {
-		t.Error("rejected POST reached the store")
+	// The stored row carries it (the admin GET is the wire truth).
+	row := apiTypeGetRaw(t, srv, "api-type-no-secondary")
+	if row == nil {
+		t.Fatal("created model not found on GET /fe/api/models")
+	}
+	if got := row["api_type"]; got != "responses" {
+		t.Errorf("GET api_type = %v, want \"responses\" (the write must survive POST → store → GET)", got)
 	}
 
-	// --- POST: chat_completions WITHOUT a secondary ⇒ 201 (harmless default) ---
+	// --- PUT: responses WITHOUT a secondary ⇒ 200 (accepted) ---
+	status, respBody = apiTypePut(t, srv, "api-type-no-secondary", body)
+	if status != http.StatusOK {
+		t.Errorf("PUT api_type=responses without secondary: status = %d, want 200 (body: %s)", status, string(respBody))
+	}
+
+	// --- responses WITH a secondary is still accepted (v211 behaviour) ---
+	status, respBody = apiTypePost(t, srv, apiTypeModelPayload("api-type-with-secondary", "API Type With Secondary", "test-cred", "responses", "glm-4-flash"))
+	if status != http.StatusCreated {
+		t.Errorf("POST api_type=responses with secondary: status = %d, want 201 (body: %s)", status, string(respBody))
+	}
+
+	// --- chat_completions WITHOUT a secondary ⇒ 201 (harmless default) ---
 	status, respBody = apiTypePost(t, srv, apiTypeModelPayload("api-type-chat-no-secondary", "API Type Chat No Secondary", "test-cred", "chat_completions", ""))
 	if status != http.StatusCreated {
 		t.Errorf("POST api_type=chat_completions without secondary: status = %d, want 201 (body: %s)", status, string(respBody))
-	}
-
-	// --- PUT: responses WITHOUT a secondary ⇒ 400 naming both ---
-	apiTypeSeedForPUT(t, ts, "api-type-no-secondary")
-	status, respBody = apiTypePut(t, srv, "api-type-no-secondary", body)
-	if status != http.StatusBadRequest {
-		t.Errorf("PUT api_type=responses without secondary: status = %d, want 400 (body: %s)", status, string(respBody))
-	}
-	if status == http.StatusBadRequest {
-		errMsg := apiTypeErrorString(t, respBody)
-		if !strings.Contains(errMsg, "api_type=responses") || !strings.Contains(errMsg, "secondary_upstream_model") {
-			t.Errorf("PUT error = %q, want it to name BOTH api_type=responses and secondary_upstream_model", errMsg)
-		}
-	}
-
-	// --- PUT: chat_completions WITHOUT a secondary ⇒ 200 ---
-	apiTypeSeedForPUT(t, ts, "api-type-chat-no-secondary")
-	status, respBody = apiTypePut(t, srv, "api-type-chat-no-secondary", apiTypeModelPayload("api-type-chat-no-secondary", "API Type Chat No Secondary", "test-cred", "chat_completions", ""))
-	if status != http.StatusOK {
-		t.Errorf("PUT api_type=chat_completions without secondary: status = %d, want 200 (body: %s)", status, string(respBody))
 	}
 }
 
