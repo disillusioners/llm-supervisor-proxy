@@ -3453,11 +3453,8 @@ func newCredentialGroupDTO(g models.CredentialGroupConfig, usedBy []string) Cred
 		usage = []string{}
 	}
 	var shares map[string]int
-	if g.MemberShares != nil && len(*g.MemberShares) > 0 {
-		shares = make(map[string]int, len(*g.MemberShares))
-		for k, v := range *g.MemberShares {
-			shares[k] = v
-		}
+	if c := models.CloneMemberShares(g.MemberShares); c != nil && len(*c) > 0 {
+		shares = *c
 	}
 	return CredentialGroup{
 		ID:           g.ID,

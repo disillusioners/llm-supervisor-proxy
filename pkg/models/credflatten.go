@@ -63,7 +63,7 @@ import (
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/logger"
 )
 
-// shareWarnDegrade reasons (embedded in the single degrade WARN).
+// shareDegrade* constants — reasons embedded in the single degrade WARN.
 const (
 	shareDegradeNoParticipants = "no participating member has a share > 0"
 	shareDegradeNonCover       = "shares do not exactly cover the current members"
@@ -146,7 +146,7 @@ func appendGroupMembers(
 ) {
 	sharesMode := group.MemberShares != nil && len(*group.MemberShares) > 0
 	if !sharesMode {
-		emitGroupMembersLegacy(model, ref, group, memberProvider, appendRef)
+		emitGroupMembersLegacy(ref, group, memberProvider, appendRef)
 		return
 	}
 
@@ -248,7 +248,6 @@ func appendGroupMembers(
 // the group ref's W_ref (aggregate W_ref × N). Byte-identical to the
 // pre-shares walk — no float is touched anywhere on this path.
 func emitGroupMembersLegacy(
-	model *ModelConfig,
 	ref CredentialRef,
 	group *CredentialGroupConfig,
 	memberProvider func(credentialID string) (provider string, known bool),
@@ -286,7 +285,7 @@ func degradeGroupToLegacy(
 	reason string,
 ) {
 	log.Printf("[WARN] [credential-groups] credential group '%s' (model %s): internal shares invalid (%s) — degrading the whole group to the legacy ref weight", group.ID, model.ID, reason)
-	emitGroupMembersLegacy(model, ref, group, memberProvider, appendRef)
+	emitGroupMembersLegacy(ref, group, memberProvider, appendRef)
 }
 
 // shareMapCoversMembers reports whether the share map EXACTLY covers
@@ -304,6 +303,9 @@ func shareMapCoversMembers(members []string, shares map[string]int) bool {
 		}
 		seen[member] = true
 	}
+	// The second loop only bites for direct-SQL duplicate members (the
+	// API forbids duplicates): unique members + the length check +
+	// the first loop's cover already imply the share keys ARE the members.
 	for key := range shares {
 		if !seen[key] {
 			return false

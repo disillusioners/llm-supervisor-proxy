@@ -9,8 +9,9 @@ package database
 // LOCKED REPRESENTATION: a group ref is a models.CredentialRef with
 // GroupID set and CredentialID empty. Groups are MANAGEMENT-ONLY: no
 // selection package (pkg/credentiallb, pkg/stickyorder, pkg/skipcache,
-// pkg/grouplb) ever sees a group — the expansion happens here, in the
-// store, before the engine is handed the refs.
+// pkg/grouplb) ever sees a group — the expansion ALGORITHM lives in
+// models.FlattenModelCredentials; this file owns the store's resolution
+// closures and the locking seam around it.
 //
 // LOCK DISCIPLINE (A-3 — binding):
 //
@@ -107,11 +108,11 @@ func parseCredentialGroupMemberSharesJSON(raw string) (map[string]int, error) {
 	}
 	var shares map[string]int
 	if err := json.Unmarshal([]byte(raw), &shares); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("member_shares_json: %w", err)
 	}
 	if shares == nil {
-		// JSON null (or an array decoded into a map in some drivers)
-		// — the column must be a JSON OBJECT.
+		// JSON null decodes to a nil map (no error) — the column must
+		// be a JSON OBJECT.
 		return nil, fmt.Errorf("member_shares_json is not a JSON object")
 	}
 	return shares, nil
@@ -163,23 +164,10 @@ func memberSharesJSONValue(shares *map[string]int) any {
 	}
 	b, err := json.Marshal(*shares)
 	if err != nil {
+		log.Printf("[WARN] [credential-groups] share map marshal failed (%v) — writing NULL (legacy)", err)
 		return nil
 	}
 	return string(b)
-}
-
-// copyMemberShares deep-copies a domain share pointer (nil stays nil).
-// A shared map between two cache owners is a data race and a stale
-// cache — EVERY copy site goes through this shape.
-func copyMemberShares(src *map[string]int) *map[string]int {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[string]int, len(*src))
-	for k, v := range *src {
-		dst[k] = v
-	}
-	return &dst
 }
 
 // ---------------------------------------------------------------------------
@@ -427,10 +415,11 @@ func (m *ModelsManager) UpdateCredentialGroup(id string, g models.CredentialGrou
 	}
 
 	// NIL-PRESERVE: an omitted/null member_shares (the old-client /
-	// mixed-version shape) never erases operator shares. Deep-copied
-	// so the merged config never aliases the freshly-read DTO's map.
+	// mixed-version shape) never erases operator shares. Cloned via
+	// models.CloneMemberShares so the merged config never aliases the
+	// freshly-read DTO's map.
 	if g.MemberShares == nil && existing.MemberShares != nil {
-		g.MemberShares = copyMemberShares(existing.MemberShares)
+		g.MemberShares = models.CloneMemberShares(existing.MemberShares)
 	}
 
 	members := m.credentialConfigSnapshotForIDs(g.Members)
@@ -1258,15 +1247,16 @@ func (m *ModelsManager) credentialProviderNoLock(id string) string {
 //
 // The MemberShares map is DEEP-COPIED per group: the struct copy alone
 // would alias the cached share map into the handed-out snapshot (a
-// shared map = race + stale cache — the every-copy-site rule,
-// credential-group internal shares 2026-12-13).
+// shared map = race + stale cache) — every share-map copy site in the
+// tree goes through models.CloneMemberShares (credential-group
+// internal shares, 2026-12-13).
 func (m *ModelsManager) credentialGroupSnapshot() map[string]models.CredentialGroupConfig {
 	m.groupsMu.RLock()
 	defer m.groupsMu.RUnlock()
 
 	out := make(map[string]models.CredentialGroupConfig, len(m.groups))
 	for id, g := range m.groups {
-		g.MemberShares = copyMemberShares(g.MemberShares)
+		g.MemberShares = models.CloneMemberShares(g.MemberShares)
 		out[id] = g
 	}
 	return out

@@ -174,7 +174,8 @@ func (st *modelState) pickHealthyLocked(now time.Time) string {
 				return ref.CredentialID
 			}
 		}
-		// Unreachable given r < totalF; defensive last healthy ref.
+		// Unreachable given r < totalF; defensive "" — caller applies
+		// the all-cooling path.
 		return ""
 	}
 	// Renormalized walk over the healthy (non-cooling) set.

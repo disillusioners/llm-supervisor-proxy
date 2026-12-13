@@ -275,6 +275,23 @@ func ValidateCredentialGroupShares(g CredentialGroupConfig) error {
 	return nil
 }
 
+// CloneMemberShares deep-copies a domain share pointer (nil stays nil;
+// non-nil yields a NEW map holding every key — the copy NEVER aliases
+// the source, and an empty non-nil source yields a new empty non-nil
+// map so the nil-vs-empty distinction survives every copy). A shared
+// map between two cache owners is a data race and a stale cache —
+// EVERY copy site in the tree goes through this ONE helper.
+func CloneMemberShares(src *map[string]int) *map[string]int {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]int, len(*src))
+	for k, v := range *src {
+		dst[k] = v
+	}
+	return &dst
+}
+
 // --- helpers ---
 
 func toCredLookup(v interface{}) func(string) *CredentialConfig {

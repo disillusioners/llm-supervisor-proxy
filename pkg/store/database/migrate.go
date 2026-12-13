@@ -120,7 +120,7 @@ var migrations = []migration{
 	// Runner order is slice order, so this is automatic — do not
 	// re-number.
 	{"036", "036_add_api_type.up"},
-	// Amendment-1 trap (ninth occurrence): this registry is an ordered
+	// Amendment-1 trap: this registry is an ordered
 	// slice, NOT a directory scanner; this append activates the 037
 	// SQL files (credential_groups.member_shares_json — the
 	// credential-group INTERNAL SHARES commission, 2026-12-13). Without
