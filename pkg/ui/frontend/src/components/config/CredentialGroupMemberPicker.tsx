@@ -5,9 +5,13 @@ import { escapeHtml } from '../../utils/helpers';
 //
 // A group's members are ORDERED credential ids of ONE provider. The
 // picker mirrors MultiCredentialEditor's row idiom (a <select> per row
-// + reorder + remove) minus the weight input — a member carries no
-// weight; the weight lives on the model's GROUP ref and is inherited by
-// the members when the group is flattened at model resolution.
+// + reorder + remove) MINUS THE WEIGHT INPUT — a member carries no weight;
+// the weight lives on the model's GROUP ref and is inherited by the
+// members when the group is flattened at model resolution. It DOES carry
+// an optional per-credential SHARE (a separate integer lane, 0 = parked):
+// shares are keyed by credential id, never by row index, so reordering
+// rows never desyncs them. An absent key = no share; a typed 0 = a real
+// configured value — the form owns that distinction and all validation.
 //
 // The member cap mirrors the backend authority
 // (MaxCredentialGroupMembers = 16). The 64 KB envelope cap is
@@ -23,6 +27,11 @@ interface CredentialGroupMemberPickerProps {
   /** The ordered member ids. An empty string is an unfilled row. */
   members: string[];
   onChange: (members: string[]) => void;
+  /** Per-credential-id integer shares. Absent key = empty input (NOT 0). */
+  shares: Record<string, number>;
+  /** Called with the credential id and the raw input string. `''` DELETES
+   *  that id's key (absence, not a typed 0). */
+  onShareChange: (credentialId: string, raw: string) => void;
 }
 
 export function CredentialGroupMemberPicker({
@@ -30,6 +39,8 @@ export function CredentialGroupMemberPicker({
   credentials,
   members,
   onChange,
+  shares,
+  onShareChange,
 }: CredentialGroupMemberPickerProps) {
   // FE view model — the selectable options enriched with credential
   // metadata (the picker never re-derives labels inline).
@@ -62,11 +73,22 @@ export function CredentialGroupMemberPicker({
   };
 
   const handleSelect = (index: number, credentialId: string) => {
+    const previous = members[index];
     onChange(members.map((m, i) => (i === index ? credentialId : m)));
+    // The share belongs to the CREDENTIAL, not the row: when a row
+    // changes credential, the old id's share must not leak to the new
+    // one. Reorder (handleMove) needs no share edit — keys ride the id.
+    if (previous && previous !== credentialId) {
+      onShareChange(previous, '');
+    }
   };
 
   const handleRemove = (index: number) => {
+    const removed = members[index];
     onChange(members.filter((_, i) => i !== index));
+    if (removed) {
+      onShareChange(removed, '');
+    }
   };
 
   const handleMove = (index: number, delta: number) => {
@@ -120,6 +142,19 @@ export function CredentialGroupMemberPicker({
                   </option>
                 ))}
               </select>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                aria-label={`Member ${index + 1} share`}
+                data-testid={`credential-group-member-share-input-${index}`}
+                value={shares[memberId] ?? ''}
+                onInput={(e) =>
+                  onShareChange(memberId, (e.target as HTMLInputElement).value)
+                }
+                class="w-20 px-2 py-1.5 bg-gray-700 border border-gray-600 rounded-md text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                placeholder="share"
+              />
               <button
                 type="button"
                 onClick={() => handleMove(index, -1)}

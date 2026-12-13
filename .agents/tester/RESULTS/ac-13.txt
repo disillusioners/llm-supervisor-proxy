@@ -1,0 +1,16 @@
+AC-13 — no effective_weight key on the wire — Phase-3 gate leg LFLAT
+Date: 2026-12-13 | worktree: llm-supervisor-proxy-wt-cred-group-weight (HEAD bf43ce8)
+Verdict: PASS
+
+COMMAND:
+  export PATH="/home/nea/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-amd64/bin:$PATH" GOTOOLCHAIN=local GOMODCACHE=/home/nea/go/pkg/mod GOCACHE=/home/nea/.cache/go-build GOPATH=/home/nea/go GOPROXY=off GOSUMDB=off
+  timeout 120 env -u DATABASE_URL -u PORT -u APPLY_ENV_OVERRIDES -u LOG_LEVEL HOME=/tmp/lpw-p3/flat-home go test -count=1 -timeout=110s -v -run 'TestLFLAT_AC13_MarshalNoEffectiveWeightKey' ./pkg/models/
+
+OBSERVED:
+  fixture: shares-mode flatten {a:60,b:40}, W_ref=50 (EffectiveWeight 30/20 populated on both refs)
+  json.Marshal(flat[0]) → exact wire: {"credential_id":"a","weight":50,"position":0}
+  json.Marshal(flat) (whole slice) → no "effective_weight" and no "EffectiveWeight" substring
+  --- PASS: TestLFLAT_AC13_MarshalNoEffectiveWeightKey (0.00s)
+
+SANITY: full package (all tests, not only the leg) also green:
+  timeout 120 env -u DATABASE_URL -u PORT -u APPLY_ENV_OVERRIDES -u LOG_LEVEL HOME=/tmp/lpw-p3/flat-home go test -count=1 -timeout=110s ./pkg/models/  → ok 0.070s

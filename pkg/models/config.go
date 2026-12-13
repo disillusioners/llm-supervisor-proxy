@@ -435,7 +435,8 @@ func validateDecisionRules(m *ModelConfig, internalProvider string) error {
 }
 
 // CredentialRef is a single (credential, weight, position) entry in a
-// model's ordered, weighted credential list.
+// model's ordered, weighted credential list, plus the in-memory
+// effective-weight overlay (shares mode only).
 //
 //   - CredentialID: references credentials.id (app-level FK).
 //   - Weight: positive integer; the higher, the more often picked.
@@ -448,6 +449,15 @@ type CredentialRef struct {
 	GroupID      string `json:"group_id,omitempty"`
 	Weight       int    `json:"weight"`
 	Position     int    `json:"position"`
+
+	// EffectiveWeight is the SHARES-ARITHMETIC overlay: W_ref × S_i / Σ for
+	// members of a credential group that carries internal member shares
+	// (credential-group internal shares, 2026-12-13). It is set ONLY by the
+	// flatten helper (models.FlattenModelCredentials) and ONLY for
+	// shares-configured groups; every legacy ref carries the zero value and
+	// the selector's int prefix path runs unchanged. It is never
+	// serialised (json:"-") — no float ever touches a wire.
+	EffectiveWeight float64 `json:"-"`
 }
 
 // IsGroupRef reports whether r references a credential group rather

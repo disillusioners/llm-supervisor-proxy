@@ -209,7 +209,7 @@ describe('credential-group API (credential-groups commission)', () => {
     }
   });
 
-  it('H5 — the create payload is exactly {id,name,provider,members}', async () => {
+  it('H5 — the create payload is exactly {id,name,provider,members} (member_shares omitted when unset)', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'pool-1' }));
     await createCredentialGroup({
       id: 'pool-1',
@@ -220,5 +220,25 @@ describe('credential-group API (credential-groups commission)', () => {
     const body = JSON.parse(String(lastCall()[1].body)) as Record<string, unknown>;
     expect(Object.keys(body).sort()).toEqual(['id', 'members', 'name', 'provider']);
     expect(body.members).toEqual(['cred-a', 'cred-b']);
+  });
+
+  it('H5b — the create payload carries member_shares when set (5-key payload)', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'pool-1' }));
+    await createCredentialGroup({
+      id: 'pool-1',
+      name: 'Pool 1',
+      provider: 'openai',
+      members: ['cred-a', 'cred-b'],
+      member_shares: { 'cred-a': 60, 'cred-b': 40 },
+    });
+    const body = JSON.parse(String(lastCall()[1].body)) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual([
+      'id',
+      'member_shares',
+      'members',
+      'name',
+      'provider',
+    ]);
+    expect(body.member_shares).toEqual({ 'cred-a': 60, 'cred-b': 40 });
   });
 });

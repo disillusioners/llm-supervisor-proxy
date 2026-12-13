@@ -11,6 +11,22 @@ interface MultiCredentialEditorProps {
 
 const MAX_CREDENTIALS = 16;
 
+// Display-only share-percentage formatter for the distribution readout.
+// INVARIANT: a member with a NON-ZERO share must NEVER render as `0%`.
+// The percent is the member's RAW slice of the group split (s/Σ), NOT
+// the effective weight slice (weight × s/Σ) — the effective slice
+// rounds to a false `0%` at small ref weights (W_ref=1, 60/40 ⇒ `1%`/
+// `0%`) while the selector's float path routes proportionally. One-
+// decimal display precision; a positive share below it (e.g. S_i=1,
+// Σ=1e9) renders the floor form `<0.1%` instead of rounding to zero.
+// Parked members (s=0) keep `0%` — the caller appends `(parked)`.
+const formatSharePct = (s: number, total: number): string => {
+  if (s === 0) return '0%';
+  const rounded = Math.round((s / total) * 1000) / 10;
+  if (rounded === 0) return '<0.1%';
+  return `${rounded}%`;
+};
+
 /**
  * Editor for a model's weighted, ordered list of same-provider credentials
  * (Phase 4: multi-credential load balancing). The first row is the primary
@@ -152,11 +168,27 @@ export function MultiCredentialEditor({
         </div>
       ) : (
         <div class="space-y-2">
-          {credentials.map((row, index) => (
-            <div
-              key={index}
-              class="flex items-center gap-2 bg-gray-900/40 border border-gray-700 rounded-md p-2"
-            >
+          {credentials.map((row, index) => {
+            // Effective internal-split readout (display-only). Computed
+            // inline from (row.weight, availableGroups) — no new fetch,
+            // no new prop, no hooks. Renders NOTHING when the group has
+            // no shares (byte-identical UI for legacy groups).
+            const refGroup = row.group_id
+              ? availableGroups.find((g) => g.id === row.group_id)
+              : undefined;
+            const shareEntries = refGroup?.member_shares
+              ? Object.entries(refGroup.member_shares)
+              : [];
+            const shareTotal = shareEntries.reduce(
+              (sum, [, s]) => sum + (Number.isFinite(s) ? s : 0),
+              0,
+            );
+            const weight = Number.isFinite(row.weight) ? row.weight : 0;
+            return (
+              <div key={index}>
+                <div
+                  class="flex items-center gap-2 bg-gray-900/40 border border-gray-700 rounded-md p-2"
+                >
               <div class="flex-1">
                 <div class="flex items-center gap-2 mb-0.5">
                   <label class="block text-[10px] uppercase tracking-wide text-gray-500">
@@ -180,6 +212,7 @@ export function MultiCredentialEditor({
                       (e.target as HTMLSelectElement).value,
                     )
                   }
+                  data-testid={`credential-select-${index}`}
                   class="w-full px-2 py-1.5 bg-gray-700 border border-gray-600 rounded-md text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                 >
                   <option value="">Select a credential</option>
@@ -223,6 +256,8 @@ export function MultiCredentialEditor({
                   type="number"
                   min={1}
                   step={1}
+                  aria-label={`Credential ${index + 1} weight`}
+                  data-testid={`credential-weight-input-${index}`}
                   value={Number.isFinite(row.weight) ? row.weight : ''}
                   onInput={(e) =>
                     handleWeightChange(
@@ -250,8 +285,25 @@ export function MultiCredentialEditor({
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
                 </svg>
               </button>
-            </div>
-          ))}
+                </div>
+                {refGroup && shareEntries.length > 0 && shareTotal > 0 && (
+                  <p
+                    data-testid={`credential-row-group-distribution-${index}`}
+                    class="text-[10px] text-gray-400 mt-1"
+                  >
+                    {`${weight} × shares ⇒ ${shareEntries
+                      .map(([id, s]) => {
+                        const pct = formatSharePct(s, shareTotal);
+                        return `${id} ${pct}${
+                          s === 0 ? ' (parked)' : ''
+                        } [${s}/${shareTotal}]`;
+                      })
+                      .join(' · ')} — group total = ref weight`}
+                  </p>
+                )}
+              </div>
+            );
+          })}
 
           {(() => {
             const overlapHints: { credId: string; groupName: string }[] = [];
