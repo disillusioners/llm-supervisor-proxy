@@ -1221,12 +1221,18 @@ func (m *ModelsManager) credentialProviderNoLock(id string) string {
 // credentialGroupSnapshot returns a COPY of the in-memory group map (the
 // flatten authority). The copy lets a caller (the model write-path
 // validator) hold the group set without keeping the lock.
+//
+// The MemberShares map is DEEP-COPIED per group: the struct copy alone
+// would alias the cached share map into the handed-out snapshot (a
+// shared map = race + stale cache — the every-copy-site rule,
+// credential-group internal shares 2026-12-13).
 func (m *ModelsManager) credentialGroupSnapshot() map[string]models.CredentialGroupConfig {
 	m.groupsMu.RLock()
 	defer m.groupsMu.RUnlock()
 
 	out := make(map[string]models.CredentialGroupConfig, len(m.groups))
 	for id, g := range m.groups {
+		g.MemberShares = copyMemberShares(g.MemberShares)
 		out[id] = g
 	}
 	return out
