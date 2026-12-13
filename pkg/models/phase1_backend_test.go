@@ -88,7 +88,7 @@ func TestFlattenModelCredentials_Shares(t *testing.T) {
 		t.Fatalf("flat len = %d, want 2: %+v", len(flat), flat)
 	}
 	for i, want := range []struct {
-		id       string
+		id        string
 		effective float64
 	}{{"a", 30}, {"b", 20}} {
 		if flat[i].CredentialID != want.id || flat[i].Weight != 50 || flat[i].EffectiveWeight != want.effective {
