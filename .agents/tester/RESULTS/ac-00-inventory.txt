@@ -1,0 +1,797 @@
+================================================================================
+ac-00-inventory.txt — Phase-3 gate leg L0: environment + tree inventory
+Commission: "credential-group internal shares" — Phase-3 evidence gate, leg L0
+Executor: Worker (inventory leg), for the Test Leader
+Capture window: 2026-12-13 19:40–19:56 UTC
+Method: every command wrapped in `timeout 120`; LOG_LEVEL unset; all probes
+  READ-ONLY; no go/npx execution was required (the HOME=/tmp/lpw-p3/inv-home
+  isolation was therefore never exercised); port 8088 never touched; env vars
+  reported presence-only, never values.
+Worktree: /home/nea/Code/opensource-projects/llm-supervisor-proxy-wt-cred-group-weight
+Branch:   feature/credential-group-weight
+RAM guard: NEVER fired — zero retries required for this leg.
+================================================================================
+
+================================================================================
+1. TREE STATE  —  ⚠️ TIP MOVED MID-INVENTORY; IN-FLIGHT UNTRACKED TEST FILES
+================================================================================
+
+Command: git -C WT rev-parse HEAD                 [captured ~19:41 UTC]
+bf43ce85470433bd543935035aaf9d25113a1ccb
+
+VERDICT at first probe: HEAD == bf43ce8 (short) — matched the commission freeze.
+
+Command: git -C WT branch --show-current
+feature/credential-group-weight
+
+Command: git -C WT status --porcelain             [captured ~19:41 UTC]
+(empty — ZERO dirt at first probe: nothing modified or untracked anywhere,
+ inside or outside .agents/)
+
+Command: git -C WT log --oneline -12              [captured ~19:41 UTC]
+bf43ce8 refactor(fe): credential-group shares tidy — sentinels, test ids
+03751d0 refactor(credential-groups): tidy — one share-map clone helper, comment truth, dead param
+52a1162 fix(credential-groups): fix share display and clear no-op
+5ce14c0 fix(credential-groups): parked-member skip logs at DEBUG (no per-request WARN flood) + review nit
+7a14328 feat(fe): credential-group internal shares — per-member share inputs + effective distribution
+a5637df style(credential-groups): gofmt phase-1 backend test (exit-criterion fix)
+088017f fix(credential-groups): WARN (not silent-skip) on a negative configured share
+787a0b6 fix(credential-groups): deep-copy the shares map in credentialGroupSnapshot
+6921946 test(credential-groups): phase 1 backend focused correctness pins
+2b5dc19 feat(credential-groups): internal member shares — backend (phase 1)
+4aa04bb docs(approver): credential-group internal shares — tracking, iteration 001 APPROVED
+62c133b docs(planning): credential-group internal shares — plan finalized (approver notes)
+
+Command: git -C WT merge-base HEAD origin/latest
+58fbbcba82af2f2190fae83e7fb71a398488948c
+
+Command: git -C WT rev-parse 58fbbcba 3a71ae3 origin/latest origin/master 2>&1
+58fbbcba82af2f2190fae83e7fb71a398488948c      (58fbbcba resolves)
+3a71ae3fae46ccbefc77fc2a59968c116b6e1daf      (3a71ae3 resolves)
+58fbbcba82af2f2190fae83e7fb71a398488948c      (origin/latest tip == 58fbbcba == plan base)
+e7ec4cec5de7b20e1867f2cdcfa8fd5f155b2ce1      (origin/master)
+
+Command: git -C WT worktree list
+/home/nea/Code/opensource-projects/llm-supervisor-proxy                                           5ce0ead [master]
+/home/nea/Code/opensource-projects/llm-supervisor-proxy-wt-cred-group-weight                      bf43ce8 [feature/credential-group-weight]
+/home/nea/Code/opensource-projects/llm-supervisor-proxy-wt-fe-model-form-provider-imggen-9router  a2952a9 [feature/fe-model-form-provider-imggen-9router]
+/tmp/lsp-explore-wt-1213                                                                          58fbbcb [wt-explore-drift-1213]
+
+--------------------------------------------------------------------------------
+1.1 ⚠️ CONCURRENT MODIFICATION DURING THIS INVENTORY — FLAGGED LOUDLY
+--------------------------------------------------------------------------------
+(a) TIP MOVED.
+    Command: git -C WT rev-list --count 58fbbcba..HEAD   [captured ~19:51 UTC]
+    15        (log -12 at 19:41 had shown 12 — the tip advanced in between)
+    Command: git -C WT log --oneline 58fbbcba..HEAD | head -3
+    e3dda16 docs(credential-groups): operator note + PR body for internal shares
+    bf43ce8 refactor(fe): credential-group shares tidy — sentinels, test ids
+    03751d0 refactor(credential-groups): tidy — one share-map clone helper, comment truth, dead param
+
+    Command: git -C WT show -s --format='%H%n%ci%n%cn <%ce>%n%s' e3dda16
+    e3dda16af8d3e8268b19e71678f26624f50c6c0f
+    2026-12-13 19:44:54 +0000
+    Worker <worker@ensemble.local>
+    docs(credential-groups): operator note + PR body for internal shares
+
+    Command: git -C WT show --stat --format='' e3dda16
+     .../planning/credential-group-weight/pr-body.md    | 191 ++++++++++++++++++++
+     docs/credential-group-internal-shares.md           | 195 ++++++++++++++++++++
+     2 files changed, 386 insertions(+)
+
+    → DOCS-ONLY commit (zero pkg/ cmd/ go.mod impact).
+      Command: git -C WT merge-base --is-ancestor bf43ce8 HEAD   → exit 0
+      bf43ce8 REMAINS AN ANCESTOR. Every pkg/-content finding in §2–§5 and §9
+      is valid for BOTH bf43ce8 and e3dda16.
+    → HEAD at artifact-write time = e3dda16af8d3e8268b19e71678f26624f50c6c0f.
+      The commission's "code FROZEN at HEAD bf43ce8" holds for CODE CONTENT;
+      the branch TIP has advanced past it with a docs commit by a concurrent
+      Worker instance.
+
+(b) NON-.AGENTS DIRT — UNTRACKED TEST FILES, appeared DURING the inventory.
+    Command: git -C WT status --porcelain        [final snapshot ~19:56 UTC]
+    ?? pkg/models/credential_group_shares_test.go
+    ?? pkg/models/credflatten_test.go
+
+    Both are OUTSIDE .agents/ and UNCOMMITTED. At the 19:41 probe the tree was
+    clean; at the 19:46 probe pkg/models listed 14 *_test.go files and NEITHER
+    file was present (they were created ~19:51 by another writer). This leg did
+    NOT create, modify, or commit either file; the artifact commit below adds
+    ONLY .agents/tester/RESULTS/ac-00-inventory.txt.
+
+    In-flight content (READ-ONLY peek, not committed):
+      pkg/models/credflatten_test.go — 34,043 B / 758 lines / 15 funcs:
+        TestLFLAT_LegacyNoShares_WeightCopyAndAggregate
+        TestLFLAT_Shares6040_ExactEffectiveAndSum
+        TestLFLAT_Parked_Absent_NoLogAtDefaultLevel
+        TestLFLAT_Parked_DebugLineUnderLogLevelDebug
+        TestLFLAT_NonCover_Degrades_LegacyOneWarn
+        TestLFLAT_AllZeroDegrade_EmptyParticipants
+        TestLFLAT_AllNegativeDegrade_EmptyParticipants
+        TestLFLAT_OverflowDegrade_NoBadEffective
+        TestLFLAT_Delta2_NoComputedZeroOrNonFiniteEmitted
+        TestLFLAT_DedupKeepFirst_NoRenormalise
+        TestLFLAT_ProviderSkip_NoRenormalise
+        TestLFLAT_LegacyWarnStrings_ByteIdentical
+        TestLFLAT_DirectRefs_Verbatim
+        TestLFLAT_AC04_FractionalSafetyProperty
+        TestLFLAT_AC13_MarshalNoEffectiveWeightKey
+      pkg/models/credential_group_shares_test.go — 10,185 B / 242 lines / 5 funcs:
+        TestLFLAT_Validator_NilAndEmptyPass
+        TestLFLAT_Validator_FiveExactStrings_WrapSentinel
+        TestLFLAT_Validator_DeterministicOrder
+        TestLFLAT_Validator_UnknownMember_SortedKeyDeterminism
+        TestLFLAT_Validator_Boundaries
+      Neither file contains ANY of the eight missing plan §11 names (grep exit 1).
+      The TestLFLAT_* naming scheme overlaps the COMMITTED
+      TestFlattenModelCredentials_* / TestValidateCredentialGroupShares_* names
+      in pkg/models/phase1_backend_test.go — a parallel writer appears to be
+      re-plumbing the flatten tests under new names. The gate owner must
+      reconcile this naming with plan §11 BEFORE any ac- leg runs.
+
+    GATE IMPLICATION: the tree is NOT clean at artifact-write time. Per the
+    commission ("a dirty production/test tree compromises the gate; flag
+    loudly"): FLAGGED. Re-verify tree state immediately before each evidence
+    leg and adjudicate the in-flight writer's state first.
+================================================================================
+
+================================================================================
+2. CHANGE SET (58fbbcba..HEAD)  [captured ~19:41 UTC, HEAD was bf43ce8]
+================================================================================
+
+Command: git -C WT diff --name-only 58fbbcba..HEAD
+.agents/approver/active.md
+.agents/approver/credential-group-weight-tracking.md
+.agents/shared/planning/credential-group-weight/architecture-recommendation.md
+.agents/shared/planning/credential-group-weight/plan.md
+pkg/credentiallb/binding.go
+pkg/credentiallb/phase1_backend_test.go
+pkg/credentiallb/selector.go
+pkg/models/config.go
+pkg/models/credential_group.go
+pkg/models/credflatten.go
+pkg/models/phase1_backend_test.go
+pkg/modelscache/copy.go
+pkg/modelscache/models.go
+pkg/modelscache/phase1_backend_test.go
+pkg/store/database/credential_group.go
+pkg/store/database/database_api_type_test.go
+pkg/store/database/migrate.go
+pkg/store/database/migrations/postgres/037_add_credential_group_member_shares.down.sql
+pkg/store/database/migrations/postgres/037_add_credential_group_member_shares.up.sql
+pkg/store/database/migrations/sqlite/037_add_credential_group_member_shares.down.sql
+pkg/store/database/migrations/sqlite/037_add_credential_group_member_shares.up.sql
+pkg/store/database/migrations_test.go
+pkg/store/database/phase1_backend_test.go
+pkg/ui/frontend/src/components/config/CredentialGroupForm.tsx
+pkg/ui/frontend/src/components/config/CredentialGroupMemberPicker.tsx
+pkg/ui/frontend/src/components/config/CredentialGroupsTab.tsx
+pkg/ui/frontend/src/components/config/MultiCredentialEditor.tsx
+pkg/ui/frontend/src/components/config/__tests__/CredentialGroupForm.test.tsx
+pkg/ui/frontend/src/components/config/__tests__/CredentialGroupMemberPicker.test.tsx
+pkg/ui/frontend/src/components/config/__tests__/CredentialGroupsTab.test.tsx
+pkg/ui/frontend/src/components/config/__tests__/MultiCredentialEditor.shares.test.tsx
+pkg/ui/frontend/src/hooks/__tests__/useApiCredentialGroups.test.ts
+pkg/ui/frontend/src/types.ts
+pkg/ui/phase1_backend_test.go
+pkg/ui/server.go
+
+Command: git -C WT diff --stat 58fbbcba..HEAD | tail -5
+ .../hooks/__tests__/useApiCredentialGroups.test.ts |  22 +-
+ pkg/ui/frontend/src/types.ts                       |   7 +
+ pkg/ui/phase1_backend_test.go                      | 219 +++++++++++
+ pkg/ui/server.go                                   | 118 ++++--
+ 35 files changed, 4412 insertions(+), 249 deletions(-)
+
+Classification of the 35 files:
+  docs (4)  : .agents/approver/active.md,
+              .agents/approver/credential-group-weight-tracking.md,
+              .agents/shared/planning/credential-group-weight/architecture-recommendation.md,
+              .agents/shared/planning/credential-group-weight/plan.md
+  prod (19) : pkg/credentiallb/binding.go, pkg/credentiallb/selector.go,
+              pkg/models/config.go, pkg/models/credential_group.go, pkg/models/credflatten.go,
+              pkg/modelscache/copy.go, pkg/modelscache/models.go,
+              pkg/store/database/credential_group.go, pkg/store/database/migrate.go,
+              migrations/postgres/037_*.up.sql, migrations/postgres/037_*.down.sql,
+              migrations/sqlite/037_*.up.sql, migrations/sqlite/037_*.down.sql,
+              pkg/ui/server.go,
+              pkg/ui/frontend/src/components/config/CredentialGroupForm.tsx,
+              pkg/ui/frontend/src/components/config/CredentialGroupMemberPicker.tsx,
+              pkg/ui/frontend/src/components/config/CredentialGroupsTab.tsx,
+              pkg/ui/frontend/src/components/config/MultiCredentialEditor.tsx,
+              pkg/ui/frontend/src/types.ts
+  test (12) : NEW phase1_backend_test.go × 5 (pkg/models, pkg/store/database,
+                pkg/credentiallb, pkg/modelscache, pkg/ui);
+              PRE-EXISTING modified × 2 (pkg/store/database/database_api_type_test.go,
+                pkg/store/database/migrations_test.go);
+              FE × 5 (__tests__/CredentialGroupForm.test.tsx,
+                __tests__/CredentialGroupMemberPicker.test.tsx,
+                __tests__/CredentialGroupsTab.test.tsx,
+                __tests__/MultiCredentialEditor.shares.test.tsx,
+                hooks/__tests__/useApiCredentialGroups.test.ts)
+
+responses* question: pkg/providers/responses* is NOT in the 58fbbcba..HEAD delta
+  AT ALL — the Responses adapter already sits inside the base (origin/latest tip
+  == 58fbbcba; merge-base HEAD origin/latest == 58fbbcba). Plan §3 anchor
+  records the pre-feature state: `git diff --name-only 3a71ae3..d85b283` over
+  pkg/, cmd/, go.mod, go.sum, Makefile = pkg/providers/responses.go +
+  pkg/providers/responses_request_test.go ONLY. CONFIRMED: the feature's own
+  delta contains ZERO responses* files and zero unrelated code.
+
+Feature-delta commits: rev-list --count 58fbbcba..HEAD = 15 (13 feature/code +
+  docs commits under bf43ce8, + tip e3dda16 docs-only per §1.1).
+================================================================================
+
+================================================================================
+3. TEST INVENTORY  [captured 19:46–19:49 UTC — committed-tree content; the two
+   in-flight untracked files did NOT exist yet at capture time]
+================================================================================
+
+3.1 ls -la per dir (verbatim)
+-- pkg/models (*_test.go) — 14 files
+-rw-r--r-- 1 nea nea 21054 Dec 13 09:57 pkg/models/config_api_type_test.go
+-rw-r--r-- 1 nea nea 23993 Dec 13 09:57 pkg/models/config_deep_test.go
+-rw-r--r-- 1 nea nea  6436 Dec 13 09:57 pkg/models/config_imggen_test.go
+-rw-r--r-- 1 nea nea 17480 Dec 13 09:57 pkg/models/config_peak_hour_test.go
+-rw-r--r-- 1 nea nea 11943 Dec 13 09:57 pkg/models/config_secondary_test.go
+-rw-r--r-- 1 nea nea  3340 Dec 13 09:57 pkg/models/config_stamp_test.go
+-rw-r--r-- 1 nea nea 10414 Dec 13 09:57 pkg/models/copy_test.go
+-rw-r--r-- 1 nea nea  2068 Dec 13 09:57 pkg/models/credential_group_kind_test.go
+-rw-r--r-- 1 nea nea  6769 Dec 13 09:57 pkg/models/credential_group_test.go
+-rw-r--r-- 1 nea nea 32844 Dec 13 09:57 pkg/models/credential_test.go
+-rw-r--r-- 1 nea nea  7908 Dec 13 09:57 pkg/models/errors_test.go
+-rw-r--r-- 1 nea nea 33855 Dec 13 09:57 pkg/models/group_rules_test.go
+-rw-r--r-- 1 nea nea 24125 Dec 13 09:57 pkg/models/peak_hours_test.go
+-rw-r--r-- 1 nea nea 15827 Dec 13 18:29 pkg/models/phase1_backend_test.go
+-- pkg/store/database (*_test.go) — 24 files
+-rw-r--r-- 1 nea nea  1762 Dec 13 09:57 authz_import_guard_test.go
+-rw-r--r-- 1 nea nea  1106 Dec 13 09:57 binding_ttl_merge_test.go
+-rw-r--r-- 1 nea nea  2707 Dec 13 09:57 credential_group_duplicate_test.go
+-rw-r--r-- 1 nea nea  2655 Dec 13 09:57 credential_group_persisted_shape_test.go
+-rw-r--r-- 1 nea nea 12535 Dec 13 09:57 credential_group_reconcile_concurrency_test.go
+-rw-r--r-- 1 nea nea 14778 Dec 13 09:57 credential_group_resolve_test.go
+-rw-r--r-- 1 nea nea 32118 Dec 13 09:57 credential_group_test.go
+-rw-r--r-- 1 nea nea  7035 Dec 13 09:57 database_api_type_cache_test.go
+-rw-r--r-- 1 nea nea 61011 Dec 13 17:06 database_api_type_test.go
+-rw-r--r-- 1 nea nea 70803 Dec 13 09:57 database_test.go
+-rw-r--r-- 1 nea nea  4062 Dec 13 09:57 migrations_pg_test.go
+-rw-r--r-- 1 nea nea 78674 Dec 13 17:06 migrations_test.go
+-rw-r--r-- 1 nea nea  9165 Dec 13 09:57 mock_store_test.go
+-rw-r--r-- 1 nea nea 30597 Dec 13 09:57 models_credentials_test.go
+-rw-r--r-- 1 nea nea 26970 Dec 13 09:57 models_manager_kind_test.go
+-rw-r--r-- 1 nea nea 15014 Dec 13 18:30 phase1_backend_test.go
+-rw-r--r-- 1 nea nea 12729 Dec 13 09:57 querybuilder_test.go
+-rw-r--r-- 1 nea nea  5136 Dec 13 09:57 sticky_merge_test.go
+-rw-r--r-- 1 nea nea 12555 Dec 13 09:57 store_group_scope_test.go
+-rw-r--r-- 1 nea nea  7455 Dec 13 09:57 store_group_skipcache_test.go
+-rw-r--r-- 1 nea nea 77292 Dec 13 09:57 store_group_test.go
+-rw-r--r-- 1 nea nea  6045 Dec 13 09:57 store_shadowfix_test.go
+-rw-r--r-- 1 nea nea 17802 Dec 13 09:57 store_strict_test.go
+-rw-r--r-- 1 nea nea 25481 Dec 13 09:57 store_test.go
+-- pkg/credentiallb (*_test.go) — 8 files
+-rw-r--r-- 1 nea nea  6045 Dec 13 09:57 abs_ttl_acceptance_test.go
+-rw-r--r-- 1 nea nea  4493 Dec 13 09:57 cooldown_fresh_pick_test.go
+-rw-r--r-- 1 nea nea 28444 Dec 13 09:57 cooldown_test.go
+-rw-r--r-- 1 nea nea 23347 Dec 13 09:57 engine_test.go
+-rw-r--r-- 1 nea nea 12955 Dec 13 09:57 failure_class_test.go
+-rw-r--r-- 1 nea nea 17643 Dec 13 09:57 key_test.go
+-rw-r--r-- 1 nea nea  8258 Dec 13 17:13 phase1_backend_test.go
+-rw-r--r-- 1 nea nea  4586 Dec 13 09:57 selector_test.go
+-- pkg/modelscache (*_test.go) — 17 files
+-rw-r--r-- 1 nea nea  6232 authz_scoped_fallback_test.go
+-rw-r--r-- 1 nea nea 10587 contract_test.go
+-rw-r--r-- 1 nea nea 14019 edge_cases_outage_test.go
+-rw-r--r-- 1 nea nea  6232 models_claim_rebuild_pin_test.go
+-rw-r--r-- 1 nea nea  9492 models_group_cache_test.go
+-rw-r--r-- 1 nea nea  5644 models_group_lane_test.go
+-rw-r--r-- 1 nea nea 14725 models_native_cache_test.go
+-rw-r--r-- 1 nea nea  3126 models_shadowfix_test.go
+-rw-r--r-- 1 nea nea  3341 models_stamp_test.go
+-rw-r--r-- 1 nea nea 67214 models_test.go
+-rw-r--r-- 1 nea nea 18619 outage_test.go
+-rw-r--r-- 1 nea nea  9107 phase1_backend_test.go  (Dec 13 17:15)
+-rw-r--r-- 1 nea nea  8073 proxy_integration_test.go
+-rw-r--r-- 1 nea nea 17075 realerror_classification_test.go
+-rw-r--r-- 1 nea nea 10474 stress_test.go
+-rw-r--r-- 1 nea nea 29335 tokens_test.go
+-rw-r--r-- 1 nea nea  2965 zz_c3_test.go
+-- pkg/ui (*_test.go) — 19 files (no nested Go test files outside pkg/ui top level;
+   find pkg/ui -name '*_test.go' -not -path '*/frontend/*' returned exactly these 19)
+credential_groups_test.go 40575 | embed_regression_test.go 4832 | handlers_auth_test.go 6703 |
+handlers_config_surface_test.go 2951 | handlers_decision_test.go 22770 | handlers_imggen_test.go 38999 |
+handlers_models_kind_test.go 22222 | handlers_models_put_probe_test.go 31820 | handlers_models_test.go 95969 |
+handlers_models_test_connection_test.go 10840 | handlers_models_write_stamp_test.go 2790 |
+handlers_requests_test.go 29559 | handlers_token_flags_test.go 5705 | handlers_token_test.go 30739 |
+handlers_usage_test.go 63405 | kind_rules_parity_test.go 69416 | phase1_backend_test.go 8384 (Dec 13 17:17) |
+server_api_type_test.go 36050 | version_test.go 1068   (all Dec 13 09:57 except where noted)
+
+3.2 grep -c '^func Test' per file (verbatim; dir totals in 3.8)
+-- pkg/models
+config_api_type_test.go:8, config_deep_test.go:27, config_imggen_test.go:6,
+config_peak_hour_test.go:11, config_secondary_test.go:12, config_stamp_test.go:2,
+copy_test.go:8, credential_group_kind_test.go:1, credential_group_test.go:4,
+credential_test.go:18, errors_test.go:7, group_rules_test.go:18,
+peak_hours_test.go:9, phase1_backend_test.go:18
+-- pkg/store/database
+authz_import_guard_test.go:1, binding_ttl_merge_test.go:1, credential_group_duplicate_test.go:1,
+credential_group_persisted_shape_test.go:2, credential_group_reconcile_concurrency_test.go:6,
+credential_group_resolve_test.go:5, credential_group_test.go:16, database_api_type_cache_test.go:1,
+database_api_type_test.go:16, database_test.go:36, migrations_pg_test.go:1, migrations_test.go:23,
+mock_store_test.go:26, models_credentials_test.go:7, models_manager_kind_test.go:13,
+phase1_backend_test.go:6, querybuilder_test.go:15, sticky_merge_test.go:5,
+store_group_scope_test.go:7, store_group_skipcache_test.go:5, store_group_test.go:44,
+store_shadowfix_test.go:1, store_strict_test.go:11, store_test.go:9
+-- pkg/credentiallb
+abs_ttl_acceptance_test.go:2, cooldown_fresh_pick_test.go:2, cooldown_test.go:15,
+engine_test.go:19, failure_class_test.go:8, key_test.go:16, phase1_backend_test.go:5,
+selector_test.go:5
+-- pkg/modelscache
+authz_scoped_fallback_test.go:2, contract_test.go:12, edge_cases_outage_test.go:4,
+models_claim_rebuild_pin_test.go:1, models_group_cache_test.go:4, models_group_lane_test.go:2,
+models_native_cache_test.go:5, models_shadowfix_test.go:1, models_stamp_test.go:2,
+models_test.go:31, outage_test.go:2, phase1_backend_test.go:2, proxy_integration_test.go:1,
+realerror_classification_test.go:6, stress_test.go:1, tokens_test.go:18, zz_c3_test.go:4
+-- pkg/ui
+credential_groups_test.go:11, embed_regression_test.go:2, handlers_auth_test.go:7,
+handlers_config_surface_test.go:1, handlers_decision_test.go:11, handlers_imggen_test.go:21,
+handlers_models_kind_test.go:13, handlers_models_put_probe_test.go:6, handlers_models_test.go:44,
+handlers_models_test_connection_test.go:5, handlers_models_write_stamp_test.go:1,
+handlers_requests_test.go:22, handlers_token_flags_test.go:2, handlers_token_test.go:17,
+handlers_usage_test.go:51, kind_rules_parity_test.go:12, phase1_backend_test.go:3,
+server_api_type_test.go:12, version_test.go:1
+
+3.3 PLAN-NAME INVENTORY TABLE (EXISTS(file:line) / MISSING)
+  #  Plan-named test                                        Verdict   Location
+  1  TestFlattenModelCredentials_Legacy                     EXISTS    pkg/models/phase1_backend_test.go:63
+  2  TestFlattenModelCredentials_Shares                     EXISTS    pkg/models/phase1_backend_test.go:82
+  3  TestFlattenModelCredentials_Parked                     EXISTS    pkg/models/phase1_backend_test.go:107
+  4  TestFlattenModelCredentials_NonCover                   EXISTS    pkg/models/phase1_backend_test.go:124
+  5  TestFlattenModelCredentials_Delta2                     EXISTS    pkg/models/phase1_backend_test.go:143
+  6  TestFlattenModelCredentials_Dedup                      EXISTS    pkg/models/phase1_backend_test.go:164
+  7  TestFlattenModelCredentials_ProviderSkip               EXISTS    pkg/models/phase1_backend_test.go:187
+  8  TestFlattenModelCredentials_AllZeroDegrades            EXISTS    pkg/models/phase1_backend_test.go:208
+  9  TestFlattenModelCredentials_AllNegativeDegrades        EXISTS    pkg/models/phase1_backend_test.go:230
+ 10  TestFlattenModelCredentials_ShareOverflowDegrades      EXISTS    pkg/models/phase1_backend_test.go:247
+ 11  TestValidateCredentialGroupShares_Negative             EXISTS    pkg/models/phase1_backend_test.go:271
+ 12  TestValidateCredentialGroupShares_Ceiling              EXISTS    pkg/models/phase1_backend_test.go:282
+ 13  TestValidateCredentialGroupShares_Unknown              EXISTS    pkg/models/phase1_backend_test.go:290
+ 14  TestValidateCredentialGroupShares_Missing              EXISTS    pkg/models/phase1_backend_test.go:299
+ 15  TestValidateCredentialGroupShares_AllZero              EXISTS    pkg/models/phase1_backend_test.go:307
+ 16  TestValidateCredentialGroupShares_Nil                  EXISTS    pkg/models/phase1_backend_test.go:315
+ 17  TestValidateCredentialGroupShares_Empty                EXISTS    pkg/models/phase1_backend_test.go:322
+ 18  TestCredentialGroupSharesStoreRoundTrip                EXISTS    pkg/store/database/phase1_backend_test.go:26
+ 19  TestCredentialGroupShares_NilPreservesInStore          EXISTS    pkg/store/database/phase1_backend_test.go:107
+ 20  TestCredentialGroupShares_MalformedDegradesWithWarn    EXISTS    pkg/store/database/phase1_backend_test.go:150
+ 21  TestCredentialGroupSnapshotsEqualShares                EXISTS    pkg/store/database/phase1_backend_test.go:250
+ 22  TestCredentialGroupShares_DeepCopyIsolation            EXISTS ×2 pkg/store/database/phase1_backend_test.go:298
+                                                                  + pkg/modelscache/phase1_backend_test.go:23
+ 23  TestNewWeightedSelector_FloatMode                      EXISTS    pkg/credentiallb/phase1_backend_test.go:32
+ 24  TestNewWeightedSelector_IntPath                        EXISTS    pkg/credentiallb/phase1_backend_test.go:76
+ 25  TestNewWeightedSelector_Reject                         EXISTS    pkg/credentiallb/phase1_backend_test.go:108
+ 26  TestTwoLayerDistribution                               MISSING   (plan AC-02; absent from whole tree)
+ 27  TestModeFlipReversal                                   MISSING   (absent from whole tree)
+ 28  TestCooldownWalkSharesRenormalise                      EXISTS    pkg/credentiallb/phase1_backend_test.go:137
+ 29  TestShareChangePut_RebuildsSelectorWithoutRestart      MISSING   (plan AC-08a; only occurrences =
+                                                                  plan.md :240/:351/:391)
+ 30  TestGoldenLegacyStream                                 MISSING   (plan AC-03a; absent from whole tree;
+                                                                  + fixture absent, see 3.6)
+ 31  TestExhaustivePickEquality                             MISSING   (absent from whole tree)
+ 32  TestRngDrawCount                                       MISSING   (absent from whole tree)
+ 33  TestFractionalSafety                                   MISSING   (plan AC-04; absent from whole tree)
+ 34  TestMixedVersion037                                    MISSING   (absent from whole tree)
+ 35  TestCredentialGroupsSharesAPI_* (plan PLURAL spelling) MISSING-AS-NAMED; 3 tests EXIST under
+                                                                  SINGULAR spelling:
+                                                                  TestCredentialGroupSharesAPI_Phase1
+                                                                    pkg/ui/phase1_backend_test.go:35
+                                                                  TestCredentialGroupSharesAPI_LegacyShape :143
+                                                                  TestCredentialGroupSharesAPI_Rejections :169
+ 36  TestFlattenTwinsParity                                 EXISTS    pkg/modelscache/phase1_backend_test.go:110
+ 37  TestFlattenRefNoEffectiveWeightKey                     EXISTS    pkg/models/phase1_backend_test.go:331
+ 38  TestCredentialGroups_RoundTrip (existing pin)          EXISTS    pkg/ui/credential_groups_test.go:157
+ 39  TestCredentialGroup_Rebuild_Unchanged_SkipsFanOut
+     (existing pin)                                         EXISTS    pkg/store/database/credential_group_reconcile_concurrency_test.go:96
+
+  Score: 30 EXISTS verdicts (22 unique funcs in phase1 files + 7 Validate members + the 3
+  singular-spelled API tests + 2 pre-existing pins — rows 1–25, 28, 36–39, 35-singular);
+  8 plan names MISSING (rows 26, 27, 29–34); 1 spelling mismatch (row 35).
+
+3.4 Wildcard families
+  TestValidateCredentialGroupShares_* → 7/7 EXIST (Negative :271, Ceiling :282, Unknown :290,
+    Missing :299, AllZero :307, Nil :315, Empty :322 — all pkg/models/phase1_backend_test.go).
+  TestCredentialGroupsSharesAPI_*    → 0 under the plan's plural spelling; 3 under singular
+    TestCredentialGroupSharesAPI_{Phase1, LegacyShape, Rejections} (pkg/ui/phase1_backend_test.go).
+  TestShareChangePut_*               → 0 exist anywhere (only plan.md :240/:351/:391).
+
+3.5 Whole-worktree cross-check: grep of the 9 missing/ambiguous names across the ENTIRE
+  worktree (excluding node_modules/.git/static, any file type) matched ONLY
+  .agents/shared/planning/credential-group-weight/plan.md (lines 240, 330, 332, 336, 351, 391).
+  No code occurrence of any missing name — confirmed genuinely absent at committed HEAD.
+
+3.6 pkg/credentiallb/testdata/: DOES NOT EXIST.
+    ls -la pkg/credentiallb/testdata/ →
+    ls: cannot access '.../pkg/credentiallb/testdata/': No such file or directory
+    → the AC-03a golden fixture pkg/credentiallb/testdata/golden_legacy_stream_3a71ae3.txt
+      cannot exist either (confirmed by direct ls: No such file or directory).
+
+3.7 Extras present at committed HEAD (NOT in the plan §11 name list):
+    TestCredentialGroupShares_ParkedWarnOncePerWrite (pkg/store/database/phase1_backend_test.go:198)
+    TestPickHealthyLocked_FloatHotPathAndGuard      (pkg/credentiallb/phase1_backend_test.go:186)
+
+3.8 Per-dir totals: pkg/models 14 files / 149 funcs · pkg/store/database 24 / 258 ·
+    pkg/credentiallb 8 / 72 · pkg/modelscache 17 / 94 · pkg/ui 19 / 242
+    TOTAL: 82 Go test files, 815 '^func Test' declarations.
+================================================================================
+
+================================================================================
+4. MIGRATION 037 SITES
+================================================================================
+
+Command: ls -la pkg/store/database/migrations/{postgres,sqlite}/037*
+-rw-r--r-- 1 nea nea 1331 Dec 13 16:55 migrations/postgres/037_add_credential_group_member_shares.down.sql
+-rw-r--r-- 1 nea nea 1970 Dec 13 16:55 migrations/postgres/037_add_credential_group_member_shares.up.sql
+-rw-r--r-- 1 nea nea 1381 Dec 13 16:55 migrations/sqlite/037_add_credential_group_member_shares.down.sql
+-rw-r--r-- 1 nea nea 2004 Dec 13 16:55 migrations/sqlite/037_add_credential_group_member_shares.up.sql
+
+--- postgres/037_add_credential_group_member_shares.up.sql (verbatim) ---
+-- Migration 037: add the credential_groups.member_shares_json column
+-- (credential-group internal shares commission, 2026-12-13).
+--
+-- member_shares_json is the OPTIONAL INTERNAL SPLIT of a credential
+-- group: a JSON object mapping member credential id → integer share.
+--   NULL                          = legacy (w_i = W_ref per member,
+--                                   aggregate W_ref x N, byte-identical
+--                                   to the pre-037 behaviour)
+--   '{"cred-a":60,"cred-b":40}'   = shares mode (w_i = W_ref x S_i /
+--                                   sum(S), aggregate W_ref)
+-- A member share of 0 is a legal PARK (the member receives no
+-- traffic); all-zero is refused at the API and degrades to legacy at
+-- the read path with a WARN. The column is written only through the
+-- manager (canonical bytes — Go's map marshal sorts keys); a
+-- direct-SQL edit is healed by the <=60s reconcile with a WARN.
+--
+-- ADDITIVE ONLY: one nullable TEXT column, no default, no backfill —
+-- every existing row reads NULL and is therefore untouched. Never
+-- queried by predicate (no WHERE member_shares_json ...); it is read
+-- row-by-row via COALESCE(member_shares_json, '') in the credential-
+-- group SELECTs only.
+--
+-- IMAGE-ONLY ROLLBACK: no down-runner exists in this repo, and the
+-- pre-037 binary never SELECTs or UPDATEs this column (explicit
+-- column lists), so rolling the image back requires NO schema
+-- reversal — NULL rows are byte-identical to the pre-037 shape.
+--
+-- IF NOT EXISTS (the 003/005/036 on-models house form) makes the DDL
+-- IDEMPOTENT: the DDL and the schema_migrations record are separate
+-- non-transactional ExecContext calls (migrate.go runMigration), so a
+-- kill in that window leaves the column present but 037 unrecorded — a
+-- non-idempotent re-run would crash-loop the next boot on "duplicate
+-- column name".
+
+ALTER TABLE credential_groups ADD COLUMN IF NOT EXISTS member_shares_json TEXT;
+--- end postgres up.sql ---
+
+--- postgres/037_add_credential_group_member_shares.down.sql (verbatim) ---
+-- Migration 037 (down, PostgreSQL): DROP the
+-- credential_groups.member_shares_json column (credential-group
+-- internal shares commission, 2026-12-13). PG supports IF EXISTS; the
+-- 036 twin uses the plain form, this file uses IF EXISTS because the
+-- column is nullable-additive and the manual artifact may be applied
+-- to a store where the up never ran.
+--
+-- Operator note (house discipline, 033/036 precedent): this down is a
+-- MANUAL, DOCUMENTATION-ONLY artifact. NO down-runner exists in this
+-- repo — runMigration() records and replays only the .up files, so
+-- the runner can never execute this statement. The supported rollback
+-- path is IMAGE-ONLY: restore the pre-037 image; the old binary never
+-- SELECTs or UPDATEs member_shares_json (explicit column lists), so
+-- stored shares survive the rollback intact and a forward re-upgrade
+-- re-reads them. NEVER run DROP COLUMN as part of a rollback.
+--
+-- Operators who nevertheless run this .down manually and then re-apply
+-- the .up must run
+--   DELETE FROM schema_migrations WHERE version='037';
+-- between the two steps — without it the runner treats 037 as applied
+-- and silently skips the re-add, and every credential-group read fails
+-- on "no such column: member_shares_json".
+
+ALTER TABLE credential_groups DROP COLUMN IF EXISTS member_shares_json;
+--- end postgres down.sql ---
+
+--- sqlite/037_add_credential_group_member_shares.up.sql (verbatim) ---
+-- Migration 037: add the credential_groups.member_shares_json column
+-- (credential-group internal shares commission, 2026-12-13).
+--
+-- member_shares_json is the OPTIONAL INTERNAL SPLIT of a credential
+-- group: a JSON object mapping member credential id → integer share.
+--   NULL                          = legacy (w_i = W_ref per member,
+--                                   aggregate W_ref x N, byte-identical
+--                                   to the pre-037 behaviour)
+--   '{"cred-a":60,"cred-b":40}'   = shares mode (w_i = W_ref x S_i /
+--                                   sum(S), aggregate W_ref)
+-- A member share of 0 is a legal PARK (the member receives no
+-- traffic); all-zero is refused at the API and degrades to legacy at
+-- the read path with a WARN. The column is written only through the
+-- manager (canonical bytes — Go's map marshal sorts keys); a
+-- direct-SQL edit is healed by the <=60s reconcile with a WARN.
+--
+-- ADDITIVE ONLY: one nullable TEXT column, no default, no backfill —
+-- every existing row reads NULL and is therefore untouched. Never
+-- queried by predicate; read row-by-row via
+-- COALESCE(member_shares_json, '') in the credential-group SELECTs.
+--
+-- IMAGE-ONLY ROLLBACK: no down-runner exists in this repo, and the
+-- pre-037 binary never SELECTs or UPDATEs this column (explicit
+-- column lists), so rolling the image back requires NO schema
+-- reversal — NULL rows are byte-identical to the pre-037 shape.
+--
+-- Plain ADD COLUMN (the 021/036 form): SQLite's grammar has NO
+-- "IF NOT EXISTS" for ADD COLUMN. The DDL and the schema_migrations
+-- record are separate non-transactional ExecContext calls
+-- (migrate.go runMigration), so a kill in that window leaves the column
+-- present but 037 unrecorded; the next boot would fail on "duplicate
+-- column name". That residual window is DEV-ONLY (SQLite is the dev
+-- driver) and is the accepted trade for the dialect's grammar.
+
+ALTER TABLE credential_groups ADD COLUMN member_shares_json TEXT;
+--- end sqlite up.sql ---
+
+--- sqlite/037_add_credential_group_member_shares.down.sql (verbatim) ---
+-- Migration 037 (down, SQLite): DROP the
+-- credential_groups.member_shares_json column (credential-group
+-- internal shares commission, 2026-12-13). Plain DROP COLUMN (the
+-- 030/031/036 form) — NOT "DROP COLUMN IF EXISTS"; SQLite's grammar
+-- has no IF EXISTS. DROP COLUMN requires SQLite >= 3.35 (the bundled
+-- modernc.org/sqlite driver supports it; unverified on any required
+-- path — see the 033 down note).
+--
+-- Operator note (house discipline, 033/036 precedent): this down is a
+-- MANUAL, DOCUMENTATION-ONLY artifact. NO down-runner exists in this
+-- repo — runMigration() records and replays only the .up files, so
+-- the runner can never execute this statement. The supported rollback
+-- path is IMAGE-ONLY: restore the pre-037 image; the old binary never
+-- SELECTs or UPDATEs member_shares_json (explicit column lists), so
+-- stored shares survive the rollback intact and a forward re-upgrade
+-- re-reads them. NEVER run DROP COLUMN as part of a rollback.
+--
+-- Operators who nevertheless run this .down manually and then re-apply
+-- the .up must run
+--   DELETE FROM schema_migrations WHERE version='037';
+-- between the two steps — without it the runner treats 037 as applied
+-- and silently skips the re-add, and every credential-group read fails
+-- on "no such column: member_shares_json".
+
+ALTER TABLE credential_groups DROP COLUMN member_shares_json;
+--- end sqlite down.sql ---
+
+Command: grep -n '037' pkg/store/database/migrate.go
+124:	// slice, NOT a directory scanner; this append activates the 037
+127:	// this append the 037 files are silently inert and the column
+133:	// ORDER NOTE: 037 is a single additive ALTER on credential_groups
+137:	{"037", "037_add_credential_group_member_shares.up"},
+
+Command: grep -rn 'member_shares' --include='*.go' pkg/ | head -60   (54 hits, none cut)
+pkg/ui/server.go:108, :124, :150, :3444, :3674
+pkg/ui/phase1_backend_test.go: :44, :52, :54, :63, :64, :77, :78, :90, :98, :104, :111,
+  :118, :122, :128, :134, :136, :142, :162, :163, :178
+pkg/store/database/database_api_type_test.go: :104, :109, :110
+pkg/store/database/credential_group.go: :66, :97, :111, :116, :132, :181, :215, :217,
+  :359, :361, :417, :435, :437
+pkg/store/database/migrate.go: :125, :129, :137
+pkg/store/database/phase1_backend_test.go: :51, :55, :79, :83, :128, :132, :147, :173, :181
+pkg/models/credential_group.go: :27
+
+Column-site reading: SELECTs use COALESCE(member_shares_json, '') (credential_group.go:181/:215/:217);
+  INSERT :359/:361 and UPDATE :435/:437 use explicit column lists incl. member_shares_json
+  (consistent with the image-only rollback claim); malformed JSON degrades with ONE WARN
+  (credential_group.go:132); nil-preserve semantics on the PUT path (credential_group.go:417).
+  Registry tail assertion: database_api_type_test.go:109-110 pins
+  {"037", "037_add_credential_group_member_shares.up"} as the LAST registry entry.
+================================================================================
+
+================================================================================
+5. BROWSER / NODE / NPM PRECONDITIONS
+================================================================================
+
+Command: ls -la (three chrome paths)
+ls: cannot access '/home/nea/.cache/ms-playwright/chromium-1223/chrome-linux/chrome': No such file or directory
+-rwxr-xr-x 1 nea nea 276917464 Nov 18 04:46 /home/nea/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome
+-rwxr-xr-x 1 nea nea 309493064 Nov 22 04:15 /home/nea/.cache/puppeteer/chrome/linux-158.0.8127.88/chrome-linux64/chrome
+
+Command: /home/nea/.nvm/versions/node/v24.23.0/bin/node -v   → v24.23.0
+Command: node -v                                              → v24.23.0
+Command: npm -v                                               → 11.21.3
+Command: ls /home/nea/ensemble-src/frontend/node_modules/playwright-core/index.mjs
+→ present
+Command: ls mermaid-cli node_modules | head -30
+→ populated (30 entries shown: @antfu … @zenuml, ansi-regex … clsx)
+Command: ls -d WT/pkg/ui/frontend/node_modules WT/pkg/ui/frontend/node_modules/.bin/vitest
+/home/nea/Code/opensource-projects/llm-supervisor-proxy-wt-cred-group-weight/pkg/ui/frontend/node_modules
+/home/nea/Code/opensource-projects/llm-supervisor-proxy-wt-cred-group-weight/pkg/ui/frontend/node_modules/.bin/vitest
+Command: npm config get cache                                 → /home/nea/.npm
+Command: git -C WT diff --name-only 58fbbcba..HEAD -- pkg/ui/frontend/package.json pkg/ui/frontend/package-lock.json
+→ EMPTY  ⇒ node_modules (symlink) is REUSABLE by the baseline leg.
+
+| Check                                            | Result                     | Verdict |
+|--------------------------------------------------|----------------------------|---------|
+| puppeteer chrome linux-158.0.8127.88             | 309,493,064 B, executable  | PRESENT |
+| playwright chromium-1223 chrome-linux64          | 276,917,464 B, executable  | PRESENT |
+| playwright chromium-1223 chrome-linux (no 64)    | cannot access              | ABSENT  |
+| node (nvm absolute / PATH)                       | v24.23.0 / v24.23.0        | OK      |
+| npm                                              | 11.21.3                    | OK      |
+| playwright-core index.mjs (ensemble-src)         | present                    | PRESENT |
+| mermaid-cli node_modules                         | populated                  | PRESENT |
+| WT frontend node_modules + .bin/vitest           | both present               | PRESENT |
+| npm cache                                        | /home/nea/.npm             | OK      |
+| FE package.json / package-lock.json delta vs base| EMPTY                      | node_modules reusable ✓ |
+================================================================================
+
+================================================================================
+6. PG PRECONDITIONS
+================================================================================
+
+Command: echo "TEST_DATABASE_URL=${TEST_DATABASE_URL:+SET}"
+TEST_DATABASE_URL=                          → UNSET (no value printed)
+Command: which psql pg_isready createdb dropdb
+/usr/bin/psql
+/usr/bin/pg_isready
+/usr/bin/createdb
+/usr/bin/dropdb
+Command: pg_isready -h 127.0.0.1 -p 5432
+127.0.0.1:5432 - accepting connections
+Command: psql -w -h 127.0.0.1 -U nea -d postgres -tAc 'select version()'
+psql: error: connection to server at "127.0.0.1", port 5432 failed: fe_sendauth: no password supplied
+Command: ls -la ~/.pgpass
+ls: cannot access '/home/nea/.pgpass': No such file or directory
+
+| Check                    | Result                              | Verdict |
+|--------------------------|-------------------------------------|---------|
+| TEST_DATABASE_URL        | UNSET                               | —       |
+| psql/pg_isready/createdb/dropdb | all /usr/bin                  | PRESENT |
+| server 127.0.0.1:5432    | accepting connections               | UP      |
+| psql -w -U nea auth      | fe_sendauth: no password supplied   | AUTH FAILS |
+| ~/.pgpass                | absent                              | ABSENT  |
+
+VERDICT: server reachable but NO auth path is wired for the -U nea lane and no
+TEST_DATABASE_URL is exported. PG-conditional test legs need credentials supplied
+out-of-band before they can run (otherwise they will behave like the packs'
+documented "PG-conditional skips"). No credentials were probed or printed.
+================================================================================
+
+================================================================================
+7. HOST CAPACITY
+================================================================================
+Command: nproc      → 16
+Command: free -m | head -2
+               total        used        free      shared  buff/cache   available
+Mem:           11952        3165        1337          23        8049        8787
+Command: df -h /tmp /home | tail -2
+/dev/sda1       230G  219G   12G  95% /
+/dev/sda1       230G  219G   12G  95% /
+Command: uptime
+ 19:48:23 up 20 days,  0 user,  load average: 9.41, 5.02, 3.66
+
+| Check   | Value                                   | Verdict |
+|---------|-----------------------------------------|---------|
+| CPUs    | 16                                      | OK      |
+| RAM     | 11.6 GiB total, ~8.8 GiB available      | OK (watch -race legs) |
+| Disk /tmp+/home (same fs) | 230G, 12G free, 95% used | ⚠️ DISK PRESSURE — binding risk |
+| Load    | 9.41 / 5.02 / 3.66 (1/5/15m) on 16 cores| moderate; concurrent writers active |
+================================================================================
+
+================================================================================
+8. PACKS INTEGRITY (scoped to test/packs/*.sh vs .agents/tester/PACKS.md)
+================================================================================
+Command: ls WT/test/packs/*.sh | wc -l   → 14
+Scripts on disk (14): auth_unit_test, build_gate_test, gap_unit_test, gzipmw_unit_test,
+  loopdetection_unit_test, mcp_unit_test, misc_unit_test, models_unit_test,
+  modelscache_unit_test, proxy_unit_test, store_unit_test, testroot_unit_test,
+  toolrepair_unit_test, translator_unit_test
+
+Per-script mention count in PACKS.md (grep -c):
+auth_unit_test: 1 | build_gate_test: 2 | gap_unit_test: 1 | gzipmw_unit_test: 1 |
+loopdetection_unit_test: 1 | mcp_unit_test: 1 | misc_unit_test: 1 | models_unit_test: 1 |
+modelscache_unit_test: 0 | proxy_unit_test: 1 | store_unit_test: 1 | testroot_unit_test: 1 |
+toolrepair_unit_test: 1 | translator_unit_test: 1
+
+MISMATCHES:
+  Direction A (script on disk, absent from PACKS.md):
+    modelscache_unit_test.sh — 0 mentions in PACKS.md. (pkg/modelscache IS covered
+    inline by orphan_unit_test `go test ./pkg/memlimit/ ./pkg/modelscache/` and
+    race_modelscache_x10; the script itself is simply unregistered.)
+  Direction B (PACKS.md references a test/packs/*.sh that does not exist on disk):
+    NONE — all 13 pack-table rows that name test/packs/*.sh (proxy, store, models,
+    toolrepair, loopdetection, auth, mcp, misc, translator, gap, testroot, gzipmw,
+    build_gate) map to existing scripts (13 + modelscache = 14 on disk ✓).
+  Inline-by-design packs (NOT script mismatches): token_unit_test (inline
+    pkg/proxy/token), reasoning_content_dir, orphan_unit_test, regC_store_cache_lb,
+    race_modelscache_x10, gate_go_g2.
+  Historical drift: PACKS.md:71 says "all 15 test/packs/*.sh" (2026-10-06 era);
+    current on-disk count is 14.
+================================================================================
+
+================================================================================
+9. STATIC FE MARKER PROBE (for the browser leg)
+================================================================================
+Command: grep -rl 'credential-group-member-share-input\|credential-group-shares-mode-note\|credential-row-group-distribution' WT/pkg/ui/frontend/src
+→ 7 files:
+  src/components/config/CredentialGroupMemberPicker.tsx
+  src/components/config/CredentialGroupForm.tsx
+  src/components/config/MultiCredentialEditor.tsx
+  src/components/config/__tests__/CredentialGroupForm.test.tsx
+  src/components/config/__tests__/CredentialGroupMemberPicker.test.tsx
+  src/components/config/__tests__/MultiCredentialEditor.shares.test.tsx
+  src/components/config/__tests__/CredentialGroupsTab.test.tsx
+
+Command: git -C WT grep -l 'credential-group-member-share-input' HEAD -- pkg/ui/static
+→ EMPTY
+
+FINDING (not a failure): the COMMITTED static bundle is STALE vs FE source — the
+  new test-id markers are present in 7 FE source files but ABSENT from the
+  committed pkg/ui/static bundle. Browser legs must NOT rely on the committed
+  bundle for the new markers; a rebuild/re-embed step must precede any
+  bundle-level browser assertion.
+================================================================================
+
+================================================================================
+FINDINGS SUMMARY (numbered)
+================================================================================
+1.  HEAD verdict: bf43ce8 CONFIRMED at first probe (19:41 UTC; tree clean).
+    Mid-inventory the tip moved to e3dda16 (19:44:54 UTC, "Worker
+    <worker@ensemble.local>") — DOCS-ONLY (+386 lines: pr-body.md,
+    docs/credential-group-internal-shares.md). bf43ce8 is still an ancestor;
+    code content unchanged. Freeze holds for CODE; the tip has advanced.
+2.  NON-.AGENTS DIRT (flagged loudly per the commission): two UNTRACKED test
+    files appeared DURING the inventory — pkg/models/credflatten_test.go
+    (758 lines, 15 TestLFLAT_* funcs) and pkg/models/credential_group_shares_test.go
+    (242 lines, 5 TestLFLAT_Validator_* funcs). Neither is committed; neither
+    contains any of the 8 missing plan names. The tree is NOT clean at artifact
+    time; a concurrent writer is ACTIVE in this worktree. Re-verify tree state
+    before every evidence leg.
+3.  Change set 58fbbcba..HEAD: 35 files (19 prod / 12 test / 4 docs),
+    +4412/−249; 15 commits. NO pkg/providers/responses* in the delta (the
+    Responses adapter is already inside base 58fbbcba; plan §3 anchor documents
+    3a71ae3..d85b283 = the two responses files only). Feature delta is CLEAN of
+    unrelated code.
+4.  Existing tests: 82 Go test files / 815 '^func Test' across the 5 scoped dirs.
+    30 plan-named verdicts EXIST, incl. 7/7 TestValidateCredentialGroupShares_*,
+    the deep-copy twin pair (store/database + modelscache), and the 2 pre-existing
+    pins (TestCredentialGroups_RoundTrip, TestCredentialGroup_Rebuild_Unchanged_
+    SkipsFanOut).
+5.  MISSING pieces (absent from the whole tree, plan.md is their only occurrence):
+    TestTwoLayerDistribution (AC-02), TestModeFlipReversal,
+    TestShareChangePut_RebuildsSelectorWithoutRestart (AC-08a), TestGoldenLegacyStream
+    (AC-03a), TestExhaustivePickEquality, TestRngDrawCount, TestFractionalSafety
+    (AC-04), TestMixedVersion037 — 8 names. PLUS: TestCredentialGroupsSharesAPI_*
+    exists only under SINGULAR spelling (TestCredentialGroupSharesAPI_{Phase1,
+    LegacyShape, Rejections}) — plan/code naming mismatch to adjudicate. PLUS:
+    pkg/credentiallb/testdata/ does not exist → the AC-03a golden fixture
+    golden_legacy_stream_3a71ae3.txt cannot run. The in-flight TestLFLAT_* files
+    do NOT close any of these gaps (different names; no fixture).
+6.  Migration 037: 4 files (PG+SQLite, up+down) present; single additive ALTER on
+    credential_groups (PG: ADD COLUMN IF NOT EXISTS; SQLite: plain ADD COLUMN,
+    dialect grammar documented); down files are documentation-only with the
+    house image-only-rollback note; registry entry {"037", ...} appended at
+    migrate.go:137 (slice, not scanner) and pinned as registry TAIL by
+    database_api_type_test.go:109. 54 member_shares hit lines across 7 files;
+    SELECTs COALESCE the column, writes use explicit column lists (consistent
+    with image-only rollback).
+7.  Browser/node/npm: chrome + chromium-1223(chrome-linux64) binaries present;
+    node v24.23.0 (PATH-consistent), npm 11.21.3; playwright-core, mermaid deps,
+    WT node_modules and .bin/vitest all present; FE manifests UNTOUCHED by the
+    feature → node_modules symlink reusable by the baseline leg. chromium-1223
+    chrome-linux (no-64) path ABSENT (known legacy path, linux64 is the live one).
+8.  PG: server UP (accepting) but psql -w -U nea FAILS (no password supplied);
+    ~/.pgpass ABSENT; TEST_DATABASE_URL UNSET → PG-conditional legs need an
+    out-of-band credential decision before they can execute.
+9.  Host: 16 cores, ~8.8 GiB available RAM — fine; DISK 95% used (12G free on the
+    single fs hosting /tmp and /home) — the binding risk for fixture-heavy or
+    -race legs; load 9.41 with concurrent writers active.
+10. PACKS: 14 scripts on disk; 1 unregistered in PACKS.md (modelscache_unit_test.sh,
+    0 mentions; modelscache coverage exists via inline packs); 0 dangling
+    references; PACKS.md:71 "all 15" is historical drift vs current 14.
+11. Static bundle: committed pkg/ui/static is STALE vs FE source for all 3 new
+    test-id markers (git grep HEAD -- pkg/ui/static EMPTY) — expected pre-bundle;
+    rebuild before any bundle-level browser assertion.
+12. RAM guard: never fired this leg — zero retries. No bash call was refused.
+================================================================================
+--- end of ac-00-inventory.txt ---

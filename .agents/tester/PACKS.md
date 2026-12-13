@@ -131,7 +131,19 @@ NEW pack member: `pkg/proxy/race_minimax_fallback_e2e_test.go` (commit 578512f) 
 
 Boot smoke: `go build ./...` exit 0; boot <1s; `/healthz` 200; one request graceful JSON 502, no panic. (PORT requires `APPLY_ENV_OVERRIDES=1`; default port 4321.)
 
-## Updating PACKS.md
+## 2026-12-13 Gate Note — credential-group internal shares (Phase 3, `feature/credential-group-weight`)
+
+- **Baseline** (Phase 0, base `58fbbcba`, detached worktree `llm-supervisor-proxy-wt-base-58fbbcba`): 3/3 runs, red set = the two quarantined mcp redirect tests (duration-normalised stable set); tsc **18 errors / 9 files**; FE 60 files / 605 tests.
+- **HEAD census** (`4ea66db`/`39c16473`, 3 runs, serialised, ≤300 s pack each): run 2 and run 3 sole failures = the same quarantined pair, **NET-NEW = 0**; run 1 also hit the known TOCTOU flake (0/3 at baseline) and a pre-fix assertion (fixed at `58b223b`).
+- **`-race` (AC-10d)**: `pkg/credentiallb` 15 s 0 races; `pkg/modelscache` 65 s 0 races; `pkg/store/database` split into 3 name-scoped chunks (162/80/122 s) — aggregate **fails=0 races=0**.
+- **FE gate**: tsc delta **0/0**; vitest **61 files / 628 tests** green.
+- **Live/browser**: full live API matrix (`ac-live-live2.md`), real-PG 037 forward run, mixed-version rollback proof (`ac-07b.txt`), `BROWSER: PASS — 21/21` (13 screenshots).
+- **Registered pack alias**: `test/packs/modelscache_unit_test.sh` (was unregistered in this file; its scope equals the inline `orphan_unit_test` `go test ./pkg/memlimit/ ./pkg/modelscache/`). PACKS.md's "15 scripts" line is historical — 14 exist on disk as of this gate.
+- Re-runnable legs: `.agents/tester/scripts/phase3-*.sh` (baseline-go/fe, run-go-tests, suite-head, race, race-split, fe-gate, api-live, api-degrade-token, mixed, anti-vacuous-2, fix-baseline-stable).
+- Full record: `RESULTS/2026-12-13-cred-group-weight-gate.md`; lessons: `LESSONS/2026-12-13-cred-group-weight-gate-lessons.md`.
+
+---
+
 
 Update after each test run:
 - **Last Run**: timestamp
