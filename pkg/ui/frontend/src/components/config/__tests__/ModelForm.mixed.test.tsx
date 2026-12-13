@@ -24,6 +24,7 @@ vi.mock('../../../hooks/useApi', async (importOriginal) => {
     useProviders: vi.fn(() => ({ providers: mockProviders, loading: false, error: null })),
     getCredentials: vi.fn(async () => mockCredentials),
     getCredentialGroups: vi.fn(async () => mockGroups),
+    useModels: vi.fn(() => ({ models: [], loading: false })),
   };
 });
 
@@ -202,24 +203,27 @@ describe('ModelForm — mixed credential/group picker (T-G)', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
     );
-    const { container } = render(
-      <ModelForm mode="edit" initialData={initial} onSave={vi.fn()} onCancel={vi.fn()} onStatus={vi.fn()} />,
-    );
-    const testBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent && b.textContent.toLowerCase().includes('test'),
-    );
-    expect(testBtn).not.toBeNull();
-    // canTestConnection should be true (button not disabled)
-    expect((testBtn as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(testBtn as HTMLElement);
-    await waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalled();
-    });
-    const call = fetchSpy.mock.calls.find((c) => String(c[0]).includes('/fe/api/models/test'));
-    expect(call).toBeDefined();
-    const body = JSON.parse((call![1] as any).body);
-    expect(body.credential_id).toBe('group-oai');
-    fetchSpy.mockRestore();
+    try {
+      const { container } = render(
+        <ModelForm mode="edit" initialData={initial} onSave={vi.fn()} onCancel={vi.fn()} onStatus={vi.fn()} />,
+      );
+      const testBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent && b.textContent.toLowerCase().includes('test'),
+      );
+      expect(testBtn).not.toBeNull();
+      // canTestConnection should be true (button not disabled)
+      expect((testBtn as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(testBtn as HTMLElement);
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalled();
+      });
+      const call = fetchSpy.mock.calls.find((c) => String(c[0]).includes('/fe/api/models/test'));
+      expect(call).toBeDefined();
+      const body = JSON.parse((call![1] as any).body);
+      expect(body.credential_id).toBe('group-oai');
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('G4: canTestConnection true for a group primary', () => {

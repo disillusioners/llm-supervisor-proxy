@@ -9,11 +9,12 @@ interface FallbackChainEditorProps {
 }
 
 function acceptedModelIds(models: Model[]): string[] {
-  const kindIndex = buildKindIndex({ models });
-  const groupRows = models.filter((m) => m.kind === 'group');
+  const safeModels = Array.isArray(models) ? models : [];
+  const kindIndex = buildKindIndex({ models: safeModels });
+  const groupRows = safeModels.filter((m) => m.kind === 'group');
   const split = splitGroupsByLane(groupRows, kindIndex);
   const acceptedGroupIds = new Set([...split.chat, ...split.unknown].map((m) => m.id));
-  return models
+  return safeModels
     .filter((m) => {
       const kind = m.kind ?? '';
       if (kind === 'group') return acceptedGroupIds.has(m.id);
@@ -25,9 +26,10 @@ function acceptedModelIds(models: Model[]): string[] {
 export function FallbackChainEditor({ value, onChange, models }: FallbackChainEditorProps) {
   const [selected, setSelected] = useState<string>('');
 
-  const acceptedIds = acceptedModelIds(models);
-  const modelById = new Map(models.map((m) => [m.id, m]));
-  const isKnownRow = (id: string) => models.some((m) => m.id === id);
+  const safeModels = Array.isArray(models) ? models : [];
+  const acceptedIds = acceptedModelIds(safeModels);
+  const modelById = new Map(safeModels.map((m) => [m.id, m]));
+  const isKnownRow = (id: string) => safeModels.some((m) => m.id === id);
 
   const availableToAdd = acceptedIds.filter((id) => !value.includes(id));
 
@@ -119,7 +121,7 @@ export function FallbackChainEditor({ value, onChange, models }: FallbackChainEd
           </ul>
         )}
 
-        {models.length > 0 && (
+        {safeModels.length > 0 && (
         <div class="flex items-center gap-2">
           <select
             value={selected}
