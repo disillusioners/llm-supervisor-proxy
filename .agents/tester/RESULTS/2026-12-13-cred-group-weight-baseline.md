@@ -151,3 +151,8 @@ ok  	github.com/disillusioners/llm-supervisor-proxy/test/e2e_reasoning_content	8
 ok  	github.com/disillusioners/llm-supervisor-proxy/test/reasoning_content	0.021s
 ```
 
+## BASELINE TO DIFF AGAINST (stable `--- FAIL` lines across 3 completed runs)
+```
+```
+
+Known-quarantined families to map against QUARANTINE.md: TestEngine_GetOrSelect_TOCTOU_CoolingReverify; TestHandleTestMCPServerDirect_RedirectToLocalhostBlocked / _RedirectToPrivateIPBlocked (handlers_api_test.go:1864/:1904); TestStoreEngine_CloseLifecycle; TestStoreEngine_PeakHourParity; TestConcurrentIncrementModelUsage_Stress / TestConcurrentDifferentBuckets_Stress.
