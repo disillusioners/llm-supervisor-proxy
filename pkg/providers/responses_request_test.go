@@ -754,14 +754,14 @@ func TestResponsesRequest_ToolOutputEmptyTextPartOmitted(t *testing.T) {
 	}
 }
 
-// TestResponsesRequest_ToolOutputAllPartsEmpty_FallsBackToString (F2): when
+// TestResponsesRequest_ToolOutputAllPartsEmpty_EmitsEmptyString (F2): when
 // every part drops, output is the STRING form — an empty string is valid on
-// this wire. The len(mapped)==0 fallback was already reachable for other
+// this wire. The len(rendered)==0 fallback was already reachable for other
 // part shapes (an empty-URL image_url, or only unknown part types); what the
 // missing guard did was make it silently BYPASSED for this fixture — the
-// empty text part always appended, so len(mapped) was 1 and a malformed
+// empty text part always appended, so len(rendered) was 1 and a malformed
 // key-less part went out instead. The test pins the now-consistent fallback.
-func TestResponsesRequest_ToolOutputAllPartsEmpty_FallsBackToString(t *testing.T) {
+func TestResponsesRequest_ToolOutputAllPartsEmpty_EmitsEmptyString(t *testing.T) {
 	body := toolOutputBody(t, []ContentPart{
 		{Type: "text", Text: ""},
 		{Type: "image_url", ImageURL: &ImageURL{URL: ""}},

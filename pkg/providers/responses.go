@@ -485,11 +485,14 @@ func responsesMapAssistantContent(content any) (any, bool) {
 // <stringified content> and this upstream's validation union rejects the
 // spec-legal parts ARRAY at input/N/output, so the field is ALWAYS a Go
 // string here: a string stays a string, a parts array is flattened in order
-// (text parts join with "\n"; any surviving non-text part renders as its
+// (rendered parts join with "\n"; any surviving non-text part renders as its
 // single-line Responses-wire JSON), and anything else is carried as its JSON
 // text. A parts array that maps to no part at all becomes the empty string.
 // Unknown part types are dropped (pre-existing behaviour, preserved).
-func responsesMapToolOutput(content any) any {
+// The inline per-part JSON is a DELIBERATE OPAQUE CONTRACT: fixed key order
+// (type then image_url, NO detail) — the blob is an opaque string payload on
+// this wire, NOT re-parsed downstream; do not "fix" or reorder it.
+func responsesMapToolOutput(content any) string {
 	switch c := content.(type) {
 	case nil:
 		return ""
@@ -507,7 +510,8 @@ func responsesMapToolOutput(content any) any {
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
-			// An empty text part carries nothing: skip it.
+			// Skip empty text: keeping it would add an empty segment and a
+			// stray "\n" to the joined string.
 			if p.Text == "" {
 				continue
 			}
@@ -518,10 +522,8 @@ func responsesMapToolOutput(content any) any {
 				// the adapter would otherwise have put on the wire
 				// (input_image, URL only — no detail key, FR-R2 parity)
 				// as deterministic single-line JSON.
-				encoded, err := json.Marshal(responsesInputContent{Type: "input_image", ImageURL: p.ImageURL.URL})
-				if err != nil {
-					continue
-				}
+				// json.Marshal cannot fail here: every field is a string.
+				encoded, _ := json.Marshal(responsesInputContent{Type: "input_image", ImageURL: p.ImageURL.URL})
 				rendered = append(rendered, string(encoded))
 			}
 		}
