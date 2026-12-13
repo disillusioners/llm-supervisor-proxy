@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'preact/hooks';
-import { getCredentials, getCredentialGroups, useProviders } from '../../hooks/useApi';
+import { getCredentials, getCredentialGroups, useProviders, useModels } from '../../hooks/useApi';
 import { guardedFetch } from '../../utils/apiFetch';
 import type { Model, Credential, CredentialRef, CredentialGroup, ApiType } from '../../types';
 import { ApiTypeRadioGroup } from './ApiTypeRadioGroup';
 import { MultiCredentialEditor } from './MultiCredentialEditor';
+import { FallbackChainEditor } from './FallbackChainEditor';
 
 const MAX_CREDENTIALS = 16;
 
@@ -124,6 +125,7 @@ interface ModelFormProps {
 export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNavigateToCredentials }: ModelFormProps) {
   // Fetch providers from API (single source of truth)
   const { providers } = useProviders();
+  const { models } = useModels();
 
   // Get provider display name from API data
   const getProviderName = (providerType: string): string => {
@@ -134,7 +136,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
   const [formData, setFormData] = useState<{
     id: string;
     name: string;
-    fallback_chain: string;
+    fallback_chain: string[];
     truncate_params: string;
     credentials: CredentialRef[];
     internal_api_key: string;
@@ -151,7 +153,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
   }>({
     id: '',
     name: '',
-    fallback_chain: '',
+    fallback_chain: [],
     truncate_params: '',
     credentials: [],
     internal_api_key: '',
@@ -237,7 +239,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
       setFormData({
         id: initialData.id,
         name: initialData.name,
-        fallback_chain: (initialData.fallback_chain ?? []).join(', '),
+        fallback_chain: (initialData.fallback_chain ?? []).map((s) => s.trim()).filter(Boolean),
         truncate_params: truncateParams,
         credentials: hydCreds,
         internal_api_key: '',
@@ -257,7 +259,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
       setFormData({
         id: '',
         name: '',
-        fallback_chain: '',
+        fallback_chain: [],
         truncate_params: '',
         credentials: [],
         internal_api_key: '',
@@ -327,7 +329,6 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
       setPeakHourErrors([]);
       onStatus(null);
       
-      const fallback = formData.fallback_chain.split(',').map(s => s.trim()).filter(Boolean);
       const truncate = formData.truncate_params.split(',').map(s => s.trim()).filter(Boolean);
 
       // Validate peak hour fields when enabled
@@ -415,7 +416,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
       await onSave({
         id: formData.id,
         name: formData.name,
-        fallback_chain: fallback,
+        fallback_chain: formData.fallback_chain,
         truncate_params: truncate,
         // Every model is internal now (stamped unconditionally). The BE
         // also write-stamps internal=true server-side; this is explicit.
@@ -555,13 +556,11 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
         </div>
         
         <div>
-          <label class="block text-sm font-medium text-gray-300 mb-1">Fallback Chain (comma-separated IDs)</label>
-          <input
-            type="text"
+          <label class="block text-sm font-medium text-gray-300 mb-1">Fallback Chain</label>
+          <FallbackChainEditor
             value={formData.fallback_chain}
-            onInput={(e) => handleInputChange('fallback_chain', (e.target as HTMLInputElement).value)}
-            class="w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-shadow"
-            placeholder="e.g., gpt-3.5-turbo, claude-2"
+            onChange={(next) => setFormData((prev) => ({ ...prev, fallback_chain: next }))}
+            models={models}
           />
           <p class="text-xs text-gray-400 mt-1">Leave empty for no fallbacks.</p>
         </div>
