@@ -1,0 +1,25 @@
+-- Migration 037 (down, SQLite): DROP the
+-- credential_groups.member_shares_json column (credential-group
+-- internal shares commission, 2026-12-13). Plain DROP COLUMN (the
+-- 030/031/036 form) — NOT "DROP COLUMN IF EXISTS"; SQLite's grammar
+-- has no IF EXISTS. DROP COLUMN requires SQLite >= 3.35 (the bundled
+-- modernc.org/sqlite driver supports it; unverified on any required
+-- path — see the 033 down note).
+--
+-- Operator note (house discipline, 033/036 precedent): this down is a
+-- MANUAL, DOCUMENTATION-ONLY artifact. NO down-runner exists in this
+-- repo — runMigration() records and replays only the .up files, so
+-- the runner can never execute this statement. The supported rollback
+-- path is IMAGE-ONLY: restore the pre-037 image; the old binary never
+-- SELECTs or UPDATEs member_shares_json (explicit column lists), so
+-- stored shares survive the rollback intact and a forward re-upgrade
+-- re-reads them. NEVER run DROP COLUMN as part of a rollback.
+--
+-- Operators who nevertheless run this .down manually and then re-apply
+-- the .up must run
+--   DELETE FROM schema_migrations WHERE version='037';
+-- between the two steps — without it the runner treats 037 as applied
+-- and silently skips the re-add, and every credential-group read fails
+-- on "no such column: member_shares_json".
+
+ALTER TABLE credential_groups DROP COLUMN member_shares_json;

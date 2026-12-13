@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -11,13 +12,21 @@ const MaxCredentialGroupMembers = 16
 
 // CredentialGroupConfig is a named, same-provider bundle of existing
 // credentials. Management-only entity; flattened at model resolution.
+//
+// MemberShares is the OPTIONAL internal split (credential-group internal
+// shares, 2026-12-13). nil = legacy (w_i = W_ref per member, aggregate
+// W_ref × N, byte-identical to v213); non-nil empty = explicitly cleared;
+// populated = shares mode (w_i = W_ref × S_i / Σ, aggregate W_ref).
+// The pointer preserves the nil-vs-empty distinction at the API layer;
+// storage collapses both to SQL NULL.
 type CredentialGroupConfig struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Provider  string   `json:"provider"`
-	Members   []string `json:"members"`
-	CreatedAt string   `json:"created_at"`
-	UpdatedAt string   `json:"updated_at"`
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Provider     string          `json:"provider"`
+	Members      []string        `json:"members"`
+	MemberShares *map[string]int `json:"member_shares,omitempty"`
+	CreatedAt    string          `json:"created_at"`
+	UpdatedAt    string          `json:"updated_at"`
 }
 
 // Sentinels (all *ConfigError so errors.Is works).
@@ -29,6 +38,12 @@ var (
 	ErrCredentialGroupProviderMismatch = &ConfigError{"credential group member provider mismatch"}
 	ErrCredentialGroupMemberDuplicate  = &ConfigError{"duplicate credential group member"}
 	ErrCredentialGroupMemberEmpty      = &ConfigError{"credential group member id is empty"}
+	// ErrCredentialGroupSharesInvalid is the SIBLING sentinel of the
+	// member-share contract (NOT a member of the weight contract —
+	// the two stay distinct; the only bridge is the flatten seam).
+	// Every share validation error wraps it so the API layer maps the
+	// rejection to 400 via errors.Is (A-9).
+	ErrCredentialGroupSharesInvalid = &ConfigError{"credential group shares invalid"}
 )
 
 // ValidateCredentialGroup validates a group against the collection rules
@@ -164,6 +179,98 @@ func ValidateCredentialRefs(refs []CredentialRef, groups interface{}, creds inte
 	// R-4 expanded <= MaxCredentialRefs (16). Empty expanded (all empty groups) allowed.
 	if expanded > MaxCredentialRefs {
 		return fmt.Errorf("credentials expanded length %d exceeds max of %d", expanded, MaxCredentialRefs)
+	}
+	return nil
+}
+
+// MaxCredentialGroupShare is the ceiling for a single member share
+// (arch §2.2): 0 ≤ S_i ≤ 1e9 keeps Σ ≤ 16 × 1e9 finite and the minimum
+// effective ratio ~200 orders of magnitude above float64's smallest
+// subnormal.
+const MaxCredentialGroupShare = 1_000_000_000
+
+// ValidateCredentialGroupShares validates the OPTIONAL member-share map
+// (credential-group internal shares, arch §2.2). It is the SIBLING of
+// ValidateCredentialRefs — the two contracts stay distinct (§2.5); this
+// validator NEVER extends or reuses the weight gate.
+//
+//   - nil map      ⇒ OK (legacy — no shares configured)
+//   - empty map    ⇒ OK (explicitly cleared)
+//   - populated    ⇒ range 0..1e9, exact cover of the CURRENT members,
+//     Σ > 0 (0 is a legal parked member; all-zero is refused).
+//
+// Evaluation ORDER is fixed so multi-violation input yields a
+// DETERMINISTIC message:
+//
+//	(1) range/ceiling      — iterates the ORDERED g.Members slice
+//	(2) unknown member     — iterates the SORTED share-map KEYS (Go map
+//	                          iteration order is random; 2+ unknown keys
+//	                          would otherwise break determinism)
+//	(3) exact cover        — iterates the ORDERED g.Members slice
+//	(4) sum zero
+//
+// Every error wraps ErrCredentialGroupSharesInvalid with ": %w" so
+// errors.Is maps it to 400.
+func ValidateCredentialGroupShares(g CredentialGroupConfig) error {
+	if g.MemberShares == nil {
+		return nil // legacy — no shares configured
+	}
+	shares := *g.MemberShares
+	if len(shares) == 0 {
+		return nil // explicitly cleared
+	}
+
+	// (1) range/ceiling — over the ORDERED members. A member with NO
+	// configured key reads as 0, which is in range (a missing key is
+	// the cover check's business, not the range check's).
+	for _, member := range g.Members {
+		s, ok := shares[member]
+		if !ok {
+			continue
+		}
+		if s < 0 {
+			return fmt.Errorf("credential group share for member %q must be >= 0, got %d: %w", member, s, ErrCredentialGroupSharesInvalid)
+		}
+		if s > MaxCredentialGroupShare {
+			return fmt.Errorf("credential group share for member %q must be <= %d, got %d: %w", member, MaxCredentialGroupShare, s, ErrCredentialGroupSharesInvalid)
+		}
+	}
+
+	// (2) unknown member — over the SORTED share-map keys so the
+	// message is deterministic when several keys are unknown.
+	memberSet := make(map[string]bool, len(g.Members))
+	for _, member := range g.Members {
+		memberSet[member] = true
+	}
+	unknownKeys := make([]string, 0, len(shares))
+	for key := range shares {
+		if !memberSet[key] {
+			unknownKeys = append(unknownKeys, key)
+		}
+	}
+	sort.Strings(unknownKeys)
+	for _, key := range unknownKeys {
+		return fmt.Errorf("credential group shares reference unknown member %q: %w", key, ErrCredentialGroupSharesInvalid)
+	}
+
+	// (3) exact cover — every CURRENT member must have a configured
+	// share (all-or-nothing; a partial map would make "shares are set"
+	// ambiguous and the mode flip silent).
+	for _, member := range g.Members {
+		if _, ok := shares[member]; !ok {
+			return fmt.Errorf("credential group member %q is missing a share (shares must cover exactly the current members): %w", member, ErrCredentialGroupSharesInvalid)
+		}
+	}
+
+	// (4) sum zero — all-zero is refused AT THE API (never reaches a
+	// selector; the nil-selector black hole is unreachable from stored
+	// config). int64 accumulation: ≤ 16 members × 1e9 cannot overflow.
+	sum := int64(0)
+	for _, member := range g.Members {
+		sum += int64(shares[member])
+	}
+	if sum == 0 {
+		return fmt.Errorf("credential group shares sum to zero — at least one member must have a share > 0: %w", ErrCredentialGroupSharesInvalid)
 	}
 	return nil
 }

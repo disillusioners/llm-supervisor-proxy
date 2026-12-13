@@ -111,13 +111,25 @@ func rebuildSnapshotsLocked(modelsByID map[string]*models.ModelConfig) ([]models
 }
 
 // deepCopyCredentialGroupConfig clones a CredentialGroupConfig including
-// its Members slice.
+// its Members slice AND its MemberShares map. The shares map is a
+// REFERENCE type: a shallow struct copy would alias one map between two
+// cache owners — a data race on concurrent writes and a stale-cache
+// vector (mutating a handed-out map would corrupt the cache). Every
+// copy site goes through this deep copy (credential-group internal
+// shares, 2026-12-13).
 func deepCopyCredentialGroupConfig(g *models.CredentialGroupConfig) *models.CredentialGroupConfig {
 	if g == nil {
 		return nil
 	}
 	cp := *g
 	cp.Members = copyStrings(g.Members)
+	if g.MemberShares != nil {
+		shares := make(map[string]int, len(*g.MemberShares))
+		for k, v := range *g.MemberShares {
+			shares[k] = v
+		}
+		cp.MemberShares = &shares
+	}
 	return &cp
 }
 

@@ -104,31 +104,50 @@ type Credential struct {
 // keys — the member credentials keep their own (masked) surface.
 //
 // The JSON keys are FIXED by the frontend contract (lowercase
-// snake_case): id, name, provider, members, used_by. `used_by` is the
-// SERVER-side list of model ids referencing the group (A-10) — it is
-// carried on BOTH the list and the detail response so the frontend
-// never has to derive it from its own (possibly stale) model list.
+// snake_case): id, name, provider, members, used_by — plus the
+// OPTIONAL member_shares (credential-group internal shares,
+// 2026-12-13), which is emitted ONLY when non-empty (omitempty on a
+// plain map: nil and empty both omit the key, so legacy submissions
+// produce exactly the day-1 shape). `used_by` is the SERVER-side list
+// of model ids referencing the group (A-10) — it is carried on BOTH
+// the list and the detail response so the frontend never has to
+// derive it from its own (possibly stale) model list.
 //
 // The tags are explicit and mandatory: without them Go's encoder would
 // emit "ID"/"Members"/"UsedBy" and the frontend would read undefined
 // for every field.
 type CredentialGroup struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Provider string   `json:"provider"`
-	Members  []string `json:"members"`
-	UsedBy   []string `json:"used_by"`
+	ID           string         `json:"id"`
+	Name         string         `json:"name"`
+	Provider     string         `json:"provider"`
+	Members      []string       `json:"members"`
+	MemberShares map[string]int `json:"member_shares,omitempty"`
+	UsedBy       []string       `json:"used_by"`
 }
 
 // credentialGroupRequest is the POST/PUT payload of the credential
 // group endpoints. `id` is required on POST and IMMUTABLE on PUT (the
 // path id wins there). `members` is optional (an empty group is legal —
 // the create-then-populate flow, G-8).
+//
+// MemberShares is the OPTIONAL internal-split payload
+// (credential-group internal shares). The POINTER preserves the
+// three-case contract (arch §2.4):
+//
+//	nil       = omitted / null  — POST: create legacy; PUT: PRESERVE
+//	                            the stored shares (an old client must
+//	                            never erase operator shares)
+//	non-nil {}                  — explicitly CLEAR back to legacy
+//	non-nil populated           — shares mode (replace)
+//
+// The preserve itself runs IN-STORE inside the existing locked span
+// (UpdateCredentialGroup) — the handler never pre-reads or merges.
 type credentialGroupRequest struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Provider string   `json:"provider"`
-	Members  []string `json:"members"`
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Provider     string          `json:"provider"`
+	Members      []string        `json:"members"`
+	MemberShares *map[string]int `json:"member_shares,omitempty"`
 }
 
 //go:embed static/*
@@ -3367,6 +3386,7 @@ func credentialGroupStatus(err error) int {
 		errors.Is(err, models.ErrCredentialGroupProviderMismatch),
 		errors.Is(err, models.ErrCredentialGroupMemberDuplicate),
 		errors.Is(err, models.ErrCredentialGroupMemberEmpty),
+		errors.Is(err, models.ErrCredentialGroupSharesInvalid),
 		errors.Is(err, models.ErrCannotChangeCredentialID):
 		return http.StatusBadRequest
 	default:
@@ -3417,6 +3437,12 @@ func (s *Server) credentialGroupUsedByMap() map[string][]string {
 }
 
 // newCredentialGroupDTO projects a stored group onto the wire DTO.
+//
+// MemberShares is DEEP-COPIED into the DTO (a map is a reference
+// type — handing out the stored map would let a caller mutate cache
+// state) and omitted when empty: nil and empty both produce no
+// `member_shares` key, so a legacy group echoes exactly the day-1
+// shape {id,name,provider,members,used_by}.
 func newCredentialGroupDTO(g models.CredentialGroupConfig, usedBy []string) CredentialGroup {
 	members := g.Members
 	if members == nil {
@@ -3426,12 +3452,20 @@ func newCredentialGroupDTO(g models.CredentialGroupConfig, usedBy []string) Cred
 	if usage == nil {
 		usage = []string{}
 	}
+	var shares map[string]int
+	if g.MemberShares != nil && len(*g.MemberShares) > 0 {
+		shares = make(map[string]int, len(*g.MemberShares))
+		for k, v := range *g.MemberShares {
+			shares[k] = v
+		}
+	}
 	return CredentialGroup{
-		ID:       g.ID,
-		Name:     g.Name,
-		Provider: g.Provider,
-		Members:  members,
-		UsedBy:   usage,
+		ID:           g.ID,
+		Name:         g.Name,
+		Provider:     g.Provider,
+		Members:      members,
+		MemberShares: shares,
+		UsedBy:       usage,
 	}
 }
 
@@ -3444,6 +3478,10 @@ func newCredentialGroupDTO(g models.CredentialGroupConfig, usedBy []string) Cred
 //   - G-3 provider ∈ models.ValidProviderNames() — the store compares
 //     case-INSensitively (strings.EqualFold), so the mirror does too
 //   - G-4 len(members) <= models.MaxCredentialGroupMembers
+//   - SIBLING share contract (ValidateCredentialGroupShares) — a
+//     sibling, NEVER a reuse of the weight rules (§2.5: the two
+//     contracts stay distinct); nil requests pass and are merged
+//     in-store, populated maps must range-cover and sum > 0
 //
 // The member-level rules (existence, provider match, duplicates) are
 // sentinel-backed in the store and are mapped by credentialGroupStatus.
@@ -3466,6 +3504,13 @@ func validateCredentialGroupPayload(g models.CredentialGroupConfig) error {
 	}
 	if len(g.Members) > models.MaxCredentialGroupMembers {
 		return fmt.Errorf("credential group members exceed max of %d", models.MaxCredentialGroupMembers)
+	}
+	// SIBLING share check — its errors wrap
+	// models.ErrCredentialGroupSharesInvalid so the exact strings ride
+	// the 400 body verbatim (and credentialGroupStatus would map them
+	// too, belt-and-braces).
+	if err := models.ValidateCredentialGroupShares(g); err != nil {
+		return err
 	}
 	return nil
 }
@@ -3512,10 +3557,11 @@ func (s *Server) createCredentialGroup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	group := models.CredentialGroupConfig{
-		ID:       req.ID,
-		Name:     req.Name,
-		Provider: req.Provider,
-		Members:  req.Members,
+		ID:           req.ID,
+		Name:         req.Name,
+		Provider:     req.Provider,
+		Members:      req.Members,
+		MemberShares: req.MemberShares, // nil stays nil — NO pre-read; create has nothing to preserve
 	}
 	if err := validateCredentialGroupPayload(group); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -3533,10 +3579,19 @@ func (s *Server) createCredentialGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Echo the RE-READ stored row (plan C-5: create and update return
+	// identical canonical shapes) — never the request-built struct, so
+	// the response carries the DB's canonical timestamps and share map.
+	stored := s.modelsConfig.GetCredentialGroup(group.ID)
+	if stored == nil {
+		writeJSONError(w, http.StatusInternalServerError, "credential group not found after create")
+		return
+	}
+
 	usedBy := s.credentialGroupUsedByMap()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(newCredentialGroupDTO(group, usedBy[group.ID]))
+	json.NewEncoder(w).Encode(newCredentialGroupDTO(*stored, usedBy[stored.ID]))
 }
 
 // handleCredentialGroupDetail handles GET, PUT and DELETE
@@ -3596,10 +3651,11 @@ func (s *Server) updateCredentialGroup(w http.ResponseWriter, r *http.Request, i
 	}
 
 	group := models.CredentialGroupConfig{
-		ID:       id,
-		Name:     req.Name,
-		Provider: req.Provider,
-		Members:  req.Members,
+		ID:           id,
+		Name:         req.Name,
+		Provider:     req.Provider,
+		Members:      req.Members,
+		MemberShares: req.MemberShares, // nil stays nil — NO handler-side merge/pre-read; the preserve lives IN-STORE (UpdateCredentialGroup, inside the locked span)
 	}
 	if err := validateCredentialGroupPayload(group); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -3617,9 +3673,18 @@ func (s *Server) updateCredentialGroup(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 
+	// Echo the RE-READ stored row (arch §2.4 step 5) — never the
+	// request struct, so an omitted/null member_shares echoes the
+	// PRESERVED stored values, and a cleared one echoes nothing.
+	stored := s.modelsConfig.GetCredentialGroup(id)
+	if stored == nil {
+		writeJSONError(w, http.StatusInternalServerError, "credential group not found after update")
+		return
+	}
+
 	usedBy := s.credentialGroupUsedByMap()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(newCredentialGroupDTO(group, usedBy[group.ID]))
+	json.NewEncoder(w).Encode(newCredentialGroupDTO(*stored, usedBy[stored.ID]))
 }
 
 // deleteCredentialGroup answers DELETE /fe/api/credential-groups/{id}.

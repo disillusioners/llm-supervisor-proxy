@@ -61,15 +61,18 @@ const credentialGroupRebuildTimeout = 5 * time.Second
 // ---------------------------------------------------------------------------
 
 // credentialGroupRow is the DB row shape of the credential_groups table
-// (migration 033). members_json holds a JSON array of credential IDs —
-// the same JSON-on-row posture as models.credentials_json.
+// (migration 033 + additive 037). members_json holds a JSON array of
+// credential IDs; member_shares_json holds the OPTIONAL internal-share
+// map (credential-group internal shares, 2026-12-13) — NULL = legacy.
+// The same JSON-on-row posture as models.credentials_json.
 type credentialGroupRow struct {
-	ID          string
-	Name        string
-	Provider    string
-	MembersJSON string
-	CreatedAt   string
-	UpdatedAt   string
+	ID               string
+	Name             string
+	Provider         string
+	MembersJSON      string
+	MemberSharesJSON string
+	CreatedAt        string
+	UpdatedAt        string
 }
 
 // parseCredentialGroupMembersJSON parses the members_json column into an
@@ -90,6 +93,50 @@ func parseCredentialGroupMembersJSON(raw string) []string {
 	return members
 }
 
+// parseCredentialGroupMemberSharesJSON parses the member_shares_json
+// column (037) into the share map. Unlike members_json, a malformed
+// value is an ERROR — the caller (the store read path) degrades to
+// legacy (nil) with ONE visible WARN, because a silent parse-to-nil
+// would silently revert an operator's shares to legacy weighting.
+//
+// Unparseable / non-object / non-int input yields (nil, err). An empty
+// raw string (the COALESCE'd NULL) yields (nil, nil) — legacy.
+func parseCredentialGroupMemberSharesJSON(raw string) (map[string]int, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var shares map[string]int
+	if err := json.Unmarshal([]byte(raw), &shares); err != nil {
+		return nil, err
+	}
+	if shares == nil {
+		// JSON null (or an array decoded into a map in some drivers)
+		// — the column must be a JSON OBJECT.
+		return nil, fmt.Errorf("member_shares_json is not a JSON object")
+	}
+	return shares, nil
+}
+
+// credentialGroupMemberSharesFromRow is the STORE READ PATH's share
+// seam: parse + the ONE-WARN-per-malformed-group-per-read degrade.
+// Parse runs ONLY on store reads (admin CRUD + the 60s reconcile) —
+// never per request — so the WARN rate is bounded by read frequency.
+//
+// Availability first: a malformed map degrades to MemberShares = nil
+// (legacy weighting) with a visible WARN; it never silently reverts
+// and never drops the group.
+func credentialGroupMemberSharesFromRow(groupID, raw string) *map[string]int {
+	shares, err := parseCredentialGroupMemberSharesJSON(raw)
+	if err != nil {
+		log.Printf("[WARN] [credential-groups] group '%s': member_shares_json malformed (%v) — degrading to legacy", groupID, err)
+		return nil
+	}
+	if shares == nil {
+		return nil
+	}
+	return &shares
+}
+
 // marshalCredentialGroupMembersJSON serializes the member list. nil /
 // empty yields '[]' (never NULL — the column's NOT NULL DEFAULT '[]'
 // invariant); a marshal failure falls back to '[]'.
@@ -104,6 +151,37 @@ func marshalCredentialGroupMembersJSON(members []string) string {
 	return string(b)
 }
 
+// memberSharesJSONValue renders the domain share pointer as a SQL
+// bind value. nil or EMPTY → SQL NULL (NULL ≡ legacy; an empty map is
+// never stored — the nil-vs-empty distinction is an API-layer
+// contract only). Otherwise json.Marshal — Go sorts map keys, so the
+// stored bytes are CANONICAL (byte-comparable snapshots). A marshal
+// failure degrades to NULL rather than failing the write.
+func memberSharesJSONValue(shares *map[string]int) any {
+	if shares == nil || len(*shares) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(*shares)
+	if err != nil {
+		return nil
+	}
+	return string(b)
+}
+
+// copyMemberShares deep-copies a domain share pointer (nil stays nil).
+// A shared map between two cache owners is a data race and a stale
+// cache — EVERY copy site goes through this shape.
+func copyMemberShares(src *map[string]int) *map[string]int {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]int, len(*src))
+	for k, v := range *src {
+		dst[k] = v
+	}
+	return &dst
+}
+
 // ---------------------------------------------------------------------------
 // Reads
 // ---------------------------------------------------------------------------
@@ -112,7 +190,7 @@ func marshalCredentialGroupMembersJSON(members []string) string {
 // dialect-neutral (no placeholders in the projection) — the credential
 // CRUD's inline-SQL house style.
 func (m *ModelsManager) scanCredentialGroups(ctx context.Context) ([]models.CredentialGroupConfig, error) {
-	query := `SELECT id, name, provider, members_json, created_at, updated_at FROM credential_groups ORDER BY id`
+	query := `SELECT id, name, provider, members_json, COALESCE(member_shares_json, '') AS member_shares_json, created_at, updated_at FROM credential_groups ORDER BY id`
 	rows, err := m.store.DB.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
@@ -122,16 +200,17 @@ func (m *ModelsManager) scanCredentialGroups(ctx context.Context) ([]models.Cred
 	result := make([]models.CredentialGroupConfig, 0)
 	for rows.Next() {
 		var r credentialGroupRow
-		if err := rows.Scan(&r.ID, &r.Name, &r.Provider, &r.MembersJSON, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Provider, &r.MembersJSON, &r.MemberSharesJSON, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan error: %w", err)
 		}
 		result = append(result, models.CredentialGroupConfig{
-			ID:        r.ID,
-			Name:      r.Name,
-			Provider:  r.Provider,
-			Members:   parseCredentialGroupMembersJSON(r.MembersJSON),
-			CreatedAt: r.CreatedAt,
-			UpdatedAt: r.UpdatedAt,
+			ID:           r.ID,
+			Name:         r.Name,
+			Provider:     r.Provider,
+			Members:      parseCredentialGroupMembersJSON(r.MembersJSON),
+			MemberShares: credentialGroupMemberSharesFromRow(r.ID, r.MemberSharesJSON),
+			CreatedAt:    r.CreatedAt,
+			UpdatedAt:    r.UpdatedAt,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -145,24 +224,25 @@ func (m *ModelsManager) scanCredentialGroups(ctx context.Context) ([]models.Cred
 // m.mu.RLock() would self-deadlock (Go's RWMutex is non-reentrant).
 // A missing row surfaces as models.ErrCredentialGroupNotFound.
 func (m *ModelsManager) getCredentialGroupRow(ctx context.Context, id string) (*models.CredentialGroupConfig, error) {
-	query := `SELECT id, name, provider, members_json, created_at, updated_at FROM credential_groups WHERE id = ?`
+	query := `SELECT id, name, provider, members_json, COALESCE(member_shares_json, '') AS member_shares_json, created_at, updated_at FROM credential_groups WHERE id = ?`
 	if m.store.Dialect == PostgreSQL {
-		query = `SELECT id, name, provider, members_json, created_at, updated_at FROM credential_groups WHERE id = $1`
+		query = `SELECT id, name, provider, members_json, COALESCE(member_shares_json, '') AS member_shares_json, created_at, updated_at FROM credential_groups WHERE id = $1`
 	}
 	var r credentialGroupRow
-	if err := m.store.DB.QueryRowContext(ctx, query, id).Scan(&r.ID, &r.Name, &r.Provider, &r.MembersJSON, &r.CreatedAt, &r.UpdatedAt); err != nil {
+	if err := m.store.DB.QueryRowContext(ctx, query, id).Scan(&r.ID, &r.Name, &r.Provider, &r.MembersJSON, &r.MemberSharesJSON, &r.CreatedAt, &r.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, models.ErrCredentialGroupNotFound
 		}
 		return nil, err
 	}
 	return &models.CredentialGroupConfig{
-		ID:        r.ID,
-		Name:      r.Name,
-		Provider:  r.Provider,
-		Members:   parseCredentialGroupMembersJSON(r.MembersJSON),
-		CreatedAt: r.CreatedAt,
-		UpdatedAt: r.UpdatedAt,
+		ID:           r.ID,
+		Name:         r.Name,
+		Provider:     r.Provider,
+		Members:      parseCredentialGroupMembersJSON(r.MembersJSON),
+		MemberShares: credentialGroupMemberSharesFromRow(r.ID, r.MemberSharesJSON),
+		CreatedAt:    r.CreatedAt,
+		UpdatedAt:    r.UpdatedAt,
 	}, nil
 }
 
@@ -247,6 +327,11 @@ func (m *ModelsManager) AddCredentialGroup(g models.CredentialGroupConfig) error
 	if err := models.ValidateCredentialGroup(g, members); err != nil {
 		return err
 	}
+	// S3 symmetry: create validates the SHARE contract too (there is
+	// nothing to preserve — nil = legacy, non-nil authoritative).
+	if err := models.ValidateCredentialGroupShares(g); err != nil {
+		return err
+	}
 
 	// Duplicate id: the PK would reject the INSERT anyway, but an
 	// explicit message beats a driver-specific constraint error.
@@ -259,11 +344,11 @@ func (m *ModelsManager) AddCredentialGroup(g models.CredentialGroupConfig) error
 
 	var query string
 	if m.store.Dialect == PostgreSQL {
-		query = `INSERT INTO credential_groups (id, name, provider, members_json, created_at, updated_at) VALUES ($1, $2, $3, $4, NOW(), NOW())`
+		query = `INSERT INTO credential_groups (id, name, provider, members_json, member_shares_json, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`
 	} else {
-		query = `INSERT INTO credential_groups (id, name, provider, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))`
+		query = `INSERT INTO credential_groups (id, name, provider, members_json, member_shares_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))`
 	}
-	if _, err := m.store.DB.ExecContext(context.Background(), query, g.ID, g.Name, g.Provider, marshalCredentialGroupMembersJSON(g.Members)); err != nil {
+	if _, err := m.store.DB.ExecContext(context.Background(), query, g.ID, g.Name, g.Provider, marshalCredentialGroupMembersJSON(g.Members), memberSharesJSONValue(g.MemberShares)); err != nil {
 		return err
 	}
 
@@ -283,6 +368,18 @@ func (m *ModelsManager) AddCredentialGroup(g models.CredentialGroupConfig) error
 // The ID is IMMUTABLE (the ErrCannotChangeCredentialID precedent). The
 // update fans out to every referencing model — a membership edit is
 // exactly the case where selection would otherwise run stale.
+//
+// SHARE PRESERVE (in-store read-modify-write, atomic): a nil
+// MemberShares on the incoming config PRESERVES the stored shares;
+// a non-nil map is authoritative (empty = clear). The preserve runs
+// INSIDE the existing m.mu-locked span — the existence read below
+// (which the old code discarded into `_`) is captured and merged
+// BEFORE validation, so there is ZERO added lock span and no
+// read-outside-lock TOCTOU window (plan C-6/S3). The merged struct is
+// what gets validated: an old-client rename that omits shares is
+// validated against the PRESERVED map, so a shares-group whose
+// membership no longer matches its stored map is refused with the
+// exact-cover 400 (fail-closed by design).
 func (m *ModelsManager) UpdateCredentialGroup(id string, g models.CredentialGroupConfig) error {
 	if g.ID != id {
 		return models.ErrCannotChangeCredentialID
@@ -292,23 +389,36 @@ func (m *ModelsManager) UpdateCredentialGroup(id string, g models.CredentialGrou
 	defer m.mu.Unlock()
 
 	// Existence first: a missing group is a 404-mapped error, not an
-	// UPDATE that silently affects zero rows.
-	if _, err := m.getCredentialGroupRow(context.Background(), id); err != nil {
+	// UPDATE that silently affects zero rows. The row is CAPTURED (no
+	// longer discarded) — its stored shares feed the nil-preserve
+	// merge below.
+	existing, err := m.getCredentialGroupRow(context.Background(), id)
+	if err != nil {
 		return err
+	}
+
+	// NIL-PRESERVE: an omitted/null member_shares (the old-client /
+	// mixed-version shape) never erases operator shares. Deep-copied
+	// so the merged config never aliases the freshly-read DTO's map.
+	if g.MemberShares == nil && existing.MemberShares != nil {
+		g.MemberShares = copyMemberShares(existing.MemberShares)
 	}
 
 	members := m.credentialConfigSnapshotForIDs(g.Members)
 	if err := models.ValidateCredentialGroup(g, members); err != nil {
 		return err
 	}
+	if err := models.ValidateCredentialGroupShares(g); err != nil {
+		return err
+	}
 
 	var query string
 	if m.store.Dialect == PostgreSQL {
-		query = `UPDATE credential_groups SET name = $1, provider = $2, members_json = $3, updated_at = NOW() WHERE id = $4`
+		query = `UPDATE credential_groups SET name = $1, provider = $2, members_json = $3, member_shares_json = $4, updated_at = NOW() WHERE id = $5`
 	} else {
-		query = `UPDATE credential_groups SET name = ?, provider = ?, members_json = ?, updated_at = datetime('now') WHERE id = ?`
+		query = `UPDATE credential_groups SET name = ?, provider = ?, members_json = ?, member_shares_json = ?, updated_at = datetime('now') WHERE id = ?`
 	}
-	result, err := m.store.DB.ExecContext(context.Background(), query, g.Name, g.Provider, marshalCredentialGroupMembersJSON(g.Members), id)
+	result, err := m.store.DB.ExecContext(context.Background(), query, g.Name, g.Provider, marshalCredentialGroupMembersJSON(g.Members), memberSharesJSONValue(g.MemberShares), id)
 	if err != nil {
 		return err
 	}
@@ -586,65 +696,27 @@ func (m *ModelsManager) FlattenCredentialRefs(model *models.ModelConfig) []model
 
 // flattenCredentialRefsLocked is the internal walker. The caller MUST
 // hold m.groupsMu (read lock) for the whole walk.
+//
+// DELEGATE (credential-group internal shares, 2026-12-13): the walk
+// itself lives in models.FlattenModelCredentials — the ONE shared
+// implementation both flatten twins use. This closure injects the
+// store's resolution sources (the in-memory group map + the
+// member-provider snapshot) and keeps the locking posture unchanged:
+// the walk never takes m.mu (the closures read only the group maps
+// already guarded by the caller's groupsMu.RLock).
 func (m *ModelsManager) flattenCredentialRefsLocked(model *models.ModelConfig) []models.CredentialRef {
-	if model == nil || len(model.Credentials) == 0 {
-		return nil
-	}
-
-	out := make([]models.CredentialRef, 0, len(model.Credentials))
-	seen := make(map[string]bool, len(model.Credentials))
-	appendRef := func(ref models.CredentialRef) {
-		if ref.CredentialID == "" {
-			return
-		}
-		if seen[ref.CredentialID] {
-			return // dedup keep-first: the first occurrence wins
-		}
-		seen[ref.CredentialID] = true
-		out = append(out, ref)
-	}
-
-	for _, ref := range model.Credentials {
-		if !ref.IsGroupRef() {
-			appendRef(ref) // direct ref — verbatim
-			continue
-		}
-
-		group, ok := m.groups[ref.GroupID]
-		if !ok {
-			log.Printf("[WARN] [credential-groups] model %s references credential group '%s' which does not exist — the group contributes no credentials (fail closed)", model.ID, ref.GroupID)
-			continue
-		}
-		if len(group.Members) == 0 {
-			// An empty group is ALLOWED (G-8: create-then-populate) and
-			// contributes nothing. If this leaves the model with zero
-			// refs the resolver degrades to the legacy 502 path — the
-			// WARN is what makes that observable.
-			log.Printf("[WARN] [credential-groups] credential group '%s' (model %s) has no members — it contributes no credentials", group.ID, model.ID)
-			continue
-		}
-
-		for _, memberID := range group.Members {
-			provider, known := m.groupMemberProviders[memberID]
-			if !known {
-				log.Printf("[WARN] [credential-groups] member '%s' of credential group '%s' has no known provider — skipped (fail closed)", memberID, group.ID)
-				continue
+	return models.FlattenModelCredentials(model,
+		func(groupID string) (*models.CredentialGroupConfig, bool) {
+			g, ok := m.groups[groupID]
+			if !ok {
+				return nil, false
 			}
-			if !strings.EqualFold(provider, group.Provider) {
-				log.Printf("[WARN] [credential-groups] member '%s' of credential group '%s' has provider %q which differs from the group provider %q — skipped (fail closed)", memberID, group.ID, provider, group.Provider)
-				continue
-			}
-			// Weight is inherited from the group ref (locked); Position
-			// is the group ref's Position (cosmetic — the selector uses
-			// Weight, the UI re-stamps Position).
-			appendRef(models.CredentialRef{CredentialID: memberID, Weight: ref.Weight, Position: ref.Position})
-		}
-	}
-
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+			return &g, true
+		},
+		func(credentialID string) (provider string, known bool) {
+			provider, known = m.groupMemberProviders[credentialID]
+			return provider, known
+		})
 }
 
 // ---------------------------------------------------------------------------
@@ -872,12 +944,19 @@ func (m *ModelsManager) credentialGroupSnapshotChanged(byID map[string]models.Cr
 // the member-provider snapshot are IDENTICAL to the freshly-read ones.
 //
 // BOTH maps are compared: the group rows (id / name / provider / members
-// / created_at / updated_at) AND the member→provider snapshot. The
-// member-provider half is load-bearing: the A-8 fail-closed expand reads
-// it, so a direct-SQL credential-PROVIDER edit that leaves the group
-// rows untouched must still be observed (a group-rows-only comparison
-// would mask it and the divergent member would keep expanding with its
-// stale provider).
+// / created_at / updated_at / MEMBER SHARES) AND the member→provider
+// snapshot. The member-provider half is load-bearing: the A-8 fail-closed
+// expand reads it, so a direct-SQL credential-PROVIDER edit that leaves
+// the group rows untouched must still be observed (a group-rows-only
+// comparison would mask it and the divergent member would keep expanding
+// with its stale provider).
+//
+// The MEMBER-SHARES half is equally load-bearing (credential-group
+// internal shares, 2026-12-13): without it a direct-SQL share edit would
+// change nothing here, the reconcile would early-return, and the operator's
+// shares would be silently reverted within 60 s. nil and EMPTY compare
+// EQUAL (both legacy) — storage collapses empty maps to SQL NULL, so the
+// normalisation prevents a NULL-vs-{} rewrite loop.
 func credentialGroupSnapshotsEqual(cachedGroups map[string]models.CredentialGroupConfig, cachedProviders map[string]string, newGroups map[string]models.CredentialGroupConfig, newProviders map[string]string) bool {
 	if len(cachedGroups) != len(newGroups) {
 		return false
@@ -889,7 +968,8 @@ func credentialGroupSnapshotsEqual(cachedGroups map[string]models.CredentialGrou
 		}
 		if cg.ID != ng.ID || cg.Name != ng.Name || cg.Provider != ng.Provider ||
 			cg.CreatedAt != ng.CreatedAt || cg.UpdatedAt != ng.UpdatedAt ||
-			!slices.Equal(cg.Members, ng.Members) {
+			!slices.Equal(cg.Members, ng.Members) ||
+			!credentialGroupSharesEqual(cg.MemberShares, ng.MemberShares) {
 			return false
 		}
 	}
@@ -899,6 +979,33 @@ func credentialGroupSnapshotsEqual(cachedGroups map[string]models.CredentialGrou
 	for id, np := range newProviders {
 		cp, ok := cachedProviders[id]
 		if !ok || cp != np {
+			return false
+		}
+	}
+	return true
+}
+
+// credentialGroupSharesEqual compares two OPTIONAL share maps with the
+// nil ≡ empty normalisation (both are the legacy state). A populated
+// map must match key-for-key, value-for-value (map iteration order is
+// random, so the comparison is content-based, never order-based).
+func credentialGroupSharesEqual(a, b *map[string]int) bool {
+	aLen, bLen := 0, 0
+	if a != nil {
+		aLen = len(*a)
+	}
+	if b != nil {
+		bLen = len(*b)
+	}
+	if aLen != bLen {
+		return false
+	}
+	if aLen == 0 {
+		return true
+	}
+	for k, v := range *a {
+		bv, ok := (*b)[k]
+		if !ok || bv != v {
 			return false
 		}
 	}

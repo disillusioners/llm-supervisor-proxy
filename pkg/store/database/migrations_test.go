@@ -139,7 +139,9 @@ func TestMigration028_Backfill(t *testing.T) {
 	// migration is appended — appending 034 made it run 032 against a
 	// schema with no credentials_json (028 skipped) and fail. 032 and 033
 	// are excluded because their fixtures are irrelevant here and 032
-	// depends on 028's column.
+	// depends on 028's column. 037 is excluded for the same class of
+	// reason: it ALTERs credential_groups, a table created by the
+	// excluded 033 (credential-group internal shares, 2026-12-13).
 	if err := store.ensureMigrationsTable(ctx); err != nil {
 		t.Fatalf("ensureMigrationsTable: %v", err)
 	}
@@ -147,7 +149,8 @@ func TestMigration028_Backfill(t *testing.T) {
 		// Skip 028 — we want a pre-028 schema. Skip the post-031 data
 		// migrations (032 needs 028's column; 033/034 are unrelated).
 		if migrations[i].version == "028" || migrations[i].version == "032" ||
-			migrations[i].version == "033" || migrations[i].version == "034" {
+			migrations[i].version == "033" || migrations[i].version == "034" ||
+			migrations[i].version == "037" {
 			continue
 		}
 		if err := store.runMigration(ctx, migrations[i]); err != nil {
@@ -258,7 +261,8 @@ func TestMigration028_EscapeSafeBackfill(t *testing.T) {
 	}
 	for i := 0; i < len(migrations); i++ {
 		if migrations[i].version == "028" || migrations[i].version == "032" ||
-			migrations[i].version == "033" || migrations[i].version == "034" {
+			migrations[i].version == "033" || migrations[i].version == "034" ||
+			migrations[i].version == "037" {
 			continue
 		}
 		if err := store.runMigration(ctx, migrations[i]); err != nil {
@@ -530,7 +534,8 @@ func TestMigration028_FileLevelTransactionSQLite_Rollback(t *testing.T) {
 	}
 	for i := 0; i < len(migrations); i++ {
 		if migrations[i].version == "028" || migrations[i].version == "032" ||
-			migrations[i].version == "033" || migrations[i].version == "034" {
+			migrations[i].version == "033" || migrations[i].version == "034" ||
+			migrations[i].version == "037" {
 			continue
 		}
 		if err := store.runMigration(ctx, migrations[i]); err != nil {

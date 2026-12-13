@@ -443,11 +443,21 @@ func validateDecisionRules(m *ModelConfig, internalProvider string) error {
 //   - Position: 0-based deterministic ordering. Used to break weight ties
 //     (lower position wins) and to define the "primary" credential
 //     (Credentials[0]).
+//
+// EffectiveWeight is the SHARES-ARITHMETIC overlay: W_ref × S_i / Σ for
+// members of a credential group that carries internal member shares
+// (credential-group internal shares, 2026-12-13). It is set ONLY by the
+// flatten helper (models.FlattenModelCredentials) and ONLY for
+// shares-configured groups; every legacy ref carries the zero value and
+// the selector's int prefix path runs unchanged. It is never
+// serialised (json:"-") — no float ever touches a wire.
 type CredentialRef struct {
 	CredentialID string `json:"credential_id"`
 	GroupID      string `json:"group_id,omitempty"`
 	Weight       int    `json:"weight"`
 	Position     int    `json:"position"`
+
+	EffectiveWeight float64 `json:"-"`
 }
 
 // IsGroupRef reports whether r references a credential group rather

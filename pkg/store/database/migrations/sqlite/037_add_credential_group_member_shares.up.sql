@@ -1,0 +1,35 @@
+-- Migration 037: add the credential_groups.member_shares_json column
+-- (credential-group internal shares commission, 2026-12-13).
+--
+-- member_shares_json is the OPTIONAL INTERNAL SPLIT of a credential
+-- group: a JSON object mapping member credential id → integer share.
+--   NULL                          = legacy (w_i = W_ref per member,
+--                                   aggregate W_ref x N, byte-identical
+--                                   to the pre-037 behaviour)
+--   '{"cred-a":60,"cred-b":40}'   = shares mode (w_i = W_ref x S_i /
+--                                   sum(S), aggregate W_ref)
+-- A member share of 0 is a legal PARK (the member receives no
+-- traffic); all-zero is refused at the API and degrades to legacy at
+-- the read path with a WARN. The column is written only through the
+-- manager (canonical bytes — Go's map marshal sorts keys); a
+-- direct-SQL edit is healed by the <=60s reconcile with a WARN.
+--
+-- ADDITIVE ONLY: one nullable TEXT column, no default, no backfill —
+-- every existing row reads NULL and is therefore untouched. Never
+-- queried by predicate; read row-by-row via
+-- COALESCE(member_shares_json, '') in the credential-group SELECTs.
+--
+-- IMAGE-ONLY ROLLBACK: no down-runner exists in this repo, and the
+-- pre-037 binary never SELECTs or UPDATEs this column (explicit
+-- column lists), so rolling the image back requires NO schema
+-- reversal — NULL rows are byte-identical to the pre-037 shape.
+--
+-- Plain ADD COLUMN (the 021/036 form): SQLite's grammar has NO
+-- "IF NOT EXISTS" for ADD COLUMN. The DDL and the schema_migrations
+-- record are separate non-transactional ExecContext calls
+-- (migrate.go runMigration), so a kill in that window leaves the column
+-- present but 037 unrecorded; the next boot would fail on "duplicate
+-- column name". That residual window is DEV-ONLY (SQLite is the dev
+-- driver) and is the accepted trade for the dialect's grammar.
+
+ALTER TABLE credential_groups ADD COLUMN member_shares_json TEXT;

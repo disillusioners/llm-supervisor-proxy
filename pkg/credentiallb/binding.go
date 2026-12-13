@@ -113,14 +113,69 @@ func (st *modelState) isCoolingLocked(credentialID string, now time.Time) bool {
 // (the caller then applies the all-cooling soonest-expiry path) or
 // the selector is invalid.
 //
+// DUAL PATH (credential-group internal shares, 2026-12-13 — Δ1, arch
+// §2.1): the cooldown walk is a SECOND weight-consumption site, so it
+// runs on the SAME effective basis as the selector — otherwise a
+// cooling member would silently revert a shares group to legacy
+// W_ref-per-member weighting, precisely during failover, and the
+// sticky layer would re-bind conversations onto the mis-weighted
+// credential for up to 30 min. floatMode/totalF are read DIRECTLY off
+// st.selector — the single source of truth (S1: no modelState mirror
+// field exists; a mirror would go stale the moment testhooks.go
+// rebuilds the selector). The int branch is byte-untouched.
+//
 // Caller holds st.mu (WRITE lock — the per-model RNG is consumed).
 func (st *modelState) pickHealthyLocked(now time.Time) string {
-	if st.selector == nil || st.selector.totalWeight <= 0 {
+	if st.selector == nil {
+		return ""
+	}
+	// Guard twin (Δ3): the float twin of the legacy totalWeight guard.
+	if st.selector.floatMode {
+		if st.selector.totalF <= 0 {
+			return ""
+		}
+	} else if st.selector.totalWeight <= 0 {
 		return ""
 	}
 	if len(st.cooldowns) == 0 {
+		if st.selector.floatMode {
+			// Float hot path: ONE rng.Float64() draw (53-bit), zero
+			// allocation. Granularity 2^-53 is ~5.6e5× finer than the
+			// narrowest legal share interval (1/1.6e10), so an interval
+			// starves only where its true probability < 2^-53.
+			return st.selector.pickFloat(st.rng.Float64() * st.selector.totalF)
+		}
 		// Hot path: prebuilt prefix-sum selector, zero allocation.
 		return st.selector.pick(st.rng.Intn(st.selector.totalWeight))
+	}
+	if st.selector.floatMode {
+		// Float renormalized walk over the healthy (non-cooling) set —
+		// the SAME effective basis as the selector (Δ1). Shares 60/40
+		// with A cooling renormalise 40/60 across the survivors, never
+		// 50/50.
+		totalF := 0.0
+		for _, ref := range st.credentials {
+			if st.isCoolingLocked(ref.CredentialID, now) {
+				continue
+			}
+			totalF += effectiveOf(ref)
+		}
+		if totalF <= 0 {
+			return "" // all cooling
+		}
+		r := st.rng.Float64() * totalF
+		cumF := 0.0
+		for _, ref := range st.credentials {
+			if st.isCoolingLocked(ref.CredentialID, now) {
+				continue
+			}
+			cumF += effectiveOf(ref)
+			if r < cumF {
+				return ref.CredentialID
+			}
+		}
+		// Unreachable given r < totalF; defensive last healthy ref.
+		return ""
 	}
 	// Renormalized walk over the healthy (non-cooling) set.
 	total := 0
