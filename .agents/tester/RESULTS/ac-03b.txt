@@ -1,0 +1,20 @@
+AC-03b — Exhaustive pick(r) equality (Phase-3 gate leg LGOLD)
+Verdict: PASS
+Captured (UTC): 2026-12-13T19:55:30Z
+Feature worktree HEAD: e3dda16af8d3e8268b19e71678f26624f50c6c0f
+Golden source commit: 3a71ae3fae46ccbefc77fc2a59968c116b6e1daf
+Fixture: pkg/credentiallb/testdata/golden_legacy_stream_3a71ae3.txt
+Fixture sha256: f1c1d27ef9d3abfdc9e9d335698713973d89622b5b7408b19a6751d0868a1a55
+Seed: 42 (engine rngSeed; per-model = modelRNGSeed(42,"golden-model"))
+Fixture shape: r in [0,150) — legacy copies the group ref weight to EACH member: 50+50+30+20 = 150 (full tail covered where a dual-path prefix bug hides)
+Command: timeout 120 env -u DATABASE_URL -u PORT -u APPLY_ENV_OVERRIDES -u LOG_LEVEL HOME=/tmp/lpw-p3/gold-home PATH=<cached Go 1.26 toolchain> GOTOOLCHAIN=local GOMODCACHE=/home/nea/go/pkg/mod GOCACHE=/home/nea/.cache/go-build GOPATH=/home/nea/go GOPROXY=off GOSUMDB=off go test -run 'TestGoldenLegacyStream|TestExhaustivePickEquality|TestRngDrawCount' -count=1 -timeout=110s -v ./pkg/credentiallb/
+
+Key output lines:
+=== RUN   TestExhaustivePickEquality
+    golden_legacy_stream_test.go:285: AC-03b: fixture_sha256=f1c1d27ef9d3abfdc9e9d335698713973d89622b5b7408b19a6751d0868a1a55 seed=42 source=3a71ae3fae46ccbefc77fc2a59968c116b6e1daf
+    golden_legacy_stream_test.go:286: AC-03b: exhaustive pick(r) for r=[0,150): all 150 IDENTICAL (r0=cred-a r149=cred-d)
+--- PASS: TestExhaustivePickEquality (0.01s)
+PASS
+ok  github.com/disillusioners/llm-supervisor-proxy/pkg/credentiallb  0.041s
+
+Result: every pick(r) for r in [0,150) identical to golden; first divergence: NONE (150/150).

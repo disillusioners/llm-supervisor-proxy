@@ -1,0 +1,21 @@
+AC-03a — Legacy golden pick stream (Phase-3 gate leg LGOLD)
+Verdict: PASS
+Captured (UTC): 2026-12-13T19:55:30Z
+Feature worktree HEAD: e3dda16af8d3e8268b19e71678f26624f50c6c0f
+Golden source commit: 3a71ae3fae46ccbefc77fc2a59968c116b6e1daf (worktree llm-supervisor-proxy-wt-golden-3a71ae3, deleted generator, clean, uncommitted)
+Fixture: pkg/credentiallb/testdata/golden_legacy_stream_3a71ae3.txt
+Fixture sha256: f1c1d27ef9d3abfdc9e9d335698713973d89622b5b7408b19a6751d0868a1a55
+Seed: 42 (engine rngSeed; per-model = modelRNGSeed(42,"golden-model"))
+Fixture shape: model golden-model; group g1 W_ref=50 members cred-a/cred-b NO shares -> legacy flatten copies W_ref to EACH member (50+50); direct cred-c W=30; direct cred-d W=20; totalWeight=150; conversationKey="" (random path); no cooldowns
+Command: timeout 120 env -u DATABASE_URL -u PORT -u APPLY_ENV_OVERRIDES -u LOG_LEVEL HOME=/tmp/lpw-p3/gold-home PATH=<cached Go 1.26 toolchain> GOTOOLCHAIN=local GOMODCACHE=/home/nea/go/pkg/mod GOCACHE=/home/nea/.cache/go-build GOPATH=/home/nea/go GOPROXY=off GOSUMDB=off go test -run 'TestGoldenLegacyStream|TestExhaustivePickEquality|TestRngDrawCount' -count=1 -timeout=110s -v ./pkg/credentiallb/
+
+Key output lines:
+=== RUN   TestGoldenLegacyStream
+    golden_legacy_stream_test.go:267: AC-03a: fixture_sha256=f1c1d27ef9d3abfdc9e9d335698713973d89622b5b7408b19a6751d0868a1a55 seed=42 source=3a71ae3fae46ccbefc77fc2a59968c116b6e1daf
+    golden_legacy_stream_test.go:268: AC-03a: 10000/10000 consecutive GetOrSelect picks IDENTICAL (first=cred-a last=cred-b)
+    golden_legacy_stream_test.go:269: AC-03d: selector.floatMode=false totalWeight=150 prefixSum=[50 100 130 150] no modelState mirror
+--- PASS: TestGoldenLegacyStream (0.01s)
+PASS
+ok  github.com/disillusioners/llm-supervisor-proxy/pkg/credentiallb  0.041s
+
+Result: exact 10,000-pick id-sequence equality YES; first divergence: NONE. AC-03d co-asserted: selector.floatMode=false, int prefixSum=[50 100 130 150], no modelState mirror field (S1).
