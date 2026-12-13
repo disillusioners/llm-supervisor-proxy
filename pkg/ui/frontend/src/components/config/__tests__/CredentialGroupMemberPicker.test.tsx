@@ -19,21 +19,38 @@ const mockCredentials: Credential[] = [
 ];
 
 // The picker is a CONTROLLED component — the harness owns the state so
-// the test drives the real add/remove/reorder loop.
+// the test drives the real add/remove/reorder loop. Shares are keyed by
+// credential id in the harness exactly the way the form owns them (raw
+// '' deletes the key).
 function Harness({
   provider = 'openai',
   initial = [] as string[],
+  initialShares = {} as Record<string, number>,
 }: {
   provider?: string;
   initial?: string[];
+  initialShares?: Record<string, number>;
 }) {
   const [members, setMembers] = useState<string[]>(initial);
+  const [shares, setShares] = useState<Record<string, number>>(initialShares);
   return (
     <CredentialGroupMemberPicker
       provider={provider}
       credentials={mockCredentials}
       members={members}
       onChange={setMembers}
+      shares={shares}
+      onShareChange={(id, raw) =>
+        setShares((prev) => {
+          const next = { ...prev };
+          if (raw === '') {
+            delete next[id];
+          } else {
+            next[id] = Number(raw);
+          }
+          return next;
+        })
+      }
     />
   );
 }
@@ -157,5 +174,66 @@ describe('CredentialGroupMemberPicker (credential-groups commission)', () => {
     expect(container.querySelector('[data-testid="credential-group-member-row-0"]')!.textContent).toContain(
       'cred-oai-2 (openai)',
     );
+  });
+
+  // ---- shares siblings (credential-group internal shares, 2026-12-13) ----
+
+  function shareInputAt(container: Element, index: number): HTMLInputElement {
+    return container.querySelector(
+      `[data-testid="credential-group-member-share-input-${index}"]`,
+    ) as HTMLInputElement;
+  }
+
+  it('D5 — the share input is keyed by credential id; absence is an empty input, not 0', () => {
+    const { container } = render(
+      <Harness
+        initial={['cred-oai-1', 'cred-oai-2']}
+        initialShares={{ 'cred-oai-1': 60 }}
+      />,
+    );
+    // A stored share renders its value.
+    expect(shareInputAt(container, 0).value).toBe('60');
+    // An ABSENT key renders '' — never '0'.
+    expect(shareInputAt(container, 1).value).toBe('');
+  });
+
+  it('D6 — removing a member drops THAT id’s share key', () => {
+    const { container } = render(
+      <Harness
+        initial={['cred-oai-1', 'cred-oai-2']}
+        initialShares={{ 'cred-oai-1': 60, 'cred-oai-2': 40 }}
+      />,
+    );
+    fireEvent.click(container.querySelector('[data-testid="credential-group-member-remove-0"]')!);
+    // cred-oai-1 (row 0) is gone; its share must go with the credential.
+    expect(shareInputAt(container, 0).value).toBe('40');
+    expect(selectAt(container, 0).value).toBe('cred-oai-2');
+  });
+
+  it('D7 — re-pointing a row drops the OLD id’s share key (share belongs to the credential)', () => {
+    const { container } = render(
+      <Harness
+        initial={['cred-oai-1']}
+        initialShares={{ 'cred-oai-1': 60 }}
+      />,
+    );
+    fireEvent.change(selectAt(container, 0), { target: { value: 'cred-oai-3' } });
+    // The old credential's share was dropped; the new id has none.
+    expect(shareInputAt(container, 0).value).toBe('');
+  });
+
+  it('D8 — reorder preserves id-keyed shares (values follow the credential, not the row)', () => {
+    const { container } = render(
+      <Harness
+        initial={['cred-oai-1', 'cred-oai-2']}
+        initialShares={{ 'cred-oai-1': 60, 'cred-oai-2': 40 }}
+      />,
+    );
+    fireEvent.click(container.querySelector('[data-testid="credential-group-member-up-1"]')!);
+    // Row order flipped, but the id-keyed values travel with the ids.
+    expect(selectAt(container, 0).value).toBe('cred-oai-2');
+    expect(shareInputAt(container, 0).value).toBe('40');
+    expect(selectAt(container, 1).value).toBe('cred-oai-1');
+    expect(shareInputAt(container, 1).value).toBe('60');
   });
 });

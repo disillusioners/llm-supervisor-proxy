@@ -180,6 +180,73 @@ describe('CredentialGroupsTab (credential-groups commission)', () => {
     });
   });
 
+  it('B3b — driving a share in the add form posts the 5-key payload with member_shares', async () => {
+    const { container } = renderTab();
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="credential-groups-add"]')).not.toBeNull();
+    });
+    fireEvent.click(container.querySelector('[data-testid="credential-groups-add"]')!);
+
+    const idInput = container.querySelector('[data-testid="credential-group-id-input"]') as HTMLInputElement;
+    fireEvent.input(idInput, { target: { value: 'pool-new' } });
+    const nameInput = container.querySelector(
+      '[data-testid="credential-group-name-input"]',
+    ) as HTMLInputElement;
+    fireEvent.input(nameInput, { target: { value: 'New Pool' } });
+    fireEvent.click(container.querySelector('[data-testid="credential-group-member-add"]')!);
+    fireEvent.change(
+      container.querySelector('[data-testid="credential-group-member-select-0"]') as HTMLSelectElement,
+      { target: { value: 'cred-oai-1' } },
+    );
+    const shareInput = container.querySelector(
+      '[data-testid="credential-group-member-share-input-0"]',
+    ) as HTMLInputElement;
+    fireEvent.input(shareInput, { target: { value: '60' } });
+    fireEvent.submit(container.querySelector('form')!);
+
+    await waitFor(() => {
+      expect(vi.mocked(createCredentialGroup).mock.calls.length).toBeGreaterThan(0);
+    });
+    expect(vi.mocked(createCredentialGroup).mock.calls[0][0]).toEqual({
+      id: 'pool-new',
+      name: 'New Pool',
+      provider: 'openai',
+      members: ['cred-oai-1'],
+      member_shares: { 'cred-oai-1': 60 },
+    });
+  });
+
+  it('B4b — an edit that never touches shares round-trips the stored shares untouched', async () => {
+    const groupsWithShares: CredentialGroup[] = [
+      { ...mockGroups[0], member_shares: { 'cred-oai-1': 60 } },
+      mockGroups[1],
+    ];
+    const { container } = renderTab({ groups: groupsWithShares });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="credential-group-edit-pool-1"]')).not.toBeNull();
+    });
+    fireEvent.click(container.querySelector('[data-testid="credential-group-edit-pool-1"]')!);
+
+    const nameInput = container.querySelector(
+      '[data-testid="credential-group-name-input"]',
+    ) as HTMLInputElement;
+    expect(nameInput.value).toBe('OpenAI Pool');
+    fireEvent.input(nameInput, { target: { value: 'Renamed Pool' } });
+    fireEvent.submit(container.querySelector('form')!);
+
+    await waitFor(() => {
+      expect(vi.mocked(updateCredentialGroup).mock.calls.length).toBeGreaterThan(0);
+    });
+    expect(vi.mocked(updateCredentialGroup).mock.calls[0][0]).toBe('pool-1');
+    expect(vi.mocked(updateCredentialGroup).mock.calls[0][1]).toEqual({
+      id: 'pool-1',
+      name: 'Renamed Pool',
+      provider: 'openai',
+      members: ['cred-oai-1'],
+      member_shares: { 'cred-oai-1': 60 },
+    });
+  });
+
   it('B5 — the delete happy path removes the group and refreshes the list', async () => {
     const { container, props } = renderTab();
     await waitFor(() => {

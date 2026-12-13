@@ -15,7 +15,12 @@ import {
 // The submit-time guards mirror the backend (defense in depth): ID and
 // name are required, at least one member, no duplicate member, every
 // member must exist, and every member must be a credential of the
-// group's provider.
+// group's provider. The share guards mirror the server's exact-cover
+// contract (all-or-nothing, integer 0..1e9, sum > 0): if ANY share is
+// filled, EVERY filled member must have one, else the save is refused.
+// Omitting member_shares from the payload PRESERVES stored shares; the
+// explicit clear affordance sends `member_shares: {}` — the only path
+// that clears them back to legacy behaviour.
 
 interface CredentialGroupFormProps {
   mode: 'add' | 'edit';
@@ -27,10 +32,17 @@ interface CredentialGroupFormProps {
     name: string;
     provider: string;
     members: string[];
+    // Optional on PURPOSE: when no share is filled the key is OMITTED so
+    // the payload is exactly {id,name,provider,members} (omission on the
+    // wire = PRESERVE stored shares). The deliberate clear affordance
+    // sends `member_shares: {}` (the only path that clears).
+    member_shares?: Record<string, number>;
   }) => Promise<void>;
   onCancel: () => void;
   saving: boolean;
 }
+
+const MAX_SHARE = 1_000_000_000;
 
 export function CredentialGroupForm({
   mode,
@@ -44,59 +56,187 @@ export function CredentialGroupForm({
   const [name, setName] = useState(initialData?.name || '');
   const [provider, setProvider] = useState(initialData?.provider || 'openai');
   const [members, setMembers] = useState<string[]>(initialData?.members ? [...initialData.members] : []);
+  // Internal shares state — keyed by CREDENTIAL ID, never index-parallel
+  // (the picker reorders by index; an index-parallel array silently
+  // desyncs on a reorder). A key ABSENT = no share (empty input); a key
+  // present with 0 = a real configured "parked" value. Seeded from the
+  // stored group's shares; never seeded with zeros.
+  const [shares, setShares] = useState<Record<string, number>>(
+    initialData?.member_shares ?? {},
+  );
   const [error, setError] = useState<string | null>(null);
 
   // Provider vocabulary — the single source of truth (useProviders).
   const { providers } = useProviders();
 
-  const handleSubmit = async (e: Event) => {
-    e.preventDefault();
+  // Picker callback (keyed by credential id). An empty raw string
+  // DELETES the key (absence, not a typed 0); anything else is stored
+  // as a number and validated at submit — never silently coerced.
+  const handleShareChange = (credentialId: string, raw: string) => {
+    if (!credentialId) return;
+    setShares((prev) => {
+      const next = { ...prev };
+      if (raw === '') {
+        delete next[credentialId];
+      } else {
+        const parsed = Number(raw);
+        next[credentialId] = Number.isFinite(parsed) ? parsed : NaN;
+      }
+      return next;
+    });
+  };
+
+  // The base (legacy) submit guards, shared by the save and the
+  // deliberate clear path. Returns null and sets the error on refusal.
+  const validateBase = (): {
+    id: string;
+    name: string;
+    provider: string;
+    members: string[];
+  } | null => {
     const trimmedId = id.trim();
     const trimmedName = name.trim();
 
     if (!trimmedId) {
       setError('Credential group ID is required');
-      return;
+      return null;
     }
     if (!trimmedName) {
       setError('Credential group name is required');
-      return;
+      return null;
     }
     // Unfilled rows ('') are dropped before validation.
     const filled = members.filter((m) => m !== '');
     if (filled.length === 0) {
       setError('Add at least one member credential');
-      return;
+      return null;
     }
     if (filled.length > MAX_GROUP_MEMBERS) {
       setError(`A credential group can hold at most ${MAX_GROUP_MEMBERS} members`);
-      return;
+      return null;
     }
     const seen = new Set<string>();
     for (const memberId of filled) {
       if (seen.has(memberId)) {
         setError(`Member ${memberId} is listed more than once`);
-        return;
+        return null;
       }
       seen.add(memberId);
       const cred = credentials.find((c) => c.id === memberId);
       if (!cred) {
         setError(`Member ${memberId} does not exist`);
-        return;
+        return null;
       }
       if (cred.provider.toLowerCase() !== provider.toLowerCase()) {
         setError(`Member ${memberId} is not a ${provider} credential`);
-        return;
+        return null;
       }
     }
+    return { id: trimmedId, name: trimmedName, provider, members: filled };
+  };
+
+  // Client mirror of the server's exact-cover share contract
+  // (ErrCredentialGroupSharesInvalid → 400). Only members of the CURRENT
+  // list participate: stale keys (a removed or re-pointed row) are
+  // dropped here, never sent. Returns null when NO share is filled —
+  // that is the legacy path and the payload must omit the key entirely.
+  const validateShares = (
+    filled: string[],
+  ): Record<string, number> | null | undefined => {
+    const configured = filled.filter((memberId) =>
+      Object.prototype.hasOwnProperty.call(shares, memberId),
+    );
+    if (configured.length === 0) {
+      return null;
+    }
+    // Exact cover: every filled member must have a share.
+    for (const memberId of filled) {
+      if (!Object.prototype.hasOwnProperty.call(shares, memberId)) {
+        setError(
+          `Member ${memberId} is missing a share — save is refused unless every filled member has a share (shares must cover exactly the current members)`,
+        );
+        return undefined;
+      }
+    }
+    const out: Record<string, number> = {};
+    let sum = 0;
+    for (const memberId of filled) {
+      const share = shares[memberId];
+      if (!Number.isInteger(share)) {
+        setError(
+          `credential group share for member "${memberId}" must be a whole number, got ${share}`,
+        );
+        return undefined;
+      }
+      if (share < 0) {
+        setError(
+          `credential group share for member "${memberId}" must be >= 0, got ${share}`,
+        );
+        return undefined;
+      }
+      if (share > MAX_SHARE) {
+        setError(
+          `credential group share for member "${memberId}" must be <= ${MAX_SHARE}, got ${share}`,
+        );
+        return undefined;
+      }
+      out[memberId] = share;
+      sum += share;
+    }
+    if (sum <= 0) {
+      setError('Set at least one share above 0, or clear all shares');
+      return undefined;
+    }
+    return out;
+  };
+
+  const handleSubmit = async (e: Event) => {
+    e.preventDefault();
+    const base = validateBase();
+    if (!base) return;
+    const memberShares = validateShares(base.members);
+    if (memberShares === undefined) return; // share validation refused
 
     setError(null);
-    await onSave({
-      id: trimmedId,
-      name: trimmedName,
-      provider,
-      members: filled,
-    });
+    try {
+      await onSave({
+        ...base,
+        // Omitted when no share is filled ⇒ {id,name,provider,members} —
+        // the legacy payload (server-side omission = preserve shares).
+        ...(memberShares !== null ? { member_shares: memberShares } : {}),
+      });
+    } catch (e) {
+      // The tab surfaces the failure in its status banner AND rethrows so
+      // the form can react. Here the typed shares already match what the
+      // operator sees (nothing optimistic to revert) — the error only
+      // needs naming in-form.
+      setError(e instanceof Error ? e.message : 'Failed to save credential group');
+    }
+  };
+
+  // The deliberate CLEAR affordance: omission preserves stored shares,
+  // so clearing a shares group needs the explicit `{}` payload. Shares
+  // validation is skipped (nothing to validate); the base guards still
+  // apply because this saves the group. The local clear commits ONLY
+  // after the save succeeds — a failed save must leave the form showing
+  // the shares the server still holds.
+  const handleClearShares = async () => {
+    const base = validateBase();
+    if (!base) return;
+    setError(null);
+    try {
+      await onSave({ ...base, member_shares: {} });
+      // Commit after success: on a server refusal the stored shares
+      // survive (omission = preserve), so clearing `shares` before the
+      // save would show "no shares" while the server still holds the old
+      // split — and a following plain save would omit the key and
+      // silently preserve them.
+      setShares({});
+    } catch (e) {
+      // The failure is unambiguous in-form: the pre-clear shares stay
+      // displayed (they are what the server still stores).
+      setError(e instanceof Error ? e.message : 'Failed to save credential group');
+    }
   };
 
   return (
@@ -158,7 +298,60 @@ export function CredentialGroupForm({
           credentials={credentials}
           members={members}
           onChange={setMembers}
+          shares={shares}
+          onShareChange={handleShareChange}
         />
+
+        {Object.keys(shares).length > 0 && (
+          <p
+            class="text-xs text-amber-300 bg-amber-900/20 border border-amber-800/60 rounded-md p-2"
+            data-testid="credential-group-shares-mode-note"
+          >
+            Shares active: this group's total share becomes the model ref weight
+            (was ref × N). A member set to 0 is parked.
+          </p>
+        )}
+
+        {Object.keys(shares).length > 0 && (
+          <button
+            type="button"
+            onClick={handleClearShares}
+            disabled={saving}
+            data-testid="credential-group-shares-clear"
+            class="text-xs text-gray-400 hover:text-red-300 transition-colors disabled:opacity-50"
+          >
+            Clear all shares (save with none — restores legacy ref × N)
+          </button>
+        )}
+
+        <div class="text-xs text-gray-500 space-y-1">
+          <p>
+            Shares split this group's traffic between its members in proportion
+            to each member's share; the group as a whole still counts as exactly
+            the model ref weight. Shares are all-or-nothing: the save is refused
+            unless every filled member has a share (exact cover), each share is
+            a whole number 0..1000000000, and at least one share must be above 0
+            — a share of 0 parks that member.
+          </p>
+          <p>
+            Note: weights and shares matter only when a model resolves to &gt;=2
+            credentials; a single resolved credential also bypasses cooldown —
+            and a shares group with only ONE unparked member collapses to that
+            single credential.
+          </p>
+          <p>
+            A skipped/deduped member means the aggregate lands below the group's
+            weight (the WARN is the signal).
+          </p>
+          <p>
+            Gotcha: if shares were edited out-of-band and the group refuses
+            edits, clear them with {'{}'} first, then set fresh shares.
+          </p>
+          <p>
+            No restart: new conversations use the new split immediately; pinned
+            conversations move within 30 minutes.
+          </p>
+        </div>
 
         {error && (
           <p class="text-red-400 text-sm" data-testid="credential-group-form-error">

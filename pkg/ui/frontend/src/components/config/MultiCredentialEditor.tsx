@@ -152,11 +152,27 @@ export function MultiCredentialEditor({
         </div>
       ) : (
         <div class="space-y-2">
-          {credentials.map((row, index) => (
-            <div
-              key={index}
-              class="flex items-center gap-2 bg-gray-900/40 border border-gray-700 rounded-md p-2"
-            >
+          {credentials.map((row, index) => {
+            // Effective internal-split readout (display-only). Computed
+            // inline from (row.weight, availableGroups) — no new fetch,
+            // no new prop, no hooks. Renders NOTHING when the group has
+            // no shares (byte-identical UI for legacy groups).
+            const refGroup = row.group_id
+              ? availableGroups.find((g) => g.id === row.group_id)
+              : undefined;
+            const shareEntries = refGroup?.member_shares
+              ? Object.entries(refGroup.member_shares)
+              : [];
+            const shareTotal = shareEntries.reduce(
+              (sum, [, s]) => sum + (Number.isFinite(s) ? s : 0),
+              0,
+            );
+            const weight = Number.isFinite(row.weight) ? row.weight : 0;
+            return (
+              <div key={index}>
+                <div
+                  class="flex items-center gap-2 bg-gray-900/40 border border-gray-700 rounded-md p-2"
+                >
               <div class="flex-1">
                 <div class="flex items-center gap-2 mb-0.5">
                   <label class="block text-[10px] uppercase tracking-wide text-gray-500">
@@ -180,6 +196,7 @@ export function MultiCredentialEditor({
                       (e.target as HTMLSelectElement).value,
                     )
                   }
+                  data-testid={`credential-select-${index}`}
                   class="w-full px-2 py-1.5 bg-gray-700 border border-gray-600 rounded-md text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                 >
                   <option value="">Select a credential</option>
@@ -223,6 +240,8 @@ export function MultiCredentialEditor({
                   type="number"
                   min={1}
                   step={1}
+                  aria-label={`Credential ${index + 1} weight`}
+                  data-testid={`credential-weight-input-${index}`}
                   value={Number.isFinite(row.weight) ? row.weight : ''}
                   onInput={(e) =>
                     handleWeightChange(
@@ -250,8 +269,28 @@ export function MultiCredentialEditor({
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
                 </svg>
               </button>
-            </div>
-          ))}
+                </div>
+                {refGroup && shareEntries.length > 0 && shareTotal > 0 && (
+                  <p
+                    data-testid={`credential-row-group-distribution-${index}`}
+                    class="text-[10px] text-gray-400 mt-1"
+                  >
+                    {`${weight} × shares ⇒ ${shareEntries
+                      .map(([id, s]) => {
+                        const pct =
+                          shareTotal > 0
+                            ? Math.round((weight * s) / shareTotal)
+                            : 0;
+                        return `${id} ${pct}%${
+                          s === 0 ? ' (parked)' : ''
+                        } [${s}/${shareTotal}]`;
+                      })
+                      .join(' · ')} — group total = ref weight`}
+                  </p>
+                )}
+              </div>
+            );
+          })}
 
           {(() => {
             const overlapHints: { credId: string; groupName: string }[] = [];

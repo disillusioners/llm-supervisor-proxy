@@ -111,7 +111,18 @@ export function CredentialGroupsTab({
     name: string;
     provider: string;
     members: string[];
+    // Optional: present ONLY when shares are set (or the deliberate
+    // clear affordance fired). Forwarded verbatim so the wire payload
+    // carries member_shares when set and stays exactly
+    // {id,name,provider,members} when not — omission = preserve.
+    member_shares?: Record<string, number>;
   }) => {
+    // Spread keeps the key absent when the form omitted it and forwards
+    // `{}` verbatim for the deliberate clear.
+    const memberShares =
+      data.member_shares !== undefined
+        ? { member_shares: data.member_shares }
+        : {};
     try {
       setSaving(true);
       setStatus(null);
@@ -121,6 +132,7 @@ export function CredentialGroupsTab({
           name: data.name,
           provider: data.provider,
           members: data.members,
+          ...memberShares,
         });
         setStatus({ type: 'success', message: 'Credential group added successfully' });
       } else {
@@ -129,6 +141,7 @@ export function CredentialGroupsTab({
           name: data.name,
           provider: data.provider,
           members: data.members,
+          ...memberShares,
         });
         setStatus({ type: 'success', message: 'Credential group updated successfully' });
       }
@@ -141,6 +154,12 @@ export function CredentialGroupsTab({
         type: 'error',
         message: e instanceof Error ? e.message : 'Failed to save credential group',
       });
+      // The failure MUST reach the form: onSave resolves only on success.
+      // The form commits its local shares state after the save (see
+      // CredentialGroupForm handleClearShares) — a swallowed error here
+      // would leave the form showing state the server never accepted
+      // (e.g. "no shares" while the server still stores the old split).
+      throw e;
     } finally {
       setSaving(false);
     }
