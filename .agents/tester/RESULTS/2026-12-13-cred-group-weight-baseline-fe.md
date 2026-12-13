@@ -6,7 +6,7 @@ FE manifest/lockfile delta base..HEAD: `EMPTY`
 ## tsc --noEmit
 
 Command: `timeout 240 npx --no-install tsc --noEmit` (from pkg/ui/frontend)
-Exit: 2 · wall: 12s · total `error TS` lines: 18 · files: 9
+Exit: 2 · wall: 14s · total `error TS` lines: 18 · files: 9
 
 ```
       6 src/components/config/ModelsTab.tsx
@@ -22,7 +22,7 @@ Exit: 2 · wall: 12s · total `error TS` lines: 18 · files: 9
 
 ## vitest
 
-Command: `timeout 300 npx vitest run` · Exit: 0 · wall: 19s
+Command: `timeout 300 npx vitest run` · Exit: 0 · wall: 20s
 
 ```
  Test Files  60 passed (60)
