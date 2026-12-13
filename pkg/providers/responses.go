@@ -488,6 +488,7 @@ func responsesMapAssistantContent(content any) (any, bool) {
 // (text parts join with "\n"; any surviving non-text part renders as its
 // single-line Responses-wire JSON), and anything else is carried as its JSON
 // text. A parts array that maps to no part at all becomes the empty string.
+// Unknown part types are dropped (pre-existing behaviour, preserved).
 func responsesMapToolOutput(content any) any {
 	switch c := content.(type) {
 	case nil:

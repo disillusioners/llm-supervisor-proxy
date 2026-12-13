@@ -793,24 +793,46 @@ func TestResponsesRequest_ToolOutputSingleTextPartFlattensToString(t *testing.T)
 // the tool layer can produce must marshal as a Go string at
 // function_call_output.output — asserted by MARSHALLING the built request to
 // JSON, UNMARSHALLING the wire bytes, and TYPE-ASSERTING the JSON value
-// (never a log-line comparison). The array rows are exactly the shapes the
-// parts ARRAY defect emitted; this upstream's validation union rejects a
-// non-string output at input/N/output, so the string form is not optional.
+// (never a log-line comparison), and ALSO by asserting the EXACT flattened
+// string per row: the "\n" separator, the inline image JSON (fixed key
+// order, no detail key), the deterministic json.Marshal escaping, and the
+// unknown-part drop are all pinned, not just the Go type. The array rows
+// are exactly the shapes the parts ARRAY defect emitted; this upstream's
+// validation union rejects a non-string output at input/N/output, so the
+// string form is not optional.
 func TestResponsesRequest_ToolOutputShapesAlwaysString(t *testing.T) {
 	cases := []struct {
-		name    string
-		content any
+		name       string
+		content    any
+		wantOutput string
 	}{
-		{"string", "plain result"},
-		{"array_of_text_parts", []ContentPart{{Type: "text", Text: "alpha"}, {Type: "text", Text: "beta"}}},
+		{"string", "plain result", "plain result"},
+		{"single_text_part", []ContentPart{{Type: "text", Text: "look"}}, "look"},
+		{"array_of_text_parts", []ContentPart{{Type: "text", Text: "alpha"}, {Type: "text", Text: "beta"}}, "alpha\nbeta"},
 		{"array_with_mixed_parts", []ContentPart{
 			{Type: "text", Text: "alpha"},
 			{Type: "image_url", ImageURL: &ImageURL{URL: "https://example.test/i.png"}},
 			{Type: "text", Text: "gamma"},
-		}},
-		{"object", map[string]any{"ok": true}},
-		{"number", 42},
-		{"null", nil},
+			// Inline image JSON pinned exactly: fixed key order (type then
+			// image_url) and NO detail key (FR-R2 parity).
+		}, "alpha\n{\"type\":\"input_image\",\"image_url\":\"https://example.test/i.png\"}\ngamma"},
+		{"array_with_escaping_url", []ContentPart{
+			{Type: "text", Text: "alpha"},
+			{Type: "image_url", ImageURL: &ImageURL{URL: "https://example.test/q\"r\\sπ.png"}},
+			// Pinned from a capture run, not guessed: json.Marshal emits \" for
+			// the URL's quote, \\ for its backslash, and the non-ASCII π raw as
+			// UTF-8. The wire double-escapes; the decoded value below is what
+			// the upstream model reads.
+		}, "alpha\n{\"type\":\"input_image\",\"image_url\":\"https://example.test/q\\\"r\\\\sπ.png\"}"},
+		{"array_with_unknown_part_dropped", []ContentPart{
+			{Type: "input_audio", Text: "binary-audio-payload"},
+			{Type: "text", Text: "alpha"},
+			// The unknown part type (and the fields it carried) contributes
+			// nothing; only the text part survives.
+		}, "alpha"},
+		{"object", map[string]any{"ok": true}, "{\"ok\":true}"},
+		{"number", 42, "42"},
+		{"null", nil, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -832,8 +854,8 @@ func TestResponsesRequest_ToolOutputShapesAlwaysString(t *testing.T) {
 					t.Errorf("function_call_output.output = %T (%#v), want string (a non-string output is exactly what the upstream rejects at input/N/output)\n%s", item["output"], item["output"], body)
 					continue
 				}
-				if output == "" && tc.name != "null" {
-					t.Errorf("function_call_output.output unexpectedly empty for %q\n%s", tc.name, body)
+				if output != tc.wantOutput {
+					t.Errorf("function_call_output.output flattened wrongly\n got %q\nwant %q\n%s", output, tc.wantOutput, body)
 				}
 			}
 			if found != 1 {
