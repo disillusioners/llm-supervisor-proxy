@@ -7,3 +7,51 @@ Toolchain: `go version go1.26.0 linux/amd64`
 
 Runs are appended incrementally (one commit per run).
 
+## Run 1 — exit=1, wall=170s, 2026-12-13T20:19:30Z
+```
+--- FAIL: TestHandleTestMCPServerDirect_RedirectToLocalhostBlocked (0.89s)
+--- FAIL: TestHandleTestMCPServerDirect_RedirectToPrivateIPBlocked (0.79s)
+FAIL	github.com/disillusioners/llm-supervisor-proxy/pkg/mcp	18.528s
+ok  	github.com/disillusioners/llm-supervisor-proxy/cmd	0.016s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/auth	1.240s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/authz	0.306s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/bufferstore	0.068s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/config	0.797s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/credclass	0.015s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/credentiallb	4.405s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/crypto	0.010s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/decision	2.059s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/events	0.030s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/grouplb	1.030s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/imggen	1.980s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/loopdetection	0.007s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/loopdetection/fingerprint	0.006s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/memlimit	0.005s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/middleware/gzipmw	2.950s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/modelcache	0.222s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/models	0.022s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/modelscache	10.404s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/oauth2	6.097s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/providers	0.298s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/proxy	165.853s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/proxy/normalizers	0.028s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/proxy/token	0.720s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/proxy/translator	0.038s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/proxyheader	0.008s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/skipcache	0.050s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/stickyorder	0.047s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/store	0.008s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/store/database	73.443s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/supervisor	0.311s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/toolcall	0.022s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/toolrepair	0.009s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/ui	10.311s
+ok  	github.com/disillusioners/llm-supervisor-proxy/pkg/usage	54.455s
+ok  	github.com/disillusioners/llm-supervisor-proxy/test	30.664s
+ok  	github.com/disillusioners/llm-supervisor-proxy/test/e2e_anthropic_thinking_leak	3.498s
+ok  	github.com/disillusioners/llm-supervisor-proxy/test/e2e_fe_reasoning_observability	15.543s
+ok  	github.com/disillusioners/llm-supervisor-proxy/test/e2e_minimax_reasoning	19.797s
+ok  	github.com/disillusioners/llm-supervisor-proxy/test/e2e_reasoning_content	8.273s
+ok  	github.com/disillusioners/llm-supervisor-proxy/test/reasoning_content	0.018s
+```
+
