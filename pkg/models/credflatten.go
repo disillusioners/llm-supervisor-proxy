@@ -199,13 +199,12 @@ func appendGroupMembers(
 	for _, memberID := range group.Members {
 		s := shares[memberID]
 		if s <= 0 {
-			if _, configured := shares[memberID]; configured && s == 0 {
-				// A share of exactly 0 is a legal, visible PARK: the
-				// member stays configured but receives no traffic. It
-				// is skipped — NEVER emitted as Weight 0 (a naive
-				// fallback would resurrect it at full W_ref).
-				log.Printf("[WARN] [credential-groups] member '%s' of credential group '%s' has share 0 — parked (receives no traffic)", memberID, group.ID)
-			}
+			// A configured share of <= 0 never emits: 0 is the legal,
+			// visible PARK (the member stays configured but receives
+			// no traffic); a NEGATIVE value is direct-SQL garbage that
+			// degrades to the same skip — both WARN, NEVER emitted as
+			// Weight 0 and never resurrected at full W_ref.
+			log.Printf("[WARN] [credential-groups] member '%s' of credential group '%s' has share %d — parked (receives no traffic)", memberID, group.ID, s)
 			continue
 		}
 		provider, known := memberProvider(memberID)
