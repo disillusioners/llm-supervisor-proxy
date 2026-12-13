@@ -93,7 +93,7 @@ func TestCOPY_AddWritePath_CallerMapNotAliased(t *testing.T) {
 			{GroupID: "g1", Weight: 50, Position: 0},
 		}}
 		flat := mgr.FlattenCredentialRefs(model)
-		eff := map[int]int{}
+		eff := map[float64]int{}
 		for _, r := range flat {
 			eff[r.EffectiveWeight]++
 		}
