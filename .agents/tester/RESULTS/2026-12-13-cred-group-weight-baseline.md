@@ -156,3 +156,14 @@ ok  	github.com/disillusioners/llm-supervisor-proxy/test/reasoning_content	0.021
 ```
 
 Known-quarantined families to map against QUARANTINE.md: TestEngine_GetOrSelect_TOCTOU_CoolingReverify; TestHandleTestMCPServerDirect_RedirectToLocalhostBlocked / _RedirectToPrivateIPBlocked (handlers_api_test.go:1864/:1904); TestStoreEngine_CloseLifecycle; TestStoreEngine_PeakHourParity; TestConcurrentIncrementModelUsage_Stress / TestConcurrentDifferentBuckets_Stress.
+
+## BASELINE TO DIFF AGAINST — CORRECTED (2026-12-13T20:35:35Z)
+
+The first stable-set computation intersected un-normalised `--- FAIL:` lines (they carry a per-run duration), so it produced an empty set. Re-computed with the duration stripped:
+
+```
+--- FAIL: TestHandleTestMCPServerDirect_RedirectToLocalhostBlocked
+--- FAIL: TestHandleTestMCPServerDirect_RedirectToPrivateIPBlocked
+```
+
+Known-quarantined families: TestEngine_GetOrSelect_TOCTOU_CoolingReverify; TestHandleTestMCPServerDirect_RedirectToLocalhostBlocked / _RedirectToPrivateIPBlocked; TestStoreEngine_CloseLifecycle; TestStoreEngine_PeakHourParity; TestConcurrentIncrementModelUsage_Stress / TestConcurrentDifferentBuckets_Stress.
