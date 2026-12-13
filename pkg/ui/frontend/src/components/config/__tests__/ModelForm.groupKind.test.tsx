@@ -33,6 +33,7 @@ vi.mock('../../../hooks/useApi', async (importOriginal) => {
     useProviders: vi.fn(() => ({ providers: mockProviders, loading: false, error: null })),
     getCredentials: vi.fn(async () => mockCredentials),
     getCredentialGroups: vi.fn(async () => mockGroups),
+    useModels: vi.fn(() => ({ models: [], loading: false })),
   };
 });
 
