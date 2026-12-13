@@ -249,8 +249,8 @@ func ValidateCredentialGroupShares(g CredentialGroupConfig) error {
 		}
 	}
 	sort.Strings(unknownKeys)
-	for _, key := range unknownKeys {
-		return fmt.Errorf("credential group shares reference unknown member %q: %w", key, ErrCredentialGroupSharesInvalid)
+	if len(unknownKeys) > 0 {
+		return fmt.Errorf("credential group shares reference unknown member %q: %w", unknownKeys[0], ErrCredentialGroupSharesInvalid)
 	}
 
 	// (3) exact cover — every CURRENT member must have a configured

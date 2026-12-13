@@ -305,6 +305,30 @@ func (m *ModelsManager) GetCredentialGroupsStrict(ctx context.Context) ([]models
 // CRUD
 // ---------------------------------------------------------------------------
 
+// warnCredentialGroupParkedMembers surfaces parked members ONCE per
+// write — on the admin write that parked them — never per request.
+// A share of 0 is a LEGAL steady state: the per-request flatten walk
+// logs the skip at DEBUG only (pkg/models/credflatten.go), and THIS
+// WARN is the operator-facing notice. Negative shares cannot reach
+// this seam (API validation rejects them before it is called).
+func warnCredentialGroupParkedMembers(g models.CredentialGroupConfig) {
+	if g.MemberShares == nil || len(*g.MemberShares) == 0 {
+		return // legacy / explicitly cleared — nothing is parked
+	}
+	shares := *g.MemberShares
+	parked := make([]string, 0, len(g.Members))
+	for _, member := range g.Members {
+		if s, ok := shares[member]; ok && s == 0 {
+			parked = append(parked, member)
+		}
+	}
+	if len(parked) == 0 {
+		return
+	}
+	sort.Strings(parked)
+	log.Printf("[WARN] [credential-groups] group '%s': member(s) parked at share 0 — receive no traffic: %v", g.ID, parked)
+}
+
 // AddCredentialGroup creates a credential group.
 //
 // The whole validate → INSERT → cache-swap → fan-out span runs under
@@ -351,6 +375,11 @@ func (m *ModelsManager) AddCredentialGroup(g models.CredentialGroupConfig) error
 	if _, err := m.store.DB.ExecContext(context.Background(), query, g.ID, g.Name, g.Provider, marshalCredentialGroupMembersJSON(g.Members), memberSharesJSONValue(g.MemberShares)); err != nil {
 		return err
 	}
+
+	// Parked-member surface-once seam (fix pass 1): ONE WARN per write
+	// on the write that parked a member — the per-request flatten skip
+	// is DEBUG only. Never fires for a rejected write.
+	warnCredentialGroupParkedMembers(g)
 
 	// Re-read the row so the cached copy carries the DB's canonical
 	// timestamps (the rebuild produces byte-identical entries).
@@ -425,6 +454,11 @@ func (m *ModelsManager) UpdateCredentialGroup(id string, g models.CredentialGrou
 	if rowsAffected, _ := result.RowsAffected(); rowsAffected == 0 {
 		return models.ErrCredentialGroupNotFound
 	}
+
+	// Parked-member surface-once seam (fix pass 1): ONE WARN per write
+	// on the write that parked a member (g carries the nil-preserve
+	// merged map) — the per-request flatten skip is DEBUG only.
+	warnCredentialGroupParkedMembers(g)
 
 	stored, err := m.getCredentialGroupRow(context.Background(), id)
 	if err != nil {

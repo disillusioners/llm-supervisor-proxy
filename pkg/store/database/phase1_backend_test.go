@@ -188,6 +188,61 @@ func TestCredentialGroupShares_MalformedDegradesWithWarn(t *testing.T) {
 	}
 }
 
+// TestCredentialGroupShares_ParkedWarnOncePerWrite pins the write-seam
+// notice (fix pass 1): a parked member (share 0 — a legal steady
+// state) surfaces exactly ONE operator-facing WARN on the admin write
+// that parked it — on Add and on Update — with the SORTED member ids,
+// and NO parked WARN when no member is parked. The per-request flatten
+// skip is DEBUG-only (pkg/models/credflatten.go); this seam is the
+// only WARN.
+func TestCredentialGroupShares_ParkedWarnOncePerWrite(t *testing.T) {
+	mgr, _, cleanup := setupCredGroupManager(t)
+	defer cleanup()
+
+	// (1) Add with TWO parked members (Members slice deliberately
+	// unsorted) → exactly ONE parked WARN with the SORTED ids.
+	buf := captureLog(t)
+	if err := mgr.AddCredentialGroup(models.CredentialGroupConfig{
+		ID: "g1", Name: "Pool", Provider: "openai",
+		Members:      []string{"cred-C", "cred-B", "cred-A"},
+		MemberShares: phase1SharesPtr(map[string]int{"cred-A": 0, "cred-B": 0, "cred-C": 100}),
+	}); err != nil {
+		t.Fatalf("AddCredentialGroup: %v", err)
+	}
+	if n := strings.Count(buf.String(), "member(s) parked at share 0"); n != 1 {
+		t.Fatalf("Add log = %q, want exactly ONE parked WARN", buf.String())
+	}
+	if !strings.Contains(buf.String(), "group 'g1':") || !strings.Contains(buf.String(), "[cred-A cred-B]") {
+		t.Fatalf("log = %q, want the parked-WARN shape with the sorted member ids", buf.String())
+	}
+
+	// (2) Update that keeps the park → exactly ONE parked WARN again.
+	buf.Reset()
+	if err := mgr.UpdateCredentialGroup("g1", models.CredentialGroupConfig{
+		ID: "g1", Name: "Pool 2", Provider: "openai",
+		Members:      []string{"cred-A", "cred-B", "cred-C"},
+		MemberShares: phase1SharesPtr(map[string]int{"cred-A": 0, "cred-B": 50, "cred-C": 50}),
+	}); err != nil {
+		t.Fatalf("UpdateCredentialGroup: %v", err)
+	}
+	if n := strings.Count(buf.String(), "member(s) parked at share 0"); n != 1 {
+		t.Fatalf("Update log = %q, want exactly ONE parked WARN", buf.String())
+	}
+
+	// (3) Update that un-parks (no member parked) → NO parked WARN.
+	buf.Reset()
+	if err := mgr.UpdateCredentialGroup("g1", models.CredentialGroupConfig{
+		ID: "g1", Name: "Pool 3", Provider: "openai",
+		Members:      []string{"cred-A", "cred-B", "cred-C"},
+		MemberShares: phase1SharesPtr(map[string]int{"cred-A": 50, "cred-B": 25, "cred-C": 25}),
+	}); err != nil {
+		t.Fatalf("UpdateCredentialGroup(unpark): %v", err)
+	}
+	if strings.Contains(buf.String(), "member(s) parked at share 0") {
+		t.Fatalf("unpark log = %q, want NO parked WARN when no member is parked", buf.String())
+	}
+}
+
 // TestCredentialGroupSnapshotsEqualShares pins the reconcile
 // comparison: a shares-only delta ⇒ NOT equal (the reconcile must
 // observe a direct-SQL share edit); nil ≡ empty (both legacy — no

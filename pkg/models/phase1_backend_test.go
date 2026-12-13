@@ -99,7 +99,11 @@ func TestFlattenModelCredentials_Shares(t *testing.T) {
 
 // TestFlattenModelCredentials_Parked pins Δ2: a share of 0 is a legal
 // PARK — the member is ABSENT from the flattened list, never emitted
-// with Weight 0 or resurrected at full W_ref, and a WARN fires.
+// with Weight 0 or resurrected at full W_ref. Fix pass 1: the
+// per-request skip logs at DEBUG only (gated logger), so at the
+// DEFAULT log level a parked member produces ZERO log lines from the
+// flatten — this is the regression pin for the WARN-flood fix. The
+// operator-facing WARN lives on the store write seam (once per write).
 func TestFlattenModelCredentials_Parked(t *testing.T) {
 	buf := phase1CaptureLog(t)
 	g := phase1Group([]string{"a", "b"}, phase1Shares(map[string]int{"a": 0, "b": 100}))
@@ -109,8 +113,8 @@ func TestFlattenModelCredentials_Parked(t *testing.T) {
 	if len(flat) != 1 || flat[0].CredentialID != "b" || flat[0].EffectiveWeight != 1 {
 		t.Fatalf("flat = %+v, want exactly [b effective 1] (a parked)", flat)
 	}
-	if !strings.Contains(buf.String(), "[WARN]") || !strings.Contains(buf.String(), "share 0") {
-		t.Fatalf("log = %q, want a parked-member WARN", buf.String())
+	if buf.Len() != 0 {
+		t.Fatalf("log = %q, want ZERO lines at the default level — the parked skip logs at DEBUG only (no per-request WARN flood)", buf.String())
 	}
 }
 

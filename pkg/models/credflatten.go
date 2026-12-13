@@ -59,6 +59,8 @@ import (
 	"log"
 	"math"
 	"strings"
+
+	"github.com/disillusioners/llm-supervisor-proxy/pkg/logger"
 )
 
 // shareWarnDegrade reasons (embedded in the single degrade WARN).
@@ -202,9 +204,13 @@ func appendGroupMembers(
 			// A configured share of <= 0 never emits: 0 is the legal,
 			// visible PARK (the member stays configured but receives
 			// no traffic); a NEGATIVE value is direct-SQL garbage that
-			// degrades to the same skip — both WARN, NEVER emitted as
-			// Weight 0 and never resurrected at full W_ref.
-			log.Printf("[WARN] [credential-groups] member '%s' of credential group '%s' has share %d — parked (receives no traffic)", memberID, group.ID, s)
+			// degrades to the same skip. Both log at DEBUG only: this
+			// walk runs PER internal request attempt and S_i = 0 is a
+			// legal steady state, so a per-request WARN would flood the
+			// hot path — the operator-facing WARN lives on the store
+			// write seam (once per write). Either way: NEVER emitted
+			// as Weight 0 and never resurrected at full W_ref.
+			logger.Debugf("[DEBUG] [credential-groups] member '%s' of credential group '%s' has share %d — parked (receives no traffic)", memberID, group.ID, s)
 			continue
 		}
 		provider, known := memberProvider(memberID)
