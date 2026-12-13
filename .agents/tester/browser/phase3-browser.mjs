@@ -32,7 +32,7 @@ WANT[CREDS[1]] = 40;
 
 const SEL = {
   tabCred: 'button[data-tab-id="credentials"]',
-  tabModels: 'button[data-tab-id="models"]',
+  tabModels: 'button:has-text("Models"):not(:has-text("ImgGen")):not(:has-text("Image")):not(:has-text("Decision")):not(:has-text("Group"))',
   subGroups: '[data-testid="credential-groups-tab-groups"]',
   groupsList: '[data-testid="credential-groups-list"]',
   editGroup: '[data-testid="credential-group-edit-' + GID + '"]',
@@ -152,6 +152,17 @@ async function openGroupForm(page) {
   await page.waitForSelector(SEL.share(0), { state: 'visible', timeout: 15000 });
   await page.waitForSelector(SEL.nameInput, { state: 'visible', timeout: 15000 });
 }
+async function readShares(page) {
+  // Soft read of EVERY share input (attached, short timeout). Returns [] when none are attached; the caller decides what that means.
+  const out = [];
+  try {
+    await page.waitForSelector(SEL.allShares, { state: 'attached', timeout: 4000 });
+    const l = page.locator(SEL.allShares);
+    const n = await l.count();
+    for (let i = 0; i < n; i++) { out.push(await l.nth(i).inputValue({ timeout: 4000 })); }
+  } catch (e) { log('[shares] share inputs unreadable: ' + clip(e && e.message ? e.message : e, 160)); }
+  return out;
+}
 async function saveAndClose(page) {
   await page.locator(SEL.saveBtn).first().click();
   try {
@@ -202,7 +213,9 @@ async function openCredentialsGroups(page) {
   await page.waitForSelector(SEL.editGroup, { state: 'visible', timeout: 20000 });
 }
 async function openModelForm(page) {
-  await page.click(SEL.tabModels);
+  // models tab carries NO data-tab-id (SettingsPage.tsx: only imggen_models/decision_models/credentials do): role+exact-name first, text-chain fallback
+  const modelsTab = page.getByRole('button', { name: 'Models', exact: true });
+  if ((await modelsTab.count()) > 0) { await modelsTab.first().click(); } else { await page.click(SEL.tabModels); }
   try {
     await page.waitForSelector('text=' + MODEL_ID, { state: 'visible', timeout: 20000 });
   } catch (e) {
@@ -373,14 +386,48 @@ try {
     await page.waitForTimeout(300);
     const vis = await page.locator(SEL.clearBtn).first().isVisible().catch(function () { return false; });
     check('01e-9b', 'clear affordance VISIBLE on reopen with stored shares (pre-clear, second confirmation)', vis, 'visible=' + vis);
-    await page.locator(SEL.clearBtn).first().click();
-    await page.waitForSelector(SEL.clearNote, { state: 'visible', timeout: 5000 });
+    // CLEAR has TWO contracts in CredentialGroupForm.tsx — assert each on its real path:
+    //  (1) clear-note (credential-group-shares-clear-note, :348) renders iff hasStoredShares AND no share is set -> MANUAL blank path;
+    //  (2) the Clear-all-shares button (:357, handleClearShares :256) awaits onSave({member_shares:{}}) and the form closes on that save —
+    //      an immediate save, so the note is unobservable after the click (run2 DOM evidence: form unmounted, 0 share testids).
+    let noteShown = true;
+    try {
+      await page.locator(SEL.share(0)).first().fill('');
+      await page.locator(SEL.share(1)).first().fill('');
+      await page.waitForSelector(SEL.clearNote, { state: 'visible', timeout: 8000 });
+    } catch (err) { noteShown = false; }
     const noteAfter = await page.locator(SEL.modeNote).count();
-    const clearNote = clip(await page.locator(SEL.clearNote).first().innerText());
-    const vals = [await page.inputValue(SEL.share(0)), await page.inputValue(SEL.share(1))];
-    await shot(page, '08-clear-clicked-clear-note');
-    check('01e-10', 'click clear -> inputs blank, clear-note shown, mode note gone', vals.every(function (v) { return v === ''; }) && noteAfter === 0, 'inputs="' + vals.join('/') + '" modeNote count=' + noteAfter + ' clearNote="' + clearNote + '"');
-    await saveAndClose(page);
+    const clearNoteN = await page.locator(SEL.clearNote).count();
+    const clearNote = clearNoteN > 0 ? clip(await page.locator(SEL.clearNote).first().innerText()) : '(absent)';
+    const vals = await readShares(page);
+    const clearBtnAfter = await page.locator(SEL.clearBtn).count();
+    if (!noteShown) {
+      const domIds = await page.evaluate(function () {
+        return Array.prototype.slice.call(document.querySelectorAll('[data-testid]'))
+          .filter(function (e) { var t = e.getAttribute('data-testid'); return t.indexOf('share') >= 0 || t.indexOf('group-form') >= 0 || t.indexOf('member') >= 0; })
+          .map(function (e) { return e.getAttribute('data-testid') + (e.offsetParent === null ? '(hidden)' : ''); })
+          .join(' ') || '(no share/group-form/member testids in DOM)';
+      }).catch(function () { return '(dom dump failed)'; });
+      log('[clear-note DOM evidence] note not visible 8s after blanking every input; testids=' + clip(domIds, 700) + ' clearBtn-after=' + clearBtnAfter + ' inputs=' + vals.join('/') + ' modeNote=' + noteAfter);
+    }
+    await shot(page, '08-manual-blank-clear-note');
+    check('01e-10', 'blank every share input over stored shares -> clear-note shown (manual path), inputs blank, mode note gone', noteShown && vals.length > 0 && vals.every(function (v) { return v === ''; }) && noteAfter === 0, 'inputs="' + vals.join('/') + '" (n=' + vals.length + ') modeNote count=' + noteAfter + ' clearNote count=' + clearNoteN + ' text="' + clearNote + '" clearBtn-after=' + clearBtnAfter);
+    await page.locator(SEL.clearBtn).first().click();
+    let closedByClick = true;
+    try { await page.waitForSelector(SEL.editGroup, { state: 'visible', timeout: 15000 }); } catch (err) { closedByClick = false; }
+    const formOpen = (await page.locator(SEL.saveBtn).count()) > 0;
+    const inputsAfter = await page.locator(SEL.allShares).count();
+    await shot(page, '08b-clear-clicked-form-closed');
+    check('01e-10b', 'click Clear all shares -> immediate save closes the form (handleClearShares), no share inputs left', closedByClick && !formOpen && inputsAfter === 0, 'group list visible=' + closedByClick + ' saveBtn present=' + formOpen + ' share inputs=' + inputsAfter);
+    if ((await page.locator(SEL.saveBtn).count()) > 0) {
+      try { await saveAndClose(page); } catch (err) {
+        const closedAny = await page.locator(SEL.editGroup).first().isVisible().catch(function () { return false; });
+        if (!closedAny) throw err;
+        log('[clear] save raced the clear: form already closed — ' + clip(err && err.message ? err.message : err, 120));
+      }
+    } else {
+      log('[clear] form closed by the clear click itself (no Save button) — clear treated as persisted; GET verifies');
+    }
     const g3 = await getGroup();
     const s3 = sharesOf(g3.g);
     const rawHasKey = /"member_shares"\s*:/.test(g3.raw);
@@ -388,7 +435,7 @@ try {
     check('01e-11', 'save after clear -> GET no longer carries member_shares (key removed)', g3.status === 200 && !rawHasKey && noShares(s3), 'HTTP ' + g3.status + ' rawHasKey=' + rawHasKey + ' member_shares=' + clip(JSON.stringify(s3), 80) + ' raw=' + clip(g3.raw, 200));
     await openGroupForm(page);
     await page.waitForTimeout(300);
-    const v = [await page.inputValue(SEL.share(0)), await page.inputValue(SEL.share(1))];
+    const v = await readShares(page);
     const cAfter = await page.locator(SEL.clearBtn).count();
     const nAfter = await page.locator(SEL.modeNote).count();
     await shot(page, '10-after-clear-reopened-blank');
