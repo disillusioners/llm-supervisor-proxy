@@ -128,11 +128,10 @@ async function seed() {
   if (!g.res) throw new Error('group seed failed: ' + g.errs.join(' | '));
   trail.push('group=cand#' + (g.idx + 1));
   const m = await tryCandidates('model', [
-    { label: 'ref-cred_empty+group_id', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, credentials: [ref] } },
-    { label: 'ref-cred=GID+group_id', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, credentials: [{ credential_id: GID, group_id: GID, weight: 50, position: 0 }] } },
-    { label: 'ref-group_id_only', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, credentials: [{ group_id: GID, weight: 50, position: 0 }] } },
-    { label: 'ref-cred_empty+group_id+kind', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, kind: 'text', credentials: [ref] } },
-    { label: 'ref-cred_empty+group_id+model', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, model: 'gpt-4o-mini', credentials: [ref] } }
+    { label: 'internal_model+group_ref', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, internal_model: 'gpt-4o-mini', credentials: [ref] } },
+    { label: 'internal_model+internal+group_ref', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, internal: true, internal_model: 'gpt-4o-mini', credentials: [ref] } },
+    { label: 'internal_model+model+group_ref', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, internal_model: 'gpt-4o-mini', model: 'gpt-4o-mini', credentials: [ref] } },
+    { label: 'internal_model+direct_cred_fallback', path: '/fe/api/models', body: { id: MODEL_ID, name: MODEL_ID, enabled: true, internal_model: 'gpt-4o-mini', credentials: [{ credential_id: CREDS[0], weight: 50, position: 0 }] } }
   ]);
   if (!m.res) throw new Error('model seed failed: ' + m.errs.join(' | '));
   trail.push('model=cand#' + (m.idx + 1));
@@ -170,7 +169,12 @@ async function openCredentialsGroups(page) {
 }
 async function openModelForm(page) {
   await page.click(SEL.tabModels);
-  await page.waitForSelector('text=' + MODEL_ID, { state: 'visible', timeout: 20000 });
+  try {
+    await page.waitForSelector('text=' + MODEL_ID, { state: 'visible', timeout: 20000 });
+  } catch (e) {
+    const bodyTxt = await page.locator('body').innerText().catch(function () { return '(no body text)'; });
+    throw new Error('seeded model not visible in the models tab; body: ' + clip(bodyTxt, 900));
+  }
   let btn = null, via = '';
   const cands = ['button[title*="Edit" i]', 'button[aria-label*="Edit" i]'];
   for (let i = 0; i < cands.length; i++) {
