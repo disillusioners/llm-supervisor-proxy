@@ -28,3 +28,28 @@ FAIL	github.com/disillusioners/llm-supervisor-proxy/pkg/store/database	87.468s
 ```
 
 ok packages: 39 · raw log: `/tmp/lpw-p3/suite/run-1.log`
+
+## CORRECTED NET-NEW - duration-normalised baseline (2026-12-13T20:35:36Z)
+
+The Phase-0 stable red set was recomputed with per-run durations stripped (the first computation intersected raw `--- FAIL:` lines and came out empty, hence `NETNEW=UNKNOWN` above). Source: `/tmp/lpw-p3/base/_stable.txt` = intersection of the 3 Phase-0 runs (2 entries).
+
+### Corrected stable red set (2)
+```
+--- FAIL: TestHandleTestMCPServerDirect_RedirectToLocalhostBlocked
+--- FAIL: TestHandleTestMCPServerDirect_RedirectToPrivateIPBlocked
+```
+
+### Raw `comm -13` (failed minus stable): 2
+```
+--- FAIL: TestEngine_GetOrSelect_TOCTOU_CoolingReverify
+--- FAIL: TestSTORE2_08b_ShareZeroDrop_FanOutRefsExcludeCredA
+```
+
+### Adjudicated net-new: 2 (known-quarantined mcp redirect pair excluded from the raw set if present)
+```
+--- FAIL: TestEngine_GetOrSelect_TOCTOU_CoolingReverify
+--- FAIL: TestSTORE2_08b_ShareZeroDrop_FanOutRefsExcludeCredA
+```
+
+### Run-1 provenance caveat
+HEAD at run start: `f8394d0`. During the run window (20:30:42Z-20:33:47Z) HEAD advanced to `aca0747` (LBROWSER leg; Go files touched: 0) and the working tree gained uncommitted modifications: `.agents/tester/browser/phase3-browser.mjs`, `pkg/store/database/credential_group_hot_reload_shares_test.go` (last mtime 2026-12-13T20:32:03Z -> INSIDE the run window - compile-time content of that test file is NOT provably HEAD; re-run when the tree is quiescent).
