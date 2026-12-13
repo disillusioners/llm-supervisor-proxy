@@ -734,36 +734,34 @@ func toolOutputBody(t *testing.T, content any) string {
 	}).Body)
 }
 
-// TestResponsesRequest_ToolOutputEmptyTextPartOmitted (F2): the same
-// key-less input_text hazard F1 fixed on the message paths also lives in
-// the tool-output parts branch. An empty text part must be skipped; the
-// non-empty sibling still maps. Asserted on the outbound body.
+// TestResponsesRequest_ToolOutputEmptyTextPartOmitted (F2): the empty-text
+// skip lives on in the STRINGIFYING tool-output branch. The empty part is
+// dropped; the non-empty sibling survives — and the whole output flattens to
+// the STRING form (FR-R6, requirements.md:34; this upstream's validation
+// union rejects the parts ARRAY at input/N/output, so output must always be
+// a string). Asserted on the outbound body.
 func TestResponsesRequest_ToolOutputEmptyTextPartOmitted(t *testing.T) {
 	body := toolOutputBody(t, []ContentPart{
 		{Type: "text", Text: ""},
 		{Type: "text", Text: "done"},
 	})
-	const wantOutput = `"output":[{"type":"input_text","text":"done"}]`
+	const wantOutput = `"output":"done"`
 	if !strings.Contains(body, wantOutput) {
 		t.Errorf("output = ...\n got %s\nwant %s", body, wantOutput)
 	}
-	if strings.Contains(body, `{"type":"input_text"}`) {
-		t.Errorf("key-less input_text part must not reach the wire: %s", body)
-	}
-	// Exactly one part must remain, not two.
-	if got := strings.Count(body, `"input_text"`); got != 1 {
-		t.Errorf("input_text part count = %d, want 1: %s", got, body)
+	if strings.Contains(body, `"input_text"`) || strings.Contains(body, `"input_image"`) {
+		t.Errorf("no part may ride the wire inside function_call_output.output: %s", body)
 	}
 }
 
-// TestResponsesRequest_ToolOutputAllPartsEmpty_FallsBackToString (F2): when
+// TestResponsesRequest_ToolOutputAllPartsEmpty_EmitsEmptyString (F2): when
 // every part drops, output is the STRING form — an empty string is valid on
-// this wire. The len(mapped)==0 fallback was already reachable for other
+// this wire. The len(rendered)==0 fallback was already reachable for other
 // part shapes (an empty-URL image_url, or only unknown part types); what the
 // missing guard did was make it silently BYPASSED for this fixture — the
-// empty text part always appended, so len(mapped) was 1 and a malformed
+// empty text part always appended, so len(rendered) was 1 and a malformed
 // key-less part went out instead. The test pins the now-consistent fallback.
-func TestResponsesRequest_ToolOutputAllPartsEmpty_FallsBackToString(t *testing.T) {
+func TestResponsesRequest_ToolOutputAllPartsEmpty_EmitsEmptyString(t *testing.T) {
 	body := toolOutputBody(t, []ContentPart{
 		{Type: "text", Text: ""},
 		{Type: "image_url", ImageURL: &ImageURL{URL: ""}},
@@ -777,14 +775,93 @@ func TestResponsesRequest_ToolOutputAllPartsEmpty_FallsBackToString(t *testing.T
 	}
 }
 
-// TestResponsesRequest_ToolOutputNormalTextPartUnchanged (F2): the ordinary
-// mapping is byte-identical — one non-empty text part yields exactly one
-// input_text part inside output.
-func TestResponsesRequest_ToolOutputNormalTextPartUnchanged(t *testing.T) {
+// TestResponsesRequest_ToolOutputSingleTextPartFlattensToString (F2, renamed
+// from ToolOutputNormalTextPartUnchanged): one non-empty text part flattens
+// to exactly that text as the output STRING (FR-R6, requirements.md:34 — the
+// parts ARRAY this test used to pin is what this upstream rejects at
+// input/N/output; a test that pins a defect fights the fix).
+func TestResponsesRequest_ToolOutputSingleTextPartFlattensToString(t *testing.T) {
 	body := toolOutputBody(t, []ContentPart{{Type: "text", Text: "look"}})
-	const wantOutput = `"output":[{"type":"input_text","text":"look"}]`
+	const wantOutput = `"output":"look"`
 	if !strings.Contains(body, wantOutput) {
 		t.Errorf("output = ...\n got %s\nwant %s", body, wantOutput)
+	}
+}
+
+// TestResponsesRequest_ToolOutputShapesAlwaysString — FR-R6 stringification
+// table (requirements.md:34: output is <stringified content>). Every shape
+// the tool layer can produce must marshal as a Go string at
+// function_call_output.output — asserted by MARSHALLING the built request to
+// JSON, UNMARSHALLING the wire bytes, and TYPE-ASSERTING the JSON value
+// (never a log-line comparison), and ALSO by asserting the EXACT flattened
+// string per row: the "\n" separator, the inline image JSON (fixed key
+// order, no detail key), the deterministic json.Marshal escaping, and the
+// unknown-part drop are all pinned, not just the Go type. The array rows
+// are exactly the shapes the parts ARRAY defect emitted; this upstream's
+// validation union rejects a non-string output at input/N/output, so the
+// string form is not optional.
+func TestResponsesRequest_ToolOutputShapesAlwaysString(t *testing.T) {
+	cases := []struct {
+		name       string
+		content    any
+		wantOutput string
+	}{
+		{"string", "plain result", "plain result"},
+		{"single_text_part", []ContentPart{{Type: "text", Text: "look"}}, "look"},
+		{"array_of_text_parts", []ContentPart{{Type: "text", Text: "alpha"}, {Type: "text", Text: "beta"}}, "alpha\nbeta"},
+		{"array_with_mixed_parts", []ContentPart{
+			{Type: "text", Text: "alpha"},
+			{Type: "image_url", ImageURL: &ImageURL{URL: "https://example.test/i.png"}},
+			{Type: "text", Text: "gamma"},
+			// Inline image JSON pinned exactly: fixed key order (type then
+			// image_url) and NO detail key (FR-R2 parity).
+		}, "alpha\n{\"type\":\"input_image\",\"image_url\":\"https://example.test/i.png\"}\ngamma"},
+		{"array_with_escaping_url", []ContentPart{
+			{Type: "text", Text: "alpha"},
+			{Type: "image_url", ImageURL: &ImageURL{URL: "https://example.test/q\"r\\sπ.png"}},
+			// Pinned from a capture run, not guessed: json.Marshal emits \" for
+			// the URL's quote, \\ for its backslash, and the non-ASCII π raw as
+			// UTF-8. The wire double-escapes; the decoded value below is what
+			// the upstream model reads.
+		}, "alpha\n{\"type\":\"input_image\",\"image_url\":\"https://example.test/q\\\"r\\\\sπ.png\"}"},
+		{"array_with_unknown_part_dropped", []ContentPart{
+			{Type: "input_audio", Text: "binary-audio-payload"},
+			{Type: "text", Text: "alpha"},
+			// The unknown part type (and the fields it carried) contributes
+			// nothing; only the text part survives.
+		}, "alpha"},
+		{"object", map[string]any{"ok": true}, "{\"ok\":true}"},
+		{"number", 42, "42"},
+		{"null", nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := toolOutputBody(t, tc.content)
+			var parsed struct {
+				Input []map[string]any `json:"input"`
+			}
+			if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+				t.Fatalf("unmarshal outbound body: %v\n%s", err, body)
+			}
+			found := 0
+			for _, item := range parsed.Input {
+				if item["type"] != "function_call_output" {
+					continue
+				}
+				found++
+				output, ok := item["output"].(string)
+				if !ok {
+					t.Errorf("function_call_output.output = %T (%#v), want string (a non-string output is exactly what the upstream rejects at input/N/output)\n%s", item["output"], item["output"], body)
+					continue
+				}
+				if output != tc.wantOutput {
+					t.Errorf("function_call_output.output flattened wrongly\n got %q\nwant %q\n%s", output, tc.wantOutput, body)
+				}
+			}
+			if found != 1 {
+				t.Fatalf("function_call_output items = %d, want 1\n%s", found, body)
+			}
+		})
 	}
 }
 

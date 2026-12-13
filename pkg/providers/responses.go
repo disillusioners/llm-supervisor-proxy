@@ -481,11 +481,18 @@ func responsesMapAssistantContent(content any) (any, bool) {
 }
 
 // responsesMapToolOutput maps a tool-role message content to the
-// function_call_output output: a string stays a string, content parts
-// become an array of input content parts, and anything else is carried as
-// its JSON text. A parts array that maps to no part at all becomes the
-// empty string (a valid output on this wire, unlike an empty parts array).
-func responsesMapToolOutput(content any) any {
+// function_call_output output. FR-R6 (requirements.md:34) binds output to
+// <stringified content> and this upstream's validation union rejects the
+// spec-legal parts ARRAY at input/N/output, so the field is ALWAYS a Go
+// string here: a string stays a string, a parts array is flattened in order
+// (rendered parts join with "\n"; any surviving non-text part renders as its
+// single-line Responses-wire JSON), and anything else is carried as its JSON
+// text. A parts array that maps to no part at all becomes the empty string.
+// Unknown part types are dropped (pre-existing behaviour, preserved).
+// The inline per-part JSON is a DELIBERATE OPAQUE CONTRACT: fixed key order
+// (type then image_url, NO detail) — the blob is an opaque string payload on
+// this wire, NOT re-parsed downstream; do not "fix" or reorder it.
+func responsesMapToolOutput(content any) string {
 	switch c := content.(type) {
 	case nil:
 		return ""
@@ -499,26 +506,32 @@ func responsesMapToolOutput(content any) any {
 		}
 		return ""
 	}
-	mapped := make([]responsesInputContent, 0, len(parts))
+	rendered := make([]string, 0, len(parts))
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
-			// Text carries omitempty, so an empty part would arrive
-			// with its required text key missing: drop it instead.
+			// Skip empty text: keeping it would add an empty segment and a
+			// stray "\n" to the joined string.
 			if p.Text == "" {
 				continue
 			}
-			mapped = append(mapped, responsesInputContent{Type: "input_text", Text: p.Text})
+			rendered = append(rendered, p.Text)
 		case "image_url":
 			if p.ImageURL != nil && p.ImageURL.URL != "" {
-				mapped = append(mapped, responsesInputContent{Type: "input_image", ImageURL: p.ImageURL.URL})
+				// A non-text part cannot ride a string: render the part
+				// the adapter would otherwise have put on the wire
+				// (input_image, URL only — no detail key, FR-R2 parity)
+				// as deterministic single-line JSON.
+				// json.Marshal cannot fail here: every field is a string.
+				encoded, _ := json.Marshal(responsesInputContent{Type: "input_image", ImageURL: p.ImageURL.URL})
+				rendered = append(rendered, string(encoded))
 			}
 		}
 	}
-	if len(mapped) == 0 {
+	if len(rendered) == 0 {
 		return ""
 	}
-	return mapped
+	return strings.Join(rendered, "\n")
 }
 
 // responsesTools flattens chat-completions tools. Only function tools with
