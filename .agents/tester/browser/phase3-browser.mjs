@@ -52,6 +52,7 @@ fs.mkdirSync(SHOTS, { recursive: true });
 const results = [];
 const shots = [];
 const consoleErrors = [];
+const notFound = [];
 const T0 = Date.now();
 const log = function () { console.error.apply(console, ['[' + ((Date.now() - T0) / 1000).toFixed(1) + 's]'].concat(Array.prototype.slice.call(arguments))); };
 const clip = function (s, n) { return String(s === undefined || s === null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, n || 400); };
@@ -161,6 +162,39 @@ async function saveAndClose(page) {
   }
   await page.waitForSelector(SEL.editGroup, { state: 'visible', timeout: 15000 });
 }
+async function openSettings(page) {
+  if ((await page.locator(SEL.tabCred).count()) > 0 && await page.locator(SEL.tabCred).first().isVisible()) { log('[nav] settings surface already open'); return; }
+  const cands = [
+    'button[aria-label="Settings"]', 'button[title="Settings"]', 'button[aria-label*="setting" i]', 'button[title*="setting" i]',
+    'a[href*="settings" i]', 'button:has-text("Settings")', 'a:has-text("Settings")', '[data-testid*="setting" i]',
+    'header button:last-child', 'nav button:last-child'
+  ];
+  for (let i = 0; i < cands.length; i++) {
+    const l = page.locator(cands[i]);
+    if ((await l.count()) === 0) continue;
+    try {
+      await l.first().click();
+      await page.waitForSelector(SEL.tabCred, { state: 'visible', timeout: 8000 });
+      log('[nav] settings opened via ' + cands[i]);
+      return;
+    } catch (e) { log('[nav] candidate failed: ' + cands[i]); }
+  }
+  const routes = [BASE + '/ui/settings', BASE + '/ui/#settings', BASE + '/ui/settings/'];
+  for (let i = 0; i < routes.length; i++) {
+    try {
+      await page.goto(routes[i], { waitUntil: 'load', timeout: 15000 });
+      await page.waitForTimeout(800);
+      if ((await page.locator(SEL.tabCred).count()) > 0) { log('[nav] settings opened via route ' + routes[i]); return; }
+    } catch (e) { log('[nav] route failed: ' + routes[i]); }
+  }
+  const btns = await page.evaluate(function () {
+    const els = Array.prototype.slice.call(document.querySelectorAll('header button, header a, button, a')).slice(0, 40);
+    return els.map(function (e) {
+      return e.tagName + '[aria=' + (e.getAttribute('aria-label') || '') + '|title=' + (e.getAttribute('title') || '') + '|testid=' + (e.getAttribute('data-testid') || '') + '|text=' + (e.textContent || '').trim().slice(0, 20) + ']';
+    }).join(' ');
+  });
+  throw new Error('settings surface not reachable; controls: ' + clip(btns, 1100));
+}
 async function openCredentialsGroups(page) {
   await page.click(SEL.tabCred);
   await page.waitForSelector(SEL.subGroups, { state: 'visible', timeout: 20000 });
@@ -234,6 +268,7 @@ try {
   page.setDefaultTimeout(15000);
   page.on('console', function (m) { if (m.type() === 'error' && consoleErrors.length < 5) consoleErrors.push(clip(m.text(), 200)); });
   page.on('pageerror', function (e) { if (consoleErrors.length < 5) consoleErrors.push('pageerror: ' + clip(String(e), 200)); });
+  page.on('response', function (r) { if (r.status() === 404 && notFound.length < 8) { notFound.push(r.url()); log('[404] ' + r.url()); } });
 
   try {
     const seeded = await seed();
@@ -244,7 +279,8 @@ try {
   }
 
   await page.goto(BASE + '/ui/', { waitUntil: 'load', timeout: 30000 });
-  await page.waitForSelector(SEL.tabCred, { state: 'visible', timeout: 30000 });
+  await page.waitForTimeout(800);
+  await openSettings(page);
   const ua = await page.evaluate(function () { return navigator.userAgent; });
   check('11-1', 'real Chromium driven (absolute-import playwright-core, cached executablePath, waitForSelector only)', true, 'exe=' + exe + ' ua=' + clip(ua, 120));
   await openCredentialsGroups(page);
@@ -375,13 +411,13 @@ try {
   const passed = results.filter(function (r) { return r.pass; }).length;
   const failedIds = results.filter(function (r) { return !r.pass; }).map(function (r) { return r.id; });
   verdict = failedIds.length ? 'FAIL' : 'PASS';
-  evidence = passed + '/' + results.length + ' assertions passed' + (failedIds.length ? '; FAILED: ' + failedIds.join(',') : '') + '; chromium=' + exe.replace('/chrome-linux64/chrome', '') + '; shots=' + shots.length + '; consoleErrors=' + consoleErrors.length;
+  evidence = (notFound.length ? 'http404=[' + notFound.slice(0, 3).join(',') + '] ' : '') + passed + '/' + results.length + ' assertions passed' + (failedIds.length ? '; FAILED: ' + failedIds.join(',') : '') + '; chromium=' + exe.replace('/chrome-linux64/chrome', '') + '; shots=' + shots.length + '; consoleErrors=' + consoleErrors.length;
   if (consoleErrors.length) log('[console errors] ' + consoleErrors.join(' || '));
   await ctx.close().catch(function () {});
 } catch (e) {
   const passed = results.filter(function (r) { return r.pass; }).length;
   verdict = 'FAIL';
-  evidence = 'aborted: ' + clip(e && e.message ? e.message : e, 320) + ' (' + passed + '/' + results.length + ' assertions passed)' + (consoleErrors.length ? '; consoleErrors: ' + clip(consoleErrors.join(' || '), 200) : '');
+  evidence = (notFound.length ? 'http404=[' + notFound.slice(0, 3).join(',') + '] ' : '') + 'aborted: ' + clip(e && e.message ? e.message : e, 320) + ' (' + passed + '/' + results.length + ' assertions passed)' + (consoleErrors.length ? '; consoleErrors: ' + clip(consoleErrors.join(' || '), 200) : '');
 } finally {
   clearTimeout(timer);
   if (browser) await browser.close().catch(function () {});
