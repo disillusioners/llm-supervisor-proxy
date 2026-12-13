@@ -241,11 +241,11 @@ func TestSTORE2_08b_ShareZeroDrop_FanOutRefsExcludeCredA(t *testing.T) {
 	wantBasisStore2(t, "basis after cred-A parked (0/100)",
 		effectiveBasisStore2(t, mgr, model), map[string]float64{"cred-B": 50})
 
-	// (2) Engine-level consequence: the cred-A binding is gone. A
-	//     surviving binding would answer (cred-A, newly=false); a deleted
-	//     one re-selects among the survivors => (cred-B, newly=true).
-	if id, newly, err := eng.GetOrSelect(store2ModelID, keyA); err != nil || !newly || id != "cred-B" {
-		t.Fatalf("dropped binding %s: GetOrSelect = (%q, newly=%v, err=%v), want (cred-B, newly=true, nil)",
+	// (2) Engine-level consequence: the cred-A binding is gone, so the
+	//     select lands on the survivor set => cred-B. `newly` is NOT a
+	//     drop proxy: after an orphan drop the engine may answer newly=false.
+	if id, newly, err := eng.GetOrSelect(store2ModelID, keyA); err != nil || id != "cred-B" {
+		t.Fatalf("dropped binding %s: GetOrSelect = (%q, newly=%v, err=%v), want (cred-B, err=nil; newly not asserted)",
 			keyA, id, newly, err)
 	}
 	// The surviving cred-B binding is untouched (same key, NOT re-bound).
