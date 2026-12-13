@@ -99,10 +99,25 @@ func TestMigration036_ForwardFreshDB(t *testing.T) {
 		t.Errorf("models.api_type default = %q, want '' (the 021 house shape)", dflt)
 	}
 
-	// The registry entry must be the LAST slice element (runner order is
-	// slice order; 036 depends on nothing after 001's models table).
-	if last := migrations[len(migrations)-1]; last.version != "036" || last.name != "036_add_api_type.up" {
-		t.Errorf("registry tail = {%s, %s}, want {036, 036_add_api_type.up}", last.version, last.name)
+	// 036 must be IN the registry (the Amendment-1 append is what
+	// activates the SQL — an unappended file is silently inert). The
+	// registry TAIL is now 037 (credential_groups.member_shares_json —
+	// the credential-group internal shares commission, 2026-12-13);
+	// each append moves the tail by house design (runner order is
+	// slice order), so the tail pin asserts the CURRENT last entry and
+	// 036's presence is asserted separately below.
+	if last := migrations[len(migrations)-1]; last.version != "037" || last.name != "037_add_credential_group_member_shares.up" {
+		t.Errorf("registry tail = {%s, %s}, want {037, 037_add_credential_group_member_shares.up}", last.version, last.name)
+	}
+	found036 := false
+	for _, m := range migrations {
+		if m.version == "036" && m.name == "036_add_api_type.up" {
+			found036 = true
+			break
+		}
+	}
+	if !found036 {
+		t.Error("registry lost the 036 entry — a later append removed it (registry appends never renumber)")
 	}
 
 	// Idempotent re-run: a second RunMigrations must not error and must

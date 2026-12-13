@@ -120,6 +120,21 @@ var migrations = []migration{
 	// Runner order is slice order, so this is automatic — do not
 	// re-number.
 	{"036", "036_add_api_type.up"},
+	// Amendment-1 trap: this registry is an ordered
+	// slice, NOT a directory scanner; this append activates the 037
+	// SQL files (credential_groups.member_shares_json — the
+	// credential-group INTERNAL SHARES commission, 2026-12-13). Without
+	// this append the 037 files are silently inert and the column
+	// never lands: the credential-group SELECTs then fail with
+	// "no such column: member_shares_json" on every group read — and
+	// nothing in the build fails; the failure surfaces at the first
+	// boot.
+	//
+	// ORDER NOTE: 037 is a single additive ALTER on credential_groups
+	// and depends on nothing after 033 (the credential_groups table),
+	// so it only has to run LAST. Runner order is slice order, so this
+	// is automatic — do not re-number.
+	{"037", "037_add_credential_group_member_shares.up"},
 }
 
 // RunMigrations executes database schema migrations

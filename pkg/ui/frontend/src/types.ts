@@ -46,6 +46,13 @@ export interface CredentialGroup {
   // optional so the wire shape stays truthful; the FE never renders them.
   created_at?: string;
   updated_at?: string;
+  // credential-group internal shares commission (2026-12-13): optional
+  // integer share map keyed by CREDENTIAL ID (0..1e9, 0 = parked). Omitted
+  // / null = legacy (each member gets the group ref weight, aggregate
+  // ref x N); `{}` = explicit clear back to legacy; populated = split the
+  // group's ref weight by S_i / sum(S). This is NOT CredentialRef.weight
+  // and NOT GroupMember.Weight — never alias or unify the two lanes.
+  member_shares?: Record<string, number> | null;
 }
 
 // FE view model enriching a member id with its credential metadata for

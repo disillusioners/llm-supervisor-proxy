@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -1565,6 +1564,15 @@ type groupRebuilder interface {
 // flattenCredentialRefsCacheSide mirrors the store's flatten but reads
 // the decorator group mirror + cached credential providers. Used by the
 // self-contained ResolveInternalConfig twin (A-1).
+//
+// DELEGATE (credential-group internal shares, 2026-12-13): the walk
+// itself lives in models.FlattenModelCredentials — the ONE shared
+// implementation both flatten twins use. This closure injects the
+// decorator's resolution sources and PRESERVES the known
+// undecryptable-member divergence (the cache skips a member whose
+// credential entry is not decryptOK — the store keeps the DB-snapshot
+// provider instead); the divergence is pinned by the parity test, not
+// fixed here.
 func (c *CachedModelsConfig) flattenCredentialRefsCacheSide(model *models.ModelConfig) []models.CredentialRef {
 	if model == nil || len(model.Credentials) == 0 {
 		return nil
@@ -1572,54 +1580,25 @@ func (c *CachedModelsConfig) flattenCredentialRefsCacheSide(model *models.ModelC
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	out := make([]models.CredentialRef, 0, len(model.Credentials))
-	seen := make(map[string]bool, len(model.Credentials))
-	appendRef := func(ref models.CredentialRef) {
-		if ref.CredentialID == "" {
-			return
-		}
-		if seen[ref.CredentialID] {
-			return
-		}
-		seen[ref.CredentialID] = true
-		out = append(out, ref)
-	}
-	for _, ref := range model.Credentials {
-		if !ref.IsGroupRef() {
-			appendRef(ref)
-			continue
-		}
-		g, ok := c.groupsByID[ref.GroupID]
-		if !ok || g == nil {
-			log.Printf("[WARN] [credential-groups] model %s references credential group '%s' which does not exist — the group contributes no credentials (fail closed)", model.ID, ref.GroupID)
-			continue
-		}
-		if len(g.Members) == 0 {
-			log.Printf("[WARN] [credential-groups] credential group '%s' (model %s) has no members — it contributes no credentials", g.ID, model.ID)
-			continue
-		}
-		for _, memberID := range g.Members {
-			provider := ""
-			known := false
-			if e, ok := c.credsByID[memberID]; ok && e.decryptOK && e.cred != nil {
-				provider = e.cred.Provider
-				known = true
+	return models.FlattenModelCredentials(model,
+		func(groupID string) (*models.CredentialGroupConfig, bool) {
+			g, ok := c.groupsByID[groupID]
+			if !ok || g == nil {
+				return nil, false
 			}
-			if !known {
-				log.Printf("[WARN] [credential-groups] member '%s' of credential group '%s' has no known provider — skipped (fail closed)", memberID, g.ID)
-				continue
+			return g, true
+		},
+		func(credentialID string) (provider string, known bool) {
+			// The decryptOK gate is load-bearing: a member whose
+			// ciphertext did not decrypt is SKIPPED here (fail closed)
+			// even though the store twin keeps its DB-snapshot
+			// provider — the pinned twin divergence.
+			e, ok := c.credsByID[credentialID]
+			if !ok || !e.decryptOK || e.cred == nil {
+				return "", false
 			}
-			if !strings.EqualFold(provider, g.Provider) {
-				log.Printf("[WARN] [credential-groups] member '%s' of credential group '%s' has provider %q which differs from the group provider %q — skipped (fail closed)", memberID, g.ID, provider, g.Provider)
-				continue
-			}
-			appendRef(models.CredentialRef{CredentialID: memberID, Weight: ref.Weight, Position: ref.Position})
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+			return e.cred.Provider, true
+		})
 }
 
 // ─── Compile-time seam assertions ────────────────────────────────────────────
