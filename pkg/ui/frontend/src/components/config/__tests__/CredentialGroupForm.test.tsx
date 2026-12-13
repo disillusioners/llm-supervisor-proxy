@@ -517,6 +517,79 @@ describe('CredentialGroupForm (credential-groups commission)', () => {
     expect(shareInput().value).toBe('60');
   });
 
+  it('C16 — the clear affordance survives a full blank-out while the SERVER holds shares (fix pass 1: gated on initialData, not the blankable local inputs)', () => {
+    const { container } = render(
+      <CredentialGroupForm
+        mode="edit"
+        initialData={{
+          id: 'pool-1',
+          name: 'Pool 1',
+          provider: 'openai',
+          members: ['cred-oai-1'],
+          member_shares: { 'cred-oai-1': 60 },
+        }}
+        credentials={mockCredentials}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+        saving={false}
+      />,
+    );
+
+    // Blanking the only share input deletes the LOCAL key — the clear
+    // affordance used to vanish exactly here (local-only gate), and the
+    // next save omitted member_shares (silent no-op on the server).
+    setShare(container, 0, '');
+    expect(container.querySelector('[data-testid="credential-group-shares-clear"]')).not.toBeNull();
+    // The mode note stays LOCAL-gated (unchanged semantics): no local
+    // keys ⇒ hidden, replaced by the explicit-clear warning.
+    expect(container.querySelector('[data-testid="credential-group-shares-mode-note"]')).toBeNull();
+    const note = container.querySelector('[data-testid="credential-group-shares-clear-note"]')!;
+    expect(note.textContent).toBe(
+      'All share inputs are blank: saving will send member_shares {} and CLEAR the stored shares (legacy ref × N weighting returns).',
+    );
+  });
+
+  it('C17 — all inputs blanked while stored shares exist: the save sends member_shares {} (explicit clear), not omission', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const { container } = render(
+      <CredentialGroupForm
+        mode="edit"
+        initialData={{
+          id: 'pool-1',
+          name: 'Pool 1',
+          provider: 'openai',
+          members: ['cred-oai-1'],
+          member_shares: { 'cred-oai-1': 60 },
+        }}
+        credentials={mockCredentials}
+        onSave={onSave}
+        onCancel={vi.fn()}
+        saving={false}
+      />,
+    );
+
+    // At mount the stored share is seeded into the input, so the note is
+    // hidden. Blanking the only input triggers the explicit-clear state.
+    expect(container.querySelector('[data-testid="credential-group-shares-clear-note"]')).toBeNull();
+    setShare(container, 0, '');
+    // The warning note is visible BEFORE the save.
+    expect(container.querySelector('[data-testid="credential-group-shares-clear-note"]')).not.toBeNull();
+    fireEvent.submit(formEl(container));
+
+    await vi.waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(1);
+    });
+    // `{}` — the explicit clear. Omission would PRESERVE the stored map
+    // (silent no-op with a success banner). Exact 5-key payload.
+    expect(onSave).toHaveBeenCalledWith({
+      id: 'pool-1',
+      name: 'Pool 1',
+      provider: 'openai',
+      members: ['cred-oai-1'],
+      member_shares: {},
+    });
+  });
+
   it('R5 — a member whose provider differs only in case is accepted (case-insensitive provider compare)', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     const credsCase: Credential[] = [

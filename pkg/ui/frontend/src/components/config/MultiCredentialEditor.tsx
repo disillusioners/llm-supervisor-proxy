@@ -11,6 +11,22 @@ interface MultiCredentialEditorProps {
 
 const MAX_CREDENTIALS = 16;
 
+// Display-only share-percentage formatter for the distribution readout.
+// INVARIANT: a member with a NON-ZERO share must NEVER render as `0%`.
+// The percent is the member's RAW slice of the group split (s/Σ), NOT
+// the effective weight slice (weight × s/Σ) — the effective slice
+// rounds to a false `0%` at small ref weights (W_ref=1, 60/40 ⇒ `1%`/
+// `0%`) while the selector's float path routes proportionally. One-
+// decimal display precision; a positive share below it (e.g. S_i=1,
+// Σ=1e9) renders the floor form `<0.1%` instead of rounding to zero.
+// Parked members (s=0) keep `0%` — the caller appends `(parked)`.
+const formatSharePct = (s: number, total: number): string => {
+  if (s === 0) return '0%';
+  const rounded = Math.round((s / total) * 1000) / 10;
+  if (rounded === 0) return '<0.1%';
+  return `${rounded}%`;
+};
+
 /**
  * Editor for a model's weighted, ordered list of same-provider credentials
  * (Phase 4: multi-credential load balancing). The first row is the primary
@@ -277,11 +293,8 @@ export function MultiCredentialEditor({
                   >
                     {`${weight} × shares ⇒ ${shareEntries
                       .map(([id, s]) => {
-                        const pct =
-                          shareTotal > 0
-                            ? Math.round((weight * s) / shareTotal)
-                            : 0;
-                        return `${id} ${pct}%${
+                        const pct = formatSharePct(s, shareTotal);
+                        return `${id} ${pct}${
                           s === 0 ? ' (parked)' : ''
                         } [${s}/${shareTotal}]`;
                       })

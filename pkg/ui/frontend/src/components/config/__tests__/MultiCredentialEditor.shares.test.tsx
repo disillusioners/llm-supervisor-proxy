@@ -48,7 +48,7 @@ describe('MultiCredentialEditor — group distribution readout (shares commissio
     cleanup();
   });
 
-  it('S1 — a group-ref row with shares renders the distribution line in the ruled format', () => {
+  it('S1 — a group-ref row with shares renders the distribution line in the ruled format (RAW S_i/Σ percent — fix pass 1: the % is the raw slice, not the effective weight slice)', () => {
     const { container } = render(
       <MultiCredentialEditor
         credentials={[{ credential_id: '', group_id: 'group-oai', weight: 50, position: 0 }]}
@@ -61,7 +61,7 @@ describe('MultiCredentialEditor — group distribution readout (shares commissio
     const line = distribution(container, 0);
     expect(line).not.toBeNull();
     expect(line!.textContent).toBe(
-      '50 × shares ⇒ cred-oai-1 30% [60/100] · cred-oai-2 20% [40/100] · cred-oai-3 0% (parked) [0/100] — group total = ref weight',
+      '50 × shares ⇒ cred-oai-1 60% [60/100] · cred-oai-2 40% [40/100] · cred-oai-3 0% (parked) [0/100] — group total = ref weight',
     );
   });
 
@@ -111,5 +111,51 @@ describe('MultiCredentialEditor — group distribution readout (shares commissio
     expect(weight).not.toBeNull();
     expect(weight.getAttribute('aria-label')).toBe('Credential 1 weight');
     expect(weight.value).toBe('50');
+  });
+
+  it('S5 — a NON-parked member never renders as 0% (W_ref=1, 60/40: the old effective-weight rounding printed 1%/0%)', () => {
+    const { container } = render(
+      <MultiCredentialEditor
+        credentials={[{ credential_id: '', group_id: 'group-oai', weight: 1, position: 0 }]}
+        availableCredentials={creds}
+        availableGroups={groups}
+        loading={false}
+        onChange={vi.fn()}
+      />,
+    );
+    const line = distribution(container, 0);
+    expect(line).not.toBeNull();
+    // Raw S_i/Σ at ref weight 1 — the invariant: cred-oai-2's 40-share
+    // is a real slice and must NOT read "0%".
+    expect(line!.textContent).toBe(
+      '1 × shares ⇒ cred-oai-1 60% [60/100] · cred-oai-2 40% [40/100] · cred-oai-3 0% (parked) [0/100] — group total = ref weight',
+    );
+    expect(line!.textContent).not.toContain('cred-oai-2 0%');
+  });
+
+  it('S6 — the extreme-ratio case renders the <0.1% floor form (S_i=1, Σ=1e9 must not round to 0%)', () => {
+    const extremeGroups: CredentialGroup[] = [
+      {
+        id: 'group-extreme',
+        name: 'Extreme Pool',
+        provider: 'openai',
+        members: ['cred-oai-1', 'cred-oai-2'],
+        member_shares: { 'cred-oai-1': 999999999, 'cred-oai-2': 1 },
+      },
+    ];
+    const { container } = render(
+      <MultiCredentialEditor
+        credentials={[{ credential_id: '', group_id: 'group-extreme', weight: 50, position: 0 }]}
+        availableCredentials={creds}
+        availableGroups={extremeGroups}
+        loading={false}
+        onChange={vi.fn()}
+      />,
+    );
+    const line = distribution(container, 0);
+    expect(line).not.toBeNull();
+    expect(line!.textContent).toBe(
+      '50 × shares ⇒ cred-oai-1 100% [999999999/1000000000] · cred-oai-2 <0.1% [1/1000000000] — group total = ref weight',
+    );
   });
 });

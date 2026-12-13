@@ -18,9 +18,12 @@ import {
 // group's provider. The share guards mirror the server's exact-cover
 // contract (all-or-nothing, integer 0..1e9, sum > 0): if ANY share is
 // filled, EVERY filled member must have one, else the save is refused.
-// Omitting member_shares from the payload PRESERVES stored shares; the
-// explicit clear affordance sends `member_shares: {}` — the only path
-// that clears them back to legacy behaviour.
+// Omitting member_shares from the payload PRESERVES stored shares — but
+// omission is sent ONLY when the server holds no stored shares: blanking
+// every input while stored shares exist sends `member_shares: {}` (the
+// explicit clear, behind a visible pre-save note), and the clear
+// affordance stays visible while stored shares exist (gated on SERVER
+// state via initialData, never on the blankable local inputs).
 
 interface CredentialGroupFormProps {
   mode: 'add' | 'edit';
@@ -32,10 +35,11 @@ interface CredentialGroupFormProps {
     name: string;
     provider: string;
     members: string[];
-    // Optional on PURPOSE: when no share is filled the key is OMITTED so
-    // the payload is exactly {id,name,provider,members} (omission on the
-    // wire = PRESERVE stored shares). The deliberate clear affordance
-    // sends `member_shares: {}` (the only path that clears).
+    // Optional on PURPOSE: the key is OMITTED (legacy 4-key payload
+    // {id,name,provider,members}) when no share is filled AND the server
+    // holds no stored shares (omission on the wire = PRESERVE stored
+    // shares). The deliberate clear affordance AND a full blank-out while
+    // stored shares exist send `member_shares: {}` (explicit clear).
     member_shares?: Record<string, number>;
   }) => Promise<void>;
   onCancel: () => void;
@@ -65,6 +69,18 @@ export function CredentialGroupForm({
     initialData?.member_shares ?? {},
   );
   const [error, setError] = useState<string | null>(null);
+
+  // SERVER state — the shares the group holds in the store RIGHT NOW
+  // (seeded into the local `shares` state above). The clear affordance
+  // must NEVER disappear while these exist: blanking an input deletes a
+  // LOCAL key (handleShareChange), and a local-only gate hid the button
+  // exactly when a full blank-out made the explicit clear most needed —
+  // the save then omitted member_shares and the server PRESERVED the
+  // stored map (silent no-op with a success banner, or a 400
+  // exact-cover error with no visible remedy).
+  const hasStoredShares =
+    !!initialData?.member_shares &&
+    Object.keys(initialData.member_shares).length > 0;
 
   // Provider vocabulary — the single source of truth (useProviders).
   const { providers } = useProviders();
@@ -197,13 +213,26 @@ export function CredentialGroupForm({
     const memberShares = validateShares(base.members);
     if (memberShares === undefined) return; // share validation refused
 
+    // Payload branch table:
+    // - POPULATED: ≥1 share key among filled members, validated above
+    //   (exact cover, integer 0..1e9, Σ > 0) → sent as-is.
+    // - {} (explicit clear): the deliberate clear affordance fired
+    //   (handleClearShares), OR every input blanked while the SERVER
+    //   held stored shares — omission would PRESERVE them (silent no-op
+    //   with a success banner; the "clear with {} first" remedy in the
+    //   operator note below existed because the button used to vanish).
+    // - OMITTED: no share keys AND no stored server shares (create mode
+    //   / legacy group) → the legacy 4-key payload {id,name,provider,members}.
+    const allBlankOverStoredShares = memberShares === null && hasStoredShares;
     setError(null);
     try {
       await onSave({
         ...base,
-        // Omitted when no share is filled ⇒ {id,name,provider,members} —
-        // the legacy payload (server-side omission = preserve shares).
-        ...(memberShares !== null ? { member_shares: memberShares } : {}),
+        ...(memberShares !== null
+          ? { member_shares: memberShares }
+          : allBlankOverStoredShares
+            ? { member_shares: {} }
+            : {}),
       });
     } catch (e) {
       // The tab surfaces the failure in its status banner AND rethrows so
@@ -312,7 +341,16 @@ export function CredentialGroupForm({
           </p>
         )}
 
-        {Object.keys(shares).length > 0 && (
+        {hasStoredShares && Object.keys(shares).length === 0 && (
+          <p
+            class="text-xs text-amber-300 bg-amber-900/20 border border-amber-800/60 rounded-md p-2"
+            data-testid="credential-group-shares-clear-note"
+          >
+            All share inputs are blank: saving will send member_shares {'{}'} and CLEAR the stored shares (legacy ref × N weighting returns).
+          </p>
+        )}
+
+        {(Object.keys(shares).length > 0 || hasStoredShares) && (
           <button
             type="button"
             onClick={handleClearShares}
