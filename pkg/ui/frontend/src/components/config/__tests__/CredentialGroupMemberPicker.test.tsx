@@ -86,7 +86,7 @@ describe('CredentialGroupMemberPicker (credential-groups commission)', () => {
     expect(values[0]).toBe('');
   });
 
-  it('D1 — switching the provider swaps the offered credentials', () => {
+  it('D9 — switching the provider swaps the offered credentials', () => {
     const { container } = render(<Harness provider="minimax" />);
     fireEvent.click(container.querySelector('[data-testid="credential-group-member-add"]')!);
 
@@ -169,7 +169,7 @@ describe('CredentialGroupMemberPicker (credential-groups commission)', () => {
     expect(own.disabled).toBe(false);
   });
 
-  it('D2 — the member rows render the enriched member label', () => {
+  it('D10 — the member rows render the enriched member label', () => {
     const { container } = render(<Harness initial={['cred-oai-2']} />);
     expect(container.querySelector('[data-testid="credential-group-member-row-0"]')!.textContent).toContain(
       'cred-oai-2 (openai)',

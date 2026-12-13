@@ -96,6 +96,7 @@ export function CredentialGroupForm({
         delete next[credentialId];
       } else {
         const parsed = Number(raw);
+        // NaN is the DELIBERATE invalid sentinel: unparseable input must surface at submit-time validation, never coerce.
         next[credentialId] = Number.isFinite(parsed) ? parsed : NaN;
       }
       return next;
@@ -154,8 +155,9 @@ export function CredentialGroupForm({
   // Client mirror of the server's exact-cover share contract
   // (ErrCredentialGroupSharesInvalid → 400). Only members of the CURRENT
   // list participate: stale keys (a removed or re-pointed row) are
-  // dropped here, never sent. Returns null when NO share is filled —
-  // that is the legacy path and the payload must omit the key entirely.
+  // dropped here, never sent. Sentinel convention mirrors validateBase:
+  // null = REFUSED (the save must not proceed), undefined = NO share is
+  // filled — the legacy path and the payload must omit the key entirely.
   const validateShares = (
     filled: string[],
   ): Record<string, number> | null | undefined => {
@@ -163,7 +165,7 @@ export function CredentialGroupForm({
       Object.prototype.hasOwnProperty.call(shares, memberId),
     );
     if (configured.length === 0) {
-      return null;
+      return undefined;
     }
     // Exact cover: every filled member must have a share.
     for (const memberId of filled) {
@@ -171,7 +173,7 @@ export function CredentialGroupForm({
         setError(
           `Member ${memberId} is missing a share — save is refused unless every filled member has a share (shares must cover exactly the current members)`,
         );
-        return undefined;
+        return null;
       }
     }
     const out: Record<string, number> = {};
@@ -180,28 +182,30 @@ export function CredentialGroupForm({
       const share = shares[memberId];
       if (!Number.isInteger(share)) {
         setError(
-          `credential group share for member "${memberId}" must be a whole number, got ${share}`,
+          `credential group share for member "${memberId}" must be a whole number, ${
+            Number.isFinite(share) ? `got ${share}` : 'got an invalid number'
+          }`,
         );
-        return undefined;
+        return null;
       }
       if (share < 0) {
         setError(
           `credential group share for member "${memberId}" must be >= 0, got ${share}`,
         );
-        return undefined;
+        return null;
       }
       if (share > MAX_SHARE) {
         setError(
           `credential group share for member "${memberId}" must be <= ${MAX_SHARE}, got ${share}`,
         );
-        return undefined;
+        return null;
       }
       out[memberId] = share;
       sum += share;
     }
     if (sum <= 0) {
       setError('Set at least one share above 0, or clear all shares');
-      return undefined;
+      return null;
     }
     return out;
   };
@@ -211,7 +215,7 @@ export function CredentialGroupForm({
     const base = validateBase();
     if (!base) return;
     const memberShares = validateShares(base.members);
-    if (memberShares === undefined) return; // share validation refused
+    if (memberShares === null) return; // share validation refused
 
     // Payload branch table:
     // - POPULATED: ≥1 share key among filled members, validated above
@@ -219,16 +223,16 @@ export function CredentialGroupForm({
     // - {} (explicit clear): the deliberate clear affordance fired
     //   (handleClearShares), OR every input blanked while the SERVER
     //   held stored shares — omission would PRESERVE them (silent no-op
-    //   with a success banner; the "clear with {} first" remedy in the
-    //   operator note below existed because the button used to vanish).
+    //   with a success banner; the Clear-all-shares button below always
+    //   offers the {} clear, so the remedy is always visible).
     // - OMITTED: no share keys AND no stored server shares (create mode
     //   / legacy group) → the legacy 4-key payload {id,name,provider,members}.
-    const allBlankOverStoredShares = memberShares === null && hasStoredShares;
+    const allBlankOverStoredShares = memberShares === undefined && hasStoredShares;
     setError(null);
     try {
       await onSave({
         ...base,
-        ...(memberShares !== null
+        ...(memberShares !== undefined
           ? { member_shares: memberShares }
           : allBlankOverStoredShares
             ? { member_shares: {} }
@@ -382,8 +386,9 @@ export function CredentialGroupForm({
             weight (the WARN is the signal).
           </p>
           <p>
-            Gotcha: if shares were edited out-of-band and the group refuses
-            edits, clear them with {'{}'} first, then set fresh shares.
+            Shares can also be edited out-of-band (direct SQL); the
+            Clear-all-shares button below always offers the {'{}'} clear, and
+            the ≤60s reconcile heals out-of-band edits with a WARN.
           </p>
           <p>
             No restart: new conversations use the new split immediately; pinned

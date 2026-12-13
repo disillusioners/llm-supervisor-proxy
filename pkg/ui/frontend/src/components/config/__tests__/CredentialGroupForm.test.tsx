@@ -6,7 +6,9 @@ import type { Credential, Provider } from '../../../types';
 // credential-groups commission (2026-11-16) — the credential-group
 // form: provider vocabulary, provider-filtered member picker, the
 // submit-time guards (missing id/name, empty member list, duplicate
-// member, missing member, cross-provider member) and the save payload.
+// member, missing member, cross-provider member)
+// and the member-share guards (exact cover, 0..1e9 integers, sum > 0, explicit clear)
+// and the save payload. (shares: 2026-12-13)
 
 const mockProviders: Provider[] = [
   { type: 'openai', name: 'OpenAI', base_url: 'https://api.openai.com/v1', color: 'green' },
@@ -460,7 +462,9 @@ describe('CredentialGroupForm (credential-groups commission)', () => {
     expect(text).toContain('a shares group with only ONE unparked member collapses to that single credential');
     expect(text).toContain('the aggregate lands below the group');
     expect(text).toContain('the WARN is the signal');
-    expect(text).toContain('clear them with {} first, then set fresh shares');
+    expect(text).toContain(
+      'the Clear-all-shares button below always offers the {} clear, and the ≤60s reconcile heals out-of-band edits with a WARN',
+    );
     expect(text).toContain('new conversations use the new split immediately');
     expect(text).toContain('pinned conversations move within 30 minutes');
   });
@@ -590,7 +594,7 @@ describe('CredentialGroupForm (credential-groups commission)', () => {
     });
   });
 
-  it('R5 — a member whose provider differs only in case is accepted (case-insensitive provider compare)', async () => {
+  it('C19 — a member whose provider differs only in case is accepted (case-insensitive provider compare)', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     const credsCase: Credential[] = [
       ...mockCredentials,
@@ -627,7 +631,7 @@ describe('CredentialGroupForm (credential-groups commission)', () => {
     });
   });
 
-  it('C6 — a missing ID is rejected at submit', () => {
+  it('C18 — a missing ID is rejected at submit', () => {
     const onSave = vi.fn();
     const { container } = render(
       <CredentialGroupForm
