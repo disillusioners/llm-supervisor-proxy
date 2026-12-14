@@ -54,11 +54,13 @@ var newProviderClient = providers.NewProvider
 // providers.NewProvider directly.
 //
 // api-type-01 (2026-12-11): the seam is reached with "responses" from
-// EITHER leg — the secondary leg of a row with a secondary upstream (v211)
-// or the primary leg of a row with NO secondary upstream (the model's own
-// upstream speaks the Responses wire). Every other call still passes "" on
-// the primary path and the normalized secondary value on the secondary
-// path, so the "" lane stays byte-identical to v211.
+// EVERY leg of a responses-flagged row (dual-wire-upstream D1 — the
+// attempted row determines the wire): the non-secondary leg — main,
+// fallback hop or cred-failover — whether or not the row also names a
+// secondary upstream, and the secondary hedge leg when it does (v211).
+// Rows whose flag is not "responses" still pass "" on the primary path
+// and the normalized swap-read value on the secondary path, so the ""
+// lane stays byte-identical to v211.
 var newProviderClientWithAPIType = func(providerType, apiKey, baseURL, apiType string) (providers.Provider, error) {
 	if apiType == models.APITypeResponses {
 		return providers.NewProviderWithAPIType(providerType, apiKey, baseURL, apiType)
@@ -623,8 +625,9 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 				// api_type — D2), so no second lookup is needed.
 				attemptSourceRowFlagged = modelConfig.APIType != ""
 				// api-type-01: this attempt is on the SECONDARY leg — the
-				// leg the flag binds to when the row HAS a secondary
-				// upstream.
+				// swap moved the model to the row's SecondaryUpstreamModel,
+				// and the row's api_type binds EVERY leg of the row (D1);
+				// the swap's read above already carried that wire (D2).
 				secondaryLeg = true
 				log.Printf("[SECONDARY] Using secondary upstream model %s instead of %s for model %s (api_type=%s)",
 					internalModel, modelConfig.InternalModel, req.modelID, apiType)
@@ -739,16 +742,20 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		internalModel = resolved.InternalModel
 	}
 
-	// E4/T1.16 — the responses lane is active ONLY on the leg whose binding
-	// carries the "responses" wire protocol:
+	// E4/T1.16 — the responses lane is active on EVERY leg of a row whose
+	// api_type carries the "responses" wire protocol (dual-wire-upstream
+	// D1 — the attempted row determines the wire):
 	//
-	//   - the SECONDARY leg of a row with a secondary upstream (v211 — the
-	//     secondary binding's wire protocol);
-	//   - the PRIMARY leg of a row with NO secondary upstream (api-type-01
-	//     — the model's own upstream speaks the Responses wire).
+	//   - the non-secondary leg — main, fallback hop or cred-failover —
+	//     of a "responses" row, with or without a secondary upstream
+	//     (api-type-01: primaryResponses below, read from the row the
+	//     attempt serves — req.modelID);
+	//   - the SECONDARY leg of such a row (v211 — the swap read the row's
+	//     own flag into apiType, D2).
 	//
-	// Every other binding leaves this false, so the seam routes through the
-	// newProviderClient VAR and the lane stays byte-identical to v211.
+	// A row whose flag does NOT carry "responses" leaves this false, so the
+	// seam routes through the newProviderClient VAR and the lane stays
+	// byte-identical to v211.
 	//
 	// primaryResponses is the api-type-01 branch. dual-wire-upstream:
 	// it is LIVE for any row whose api_type is "responses" on a
