@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
+import { useState } from 'preact/hooks';
 import { ModelsTab } from '../ModelsTab';
 import type { Model, Credential, CredentialGroup } from '../../../types';
 
@@ -225,5 +226,171 @@ describe('ModelsTab — api_type payload (FE-3, FE-8b)', () => {
     const updated = (onUpdateModel as Mock).mock.calls[0][1];
     expect(updated.api_type).toBe('responses');
     expect(updated.secondary_upstream_model).toBe('');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DUAL-WIRE (P4, wi-2ff031d4) — per-row wire badge + server-400 surfacing.
+// ---------------------------------------------------------------------------
+
+function singleWireBadge(container: any): HTMLElement | null {
+  // The badge is a descendant of the model row container. A single-row render
+  // is unambiguous; for multi-row renders the caller asserts on the ORDERED
+  // list via rowWireBadges.
+  const rows = Array.from(container.querySelectorAll('[data-testid="model-row-wire-badge"]')) as HTMLElement[];
+  return rows.length === 1 ? rows[0] : null;
+}
+
+function rowWireBadges(container: any): string[] {
+  return (Array.from(container.querySelectorAll('[data-testid="model-row-wire-badge"]')) as HTMLElement[]).map(
+    (b) => (b.textContent || '').trim(),
+  );
+}
+
+describe('ModelsTab — dual-wire per-row wire badge (wi-2ff031d4)', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+  });
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  const baseProps = (overrides: Partial<Record<string, any>> = {}) => ({
+    models: [] as Model[],
+    onAddModel: vi.fn().mockResolvedValue(undefined),
+    onUpdateModel: vi.fn().mockResolvedValue(undefined),
+    onDeleteModel: vi.fn().mockResolvedValue(undefined),
+    onToggleModel: vi.fn().mockResolvedValue(undefined),
+    onCopyModel: vi.fn().mockResolvedValue(undefined),
+    status: null,
+    setStatus: vi.fn(),
+    ...overrides,
+  });
+
+  it('responses row renders a badge showing its own wire: "responses"', () => {
+    const model: Model = {
+      id: 'm-resp',
+      name: 'Resp',
+      enabled: true,
+      fallback_chain: [],
+      kind: 'chat',
+      api_type: 'responses',
+    } as any;
+    const { container } = render(<ModelsTab {...baseProps({ models: [model] })} />);
+    const badge = singleWireBadge(container);
+    expect(badge).not.toBeNull();
+    expect((badge!.textContent || '').trim()).toBe('responses');
+    expect(badge!.getAttribute('title')).toBe('upstream wire of this row — applies on every leg');
+    expect(badge!.getAttribute('aria-label')).toBe('upstream wire of this row — applies on every leg');
+  });
+
+  it('chat row renders "chat_completions"; absent api_type normalizes to chat_completions', () => {
+    const chat: Model = {
+      id: 'm-chat',
+      name: 'Chat',
+      enabled: true,
+      fallback_chain: [],
+      kind: 'chat',
+      api_type: 'chat_completions',
+    } as any;
+    const legacy: Model = {
+      id: 'm-legacy',
+      name: 'Legacy',
+      enabled: true,
+      fallback_chain: [],
+    } as any;
+    const { container } = render(<ModelsTab {...baseProps({ models: [chat, legacy] })} />);
+    // ordered per-row: both rows carry a badge
+    expect(rowWireBadges(container)).toEqual(['chat_completions', 'chat_completions']);
+  });
+
+  it('no badge on kinds where api_type is not applicable — image-gen / decision / group rows are excluded from this tab (ValidateAPIType kind guard)', () => {
+    const models: Model[] = [
+      { id: 'm-img', name: 'Img', enabled: true, fallback_chain: [], kind: 'image-gen' } as any,
+      { id: 'm-dec', name: 'Dec', enabled: true, fallback_chain: [], kind: 'decision' } as any,
+      { id: 'm-grp', name: 'Grp', enabled: true, fallback_chain: [], kind: 'group' } as any,
+    ];
+    const { container } = render(<ModelsTab {...baseProps({ models })} />);
+    // the chat-tab client filter (C-16) excludes all three kinds — no rows,
+    // hence no badges: api_type is meaningless on those kinds' rows
+    expect(container.textContent).toContain('No models configured');
+    expect(container.querySelectorAll('[data-testid="model-row-wire-badge"]').length).toBe(0);
+  });
+
+  it('badge shows the LANDED row wire per row (two rows -> two badges, each its own wire)', () => {
+    const models: Model[] = [
+      { id: 'm-a', name: 'A', enabled: true, fallback_chain: [], kind: 'chat', api_type: 'responses' } as any,
+      { id: 'm-b', name: 'B', enabled: true, fallback_chain: [], kind: undefined, api_type: 'chat_completions' } as any,
+    ];
+    const { container } = render(<ModelsTab {...baseProps({ models })} />);
+    expect(rowWireBadges(container)).toEqual(['responses', 'chat_completions']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AC2(e): the server's 400 body text reaches the form's existing error
+// surface. Save path: ModelForm.handleSubmit -> onSave = handleSaveModel ->
+// onAddModel (useApi addModel throws Error(body.error) on HTTP 400,
+// useApi.ts:39-40) -> handleSaveModel catch (:146-147) -> setStatus ->
+// rendered by the page container (SettingsPage addToast lane). The harness
+// below renders status EXACTLY like the container lane does.
+// ---------------------------------------------------------------------------
+const DISTINCTIVE_400_BODY = 'E2E-400-BODY: api_type responses not supported for minimax credential';
+
+describe('ModelsTab — server 400 body text reaches the error surface (wi-2ff031d4 AC2e)', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+  });
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  function StatusHost(props: { onAddModel: (m: any) => Promise<void> }) {
+    const [status, setStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+    return (
+      <>
+        <ModelsTab
+          models={[]}
+          onAddModel={props.onAddModel}
+          onUpdateModel={vi.fn()}
+          onDeleteModel={vi.fn()}
+          onToggleModel={vi.fn()}
+          onCopyModel={vi.fn()}
+          status={status}
+          setStatus={setStatus}
+        />
+        {status && (
+          <div role="alert" data-testid="status-toast">{status.message}</div>
+        )}
+      </>
+    );
+  }
+
+  it('a rejected save (HTTP 400 with {"error": body}) surfaces the distinctive body string in the document', async () => {
+    const onAddModel = vi.fn().mockRejectedValue(new Error(DISTINCTIVE_400_BODY));
+    const { container } = render(<StatusHost onAddModel={onAddModel} />);
+    // open the add form
+    const addBtn = Array.from(container.querySelectorAll('button')).find(
+      (b: any) => b.textContent && b.textContent.includes('Add Model'),
+    ) as HTMLButtonElement;
+    fireEvent.click(addBtn);
+    await waitFor(() => {
+      if (!container.querySelector('[data-testid="model-form-submit"]')) {
+        throw new Error('form not open yet');
+      }
+    });
+    // fill the required fields so the submit button is enabled (isValid),
+    // then submit — onAddModel rejects with the distinctive 400 body
+    fillBase(container);
+    fireEvent.click(container.querySelector('[data-testid="model-form-submit"]') as HTMLButtonElement);
+    // the distinctive server body text is IN THE DOCUMENT (the existing
+    // onStatus/setStatus error surface — the toast lane)
+    await waitFor(() => {
+      const toast = document.querySelector('[data-testid="status-toast"]');
+      if (!toast) throw new Error('error surface not rendered yet');
+      expect(toast.textContent).toContain(DISTINCTIVE_400_BODY);
+    });
   });
 });

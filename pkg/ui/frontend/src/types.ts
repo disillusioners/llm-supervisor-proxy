@@ -145,8 +145,11 @@ export type ProxyConfig = AppConfig;
 export type InternalProvider = 'openai' | 'zhipu' | 'azure' | 'zai' | 'minimax' | '9router' | 'grok' | 'deepseek' | 'opencode' | 'opencode-go' | 'typesafe' | 'lightllm' | 'openrouter';
 
 /** ApiType is the upstream wire protocol of a model — a MODEL-LEVEL property
- *  (independent of secondary_upstream_model): it applies to the secondary
- *  upstream when one is set, otherwise to the model's own (primary) upstream. */
+ *  (dual-wire ruling, wi-2ff031d4): it applies to this row on EVERY leg — the
+ *  primary upstream and the secondary model share it. Main =
+ *  normalizeApiType(api_type) ALWAYS (secondary present or not); the
+ *  secondary leg INHERITS the row's api_type; a fallback hop uses the LANDED
+ *  row's api_type (not a property of this row). */
 export type ApiType = 'chat_completions' | 'responses';
 
 export interface Model {
@@ -180,11 +183,12 @@ export interface Model {
   internal_base_url?: string; // Base URL override (optional)
   internal_model?: string;     // Actual model name at provider
   secondary_upstream_model?: string; // Alternative upstream model for retries
-  // Upstream wire protocol — MODEL-LEVEL, independent of
-  // secondary_upstream_model (wi-ac82df5d; model-level ruling 2026-12-11).
+  // Upstream wire protocol — MODEL-LEVEL (dual-wire ruling, wi-2ff031d4).
+  // Applies to this row on EVERY leg — the primary upstream and the secondary
+  // model share it: main = normalizeApiType(api_type) ALWAYS (secondary
+  // present or not), the secondary leg INHERITS the row's api_type, and a
+  // fallback hop uses the LANDED row's api_type.
   // 'chat_completions' (default) = /v1/chat/completions; 'responses' = /v1/responses.
-  // Applies to the SECONDARY leg when a secondary upstream is set, otherwise
-  // to the model's own (primary) leg.
   // Absent/null/empty resolves to 'chat_completions' (legacy default, no migration).
   api_type?: ApiType;
   // Release stream chunk deadline

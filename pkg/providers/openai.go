@@ -53,6 +53,16 @@ type OpenAIProvider struct {
 	// kind-checked attribution seam, so every other provider is
 	// structurally untouched (Zen UA commission).
 	openCodeZen bool
+	// chatToResponsesConverter marks an upstream that reaches the
+	// Responses API through a chat→Responses conversion (D5,
+	// dual-wire-upstream): such an upstream rejects a non-string
+	// tool-result content on the CHAT wire, so the proxy stringifies
+	// tool outputs before they leave (NormalizeChatToolOutput at the
+	// D5 call site, race_executor.go). Set ONLY by the factory's
+	// ProviderOpencodeGo case (the one proven converter); every other
+	// provider keeps the pass-through chat wire. Read by the optional
+	// ChatToResponsesConverter capability interface (capabilities.go).
+	chatToResponsesConverter bool
 	// attribution carries the provider-native OpenCode attribution
 	// headers (session and/or UA). Set via SetSessionAttribution
 	// (kind-checked); nil ⇒ no attribution headers are stamped
@@ -107,6 +117,23 @@ func (p *OpenAIProvider) SetSessionAttribution(a SessionAttribution) {
 	}
 	attribution := a
 	p.attribution = &attribution
+}
+
+// ChatToResponsesConverter reports whether this provider reaches the
+// Responses API through a chat→Responses conversion (D5, dual-wire-
+// upstream). Such an upstream validates tool-result content as a STRING
+// on the chat wire, so the race executor normalises tool outputs at the
+// D5 call site before they leave (providers.NormalizeChatToolOutput).
+//
+// Optional capability, asserted by the call site with the nil-safe
+// interface-assertion pattern (the DebugContextSetter / RepairerSetter
+// precedent): a provider that does not implement it simply reports no
+// converter and keeps the byte-identical pass-through chat wire. True
+// ONLY for the opencode-go flavour (factory ProviderOpencodeGo case —
+// the one proven converter); plain OpenAI and every other provider
+// report false.
+func (p *OpenAIProvider) ChatToResponsesConverter() bool {
+	return p.chatToResponsesConverter
 }
 
 // Name returns the provider name

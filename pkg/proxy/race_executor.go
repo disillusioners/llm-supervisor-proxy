@@ -54,11 +54,13 @@ var newProviderClient = providers.NewProvider
 // providers.NewProvider directly.
 //
 // api-type-01 (2026-12-11): the seam is reached with "responses" from
-// EITHER leg — the secondary leg of a row with a secondary upstream (v211)
-// or the primary leg of a row with NO secondary upstream (the model's own
-// upstream speaks the Responses wire). Every other call still passes "" on
-// the primary path and the normalized secondary value on the secondary
-// path, so the "" lane stays byte-identical to v211.
+// EVERY leg of a responses-flagged row (dual-wire-upstream D1 — the
+// attempted row determines the wire): the non-secondary leg — main,
+// fallback hop or cred-failover — whether or not the row also names a
+// secondary upstream, and the secondary hedge leg when it does (v211).
+// Rows whose flag is not "responses" still pass "" on the primary path
+// and the normalized swap-read value on the secondary path, so the ""
+// lane stays byte-identical to v211.
 var newProviderClientWithAPIType = func(providerType, apiKey, baseURL, apiType string) (providers.Provider, error) {
 	if apiType == models.APITypeResponses {
 		return providers.NewProviderWithAPIType(providerType, apiKey, baseURL, apiType)
@@ -545,13 +547,16 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	//
 	// api-type-01 (2026-12-11) — api_type is a MODEL-LEVEL property and is
 	// EFFECTIVE ON ITS OWN: it names the wire protocol the model's upstream
-	// speaks, INDEPENDENT of secondary_upstream_model. It binds to exactly
-	// ONE leg:
+	// speaks, INDEPENDENT of secondary_upstream_model. dual-wire-upstream
+	// (2026-12-14, Emperor clarification: the row being attempted
+	// determines the upstream protocol) — it binds to EVERY leg of the row:
 	//
-	//   - the row HAS a secondary upstream ⇒ the SECONDARY leg binds it
-	//     (the PRIMARY leg of such a row stays on the plain
-	//     chat-completions wire — byte-identical to v211);
-	//   - the row has NO secondary upstream  ⇒ the PRIMARY leg binds it.
+	//   - the row HAS a secondary upstream ⇒ BOTH legs ride the row's
+	//     wire: the PRIMARY leg reads it in the read block below (the old
+	//     SecondaryUpstreamModel guard is gone), the SECONDARY leg already
+	//     read it in the swap (D2);
+	//   - the row has NO secondary upstream ⇒ the PRIMARY leg binds it
+	//     (unchanged).
 	//
 	// primaryAPIType is the PRIMARY leg's binding (read below in a
 	// CONFIGURATION-SCOPED step: a cache-enabled hit is an in-memory RLock
@@ -567,6 +572,19 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	var apiType string
 	var primaryAPIType string
 	var secondaryLeg bool
+
+	// attemptSourceRowFlagged carries the RAW (pre-normalisation)
+	// api_type presence of the row this attempt is serving — the D6
+	// marker's `source` derivation (`row_flag` vs `default`). It is
+	// captured INSIDE the two existing row reads (the secondary swap
+	// below and the primary-leg read further down), so the marker
+	// needs NO additional model lookup: the doomed-attempt
+	// zero-lookups contract (race_api_type_doomed_attempt_test.go)
+	// pins exactly one lookup per live attempt. Deriving `source`
+	// from the normalised leg apiType instead would mislabel EVERY
+	// leg `row_flag` — NormalizeAPIType never returns "" — hence the
+	// dedicated raw capture.
+	var attemptSourceRowFlagged bool
 
 	var internalModel string
 	var resolved models.ResolvedCredential
@@ -601,9 +619,15 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 				// the model-name swap, so apiType and internalModel always
 				// describe the same (secondary) binding.
 				apiType = models.NormalizeAPIType(modelConfig.APIType)
+				// D6: the raw flag of the row this (secondary-leg)
+				// attempt serves. The row is the SAME one the swap
+				// read (the secondary inherits the row's own
+				// api_type — D2), so no second lookup is needed.
+				attemptSourceRowFlagged = modelConfig.APIType != ""
 				// api-type-01: this attempt is on the SECONDARY leg — the
-				// leg the flag binds to when the row HAS a secondary
-				// upstream.
+				// swap moved the model to the row's SecondaryUpstreamModel,
+				// and the row's api_type binds EVERY leg of the row (D1);
+				// the swap's read above already carried that wire (D2).
 				secondaryLeg = true
 				log.Printf("[SECONDARY] Using secondary upstream model %s instead of %s for model %s (api_type=%s)",
 					internalModel, modelConfig.InternalModel, req.modelID, apiType)
@@ -659,13 +683,18 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 
 	// api-type-01 — the PRIMARY leg's binding. Read ONLY when this attempt
 	// is on the PRIMARY leg (the secondary block above did not swap the
-	// model) and ONLY for a row with NO secondary upstream: a row WITH one
-	// binds api_type to the secondary leg, so its primary leg stays on the
-	// plain chat-completions wire (byte-identical to v211).
+	// model), for the row the attempt SERVES — req.modelID: the requested
+	// row on a main attempt, the hop's row on a fallback, the member row
+	// on a group lane. dual-wire-upstream (2026-12-14, Emperor
+	// clarification: the row being attempted determines the upstream
+	// protocol): the old `mc.SecondaryUpstreamModel == ""` clause is GONE —
+	// a row WITH a secondary upstream now binds its PRIMARY leg to its own
+	// api_type too, exactly like the secondary leg already did (D2).
 	//
 	// Placement: AFTER the resolution bail above, so an attempt that failed
 	// credential resolution returns before this read — a doomed attempt
-	// pays no model lookup (and emits no [API-TYPE] log).
+	// pays no model lookup (and never reaches provider construction, so it
+	// emits no [API-TYPE] marker either).
 	//
 	// The read is CONFIGURATION-SCOPED. directGetModel is the SAME accessor
 	// the secondary path uses. On the default cache-enabled path
@@ -683,11 +712,14 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// empty flag never reaches NormalizeAPIType, never leaves this block
 	// with a non-empty binding, and never reaches the responses lane.
 	if !secondaryLeg && cfg.ModelsConfig != nil {
-		if mc := directGetModel(cfg, req.modelID); mc != nil && mc.SecondaryUpstreamModel == "" && mc.APIType != "" {
+		if mc := directGetModel(cfg, req.modelID); mc != nil && mc.APIType != "" {
 			primaryAPIType = models.NormalizeAPIType(mc.APIType)
-			if primaryAPIType == models.APITypeResponses {
-				log.Printf("[API-TYPE] model %s: primary leg uses the responses wire (api_type=responses, no secondary upstream)", req.modelID)
-			}
+			// D6: the raw row flag this (primary-leg) attempt
+			// serves — captured on the SAME read (no second
+			// lookup); the pre-construction [API-TYPE] log that
+			// used to live here moved BELOW provider construction
+			// so it can report the wire actually used.
+			attemptSourceRowFlagged = mc.APIType != ""
 		}
 	}
 
@@ -710,30 +742,35 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		internalModel = resolved.InternalModel
 	}
 
-	// E4/T1.16 — the responses lane is active ONLY on the leg whose binding
-	// carries the "responses" wire protocol:
+	// E4/T1.16 — the responses lane is active on EVERY leg of a row whose
+	// api_type carries the "responses" wire protocol (dual-wire-upstream
+	// D1 — the attempted row determines the wire):
 	//
-	//   - the SECONDARY leg of a row with a secondary upstream (v211 — the
-	//     secondary binding's wire protocol);
-	//   - the PRIMARY leg of a row with NO secondary upstream (api-type-01
-	//     — the model's own upstream speaks the Responses wire).
+	//   - the non-secondary leg — main, fallback hop or cred-failover —
+	//     of a "responses" row, with or without a secondary upstream
+	//     (api-type-01: primaryResponses below, read from the row the
+	//     attempt serves — req.modelID);
+	//   - the SECONDARY leg of such a row (v211 — the swap read the row's
+	//     own flag into apiType, D2).
 	//
-	// Every other binding leaves this false, so the seam routes through the
-	// newProviderClient VAR and the lane stays byte-identical to v211.
+	// A row whose flag does NOT carry "responses" leaves this false, so the
+	// seam routes through the newProviderClient VAR and the lane stays
+	// byte-identical to v211.
 	//
-	// primaryResponses is the api-type-01 branch. It is DEAD CODE until a
-	// row carries api_type=responses WITHOUT a secondary upstream:
-	// primaryAPIType is only ever non-empty when the stored flag is
-	// non-empty, and only "responses" opens the branch.
+	// primaryResponses is the api-type-01 branch. dual-wire-upstream:
+	// it is LIVE for any row whose api_type is "responses" on a
+	// non-secondary attempt — with or without a secondary upstream
+	// (primaryAPIType is only ever non-empty when the stored flag is
+	// non-empty, and only "responses" opens the branch).
 	primaryResponses := !secondaryLeg && primaryAPIType == models.APITypeResponses
 	useResponses := (useSecondary && apiType == models.APITypeResponses) || primaryResponses
 
-	// The construction seam's apiType argument keeps its v211 semantics:
-	// "" on the primary path, the normalized SECONDARY binding's value on
-	// the secondary path. The PRIMARY leg passes "responses" ONLY when the
-	// primary leg is the binding that carries the responses wire — every
-	// other primary-leg row keeps passing "" (never "chat_completions"), so
-	// the "" lane stays byte-identical to v211.
+	// The construction seam's apiType argument: "" on a primary path
+	// whose row carries no responses flag (never "chat_completions" —
+	// the "" lane stays byte-identical to v211 for those rows), the
+	// normalized SECONDARY binding's value on the secondary path, and
+	// "responses" on a primary leg whose ROW binds the responses wire —
+	// with or without a secondary upstream (dual-wire-upstream D1).
 	seamAPIType := apiType
 	if primaryResponses {
 		seamAPIType = models.APITypeResponses
@@ -746,6 +783,61 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	if err != nil {
 		return fmt.Errorf("failed to create provider: %w", err)
 	}
+
+	// D6 (dual-wire-upstream) — ONE [API-TYPE] marker per attempt, emitted
+	// AFTER provider construction so `wire` reports the wire ACTUALLY used
+	// (a construction failure returns above with zero markers: the error
+	// path is the signal). Replaces the pre-construction log in the
+	// primary-leg read block.
+	//
+	// Field derivations:
+	//   client_model  — the row this attempt serves (req.modelID: the
+	//                   coordinator's pick; on a group lane the MEMBER row).
+	//   internal_model— the upstream model name after the leg's swap
+	//                   (the secondary name on a secondary attempt).
+	//   leg           — main | secondary | fallback | cred-failover. A
+	//                   "second" attempt whose swap did not happen serves
+	//                   the primary binding, so it reports main.
+	//   wire          — NormalizeAPIType(seamAPIType): post-construction
+	//                   truth (seam "" ⇒ chat_completions).
+	//   provider      — the provider identity the client was built for.
+	//   norm          — the normalisation actually applied on this
+	//                   attempt: wire_stringify on the responses lane
+	//                   (the adapter stringifies inherently — NOT none),
+	//                   chat_stringify when the D5 call site below will
+	//                   normalise (chat wire + proven converter), none
+	//                   otherwise.
+	//   source        — row_flag | default, from the RAW (pre-
+	//                   normalisation) row flag captured during the
+	//                   existing reads above (attemptSourceRowFlagged):
+	//                   deriving it from the normalised leg apiType
+	//                   would mislabel every leg row_flag.
+	chatWireConverter := false
+	if conv, ok := providerClient.(providers.ChatToResponsesConverter); ok {
+		chatWireConverter = conv.ChatToResponsesConverter()
+	}
+	attemptLeg := "main"
+	switch {
+	case secondaryLeg:
+		attemptLeg = "secondary"
+	case req.modelType == modelTypeCredFailover:
+		attemptLeg = "cred-failover"
+	case req.modelType == modelTypeFallback:
+		attemptLeg = "fallback"
+	}
+	attemptNorm := "none"
+	switch {
+	case useResponses:
+		attemptNorm = "wire_stringify"
+	case chatWireConverter:
+		attemptNorm = "chat_stringify"
+	}
+	attemptSource := "default"
+	if attemptSourceRowFlagged {
+		attemptSource = "row_flag"
+	}
+	log.Printf(apiTypeMarkerFormat,
+		req.modelID, internalModel, attemptLeg, models.NormalizeAPIType(seamAPIType), provider, attemptNorm, attemptSource)
 
 	// opencode-go attribution (opencode-go commission): attach the
 	// provider-native x-opencode-session + User-Agent headers. Kind-
@@ -798,6 +890,30 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	providerReq, err := convertToProviderRequest(bodyMap, internalModel)
 	if err != nil {
 		return fmt.Errorf("failed to convert request: %w", err)
+	}
+
+	// D5 (dual-wire-upstream) — chat-wire tool-output normalisation for a
+	// chat→Responses converter upstream (opencode-go). Such an upstream
+	// rejects a non-string tool-result content on the CHAT wire, so every
+	// tool-role message's content is stringified through
+	// providers.NormalizeChatToolOutput (the responses wire's own
+	// rendering) BEFORE the request leaves. Gated on !useResponses: the
+	// Responses lane stringifies inherently (norm=wire_stringify), and a
+	// converter is never consulted there. Providers without the optional
+	// ChatToResponsesConverter capability (chatWireConverter=false) keep
+	// the byte-identical pass-through — the typed messages are not
+	// touched at all.
+	//
+	// Placement: on the TYPED request (the sole producer of the outbound
+	// body), NOT on the raw bodyMap — the raw map feeds the translator
+	// gates above and the events replay; mutating it here would change
+	// what those consumers see.
+	if !useResponses && chatWireConverter {
+		for i := range providerReq.Messages {
+			if providerReq.Messages[i].Role == "tool" {
+				providerReq.Messages[i].Content = providers.NormalizeChatToolOutput(providerReq.Messages[i].Content, chatWireConverter)
+			}
+		}
 	}
 
 	// P1-8(d) on race-internal (typed-field setter — the remaining twin

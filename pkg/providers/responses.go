@@ -534,6 +534,40 @@ func responsesMapToolOutput(content any) string {
 	return strings.Join(rendered, "\n")
 }
 
+// NormalizeChatToolOutput renders a tool-role message's content for an
+// upstream that reaches the Responses API through a chat→Responses
+// conversion (D5, dual-wire-upstream). Such an upstream rejects the
+// spec-legal parts ARRAY in a tool message's content on the CHAT wire
+// (input/N/output-shaped validation), so the executor stringifies the
+// content before it leaves — the SAME rendering the Responses wire
+// itself uses (responsesMapToolOutput: a string stays a string, text
+// parts join in order with "\n", a surviving image part renders as its
+// single-line Responses-wire JSON, a parts array that maps to no part
+// at all becomes the empty string, anything else rides as its JSON
+// text — but that object/other branch is reachable ONLY from DIRECT
+// callers of this helper: the production chat path calls here after
+// convertToProviderRequest, which has already collapsed object/number
+// tool content to nil (rendered ""), so the sole call site sees only
+// nil, string and []ContentPart content).
+//
+// converter=false is the byte-identical pass-through: the content is
+// returned untouched, so a chat lane without a proven converter keeps
+// today's wire bytes exactly (flagged per provider, not
+// always-stringify — a pure-chat upstream receiving an image-bearing
+// parts array must NOT lose the part silently).
+//
+// The one call site is the race executor's D5 site (race_executor.go,
+// gated !useResponses + ChatToResponsesConverter); the /v1/messages
+// route needs none (its convertRequest already flattens tool content to
+// text), and the Responses wire needs none (the adapter stringifies
+// inherently — that lane reports norm=wire_stringify).
+func NormalizeChatToolOutput(content any, converter bool) any {
+	if !converter {
+		return content
+	}
+	return responsesMapToolOutput(content)
+}
+
 // responsesTools flattens chat-completions tools. Only function tools with
 // a name are expressible on this wire; anything else is dropped.
 func responsesTools(tools []Tool) []responsesTool {

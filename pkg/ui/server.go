@@ -74,8 +74,11 @@ type Model struct {
 	// APIType is the upstream wire protocol of the MODEL
 	// (responses-api-adapter / wi-ac82df5d; api-type-01 2026-12-11): "" or
 	// "chat_completions" (default) = /chat/completions; "responses" =
-	// /v1/responses. It binds to the secondary leg when a secondary upstream
-	// is set, otherwise to the primary leg. The
+	// /v1/responses. At serve time the row's flag applies to EVERY leg
+	// attempted for the row — main leg, secondary hedge, fallback hop and
+	// cred-failover retry alike; the client-sent model selects only the
+	// first leg. The pre-D1 behaviour — primary on plain chat while a
+	// secondary is set — is GONE as of D1 (commit 6c6380b). The
 	// wire key is `api_type`; omitempty so existing payloads round-trip
 	// unchanged. WRITE validation is strict (models.ValidateAPIType —
 	// unknown ⇒ 400) at POST and PUT. PUT is a FULL-ROW replace like
@@ -1326,11 +1329,21 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
-		// WARN-only (server log, NO client-visible change): a known
-		// responses-incompatible provider. Not a rejection — there is no
-		// introspectable provider capability registry (decisions.md AR
-		// §6); the narrow runtime backstop is the provider factory.
-		s.warnAPITypeIncompatibleProvider(newModel.ID, newModel.APIType, newModel.Credentials)
+		// dual-wire upstream / D7c — the SAVE-TIME responses-wire gate
+		// (POST leg of the four identical gate sites: POST, PUT, COPY,
+		// dry-run validate). A RESOLVED minimax-family provider is
+		// REFUSED (400, the factory's own wording — that family cannot
+		// carry the responses wire); every other provider is accepted,
+		// with an advisory WARN for the identities the factory refuses at
+		// construction (and for an unknown identity). An UNRESOLVABLE
+		// credential ⇒ the gate is skipped entirely (never a panic,
+		// never a 400).
+		if err := s.gateAPITypeResponsesWire(newModel.ID, newModel.APIType, newModel.Credentials); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
 
 		// Phase 4 multi-credential validation. validateCredentials
 		// stamps positions into the slice on acceptance — so the
@@ -1917,7 +1930,14 @@ func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
-		s.warnAPITypeIncompatibleProvider(updatedModel.ID, updatedModel.APIType, updatedModel.Credentials)
+		// dual-wire upstream / D7c — the SAVE-TIME responses-wire gate
+		// (PUT leg; identical rules to POST — one helper, four sites).
+		if err := s.gateAPITypeResponsesWire(updatedModel.ID, updatedModel.APIType, updatedModel.Credentials); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
 
 		// Phase 4 multi-credential validation. Same rules as POST
 		// (see validateCredentials above). Positions are stamped
@@ -2329,6 +2349,20 @@ func (s *Server) handleModelCopy(w http.ResponseWriter, r *http.Request, sourceI
 	// response DTO must tell the truth about the stored row.
 	copyModel.Internal = true
 
+	// dual-wire upstream / D7c — the SAVE-TIME responses-wire gate
+	// (COPY leg; identical rules to POST/PUT — one helper, four
+	// sites). The copy carries the SOURCE's credential REFS, so the
+	// gate resolves the SOURCE's own credential: a copy of a
+	// minimax+responses row is refused (400) exactly as the source row
+	// would be, and a copy of a responses row on a wire-capable provider
+	// is created with its api_type carried verbatim (pkg/models/copy.go).
+	if err := s.gateAPITypeResponsesWire(copyModel.ID, copyModel.APIType, copyModel.Credentials); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
 	// Single write — the same AddModel + Save path the create route
 	// uses (handleModels POST). Every AddModel error is mapped to 400
 	// (mirroring server.go:1269-1274); 500 remains only for Save failure.
@@ -2402,16 +2436,23 @@ func modelConfigToDTO(mc *models.ModelConfig) Model {
 	}
 }
 
-// apiTypeResponsesIncompatibleProviders lists the providers that are
-// KNOWN not to speak the chat-lane /v1/responses wire (decisions.md /
-// architecture-recommendation §6: no general provider allowlist — the
-// factory's not-implemented refusals are the narrow runtime backstop;
-// minimax additionally has its own translation gate). Responses bound to
-// one of these is a configuration smell worth a server-log line, never a
-// rejection (a hard-coded list would need an edit on every config-only
-// provider addition and would block the primary follow-up).
-var apiTypeResponsesIncompatibleProviders = map[string]bool{
-	"minimax":   true,
+// apiTypeResponsesAdvisoryProviders lists the provider identities the
+// provider FACTORY refuses at CONSTRUCTION (providers.NewProvider's
+// not-implemented arms) when a responses binding is requested.
+//
+// ADVISORY ONLY: the save-time gate does NOT hard-refuse them (leader
+// decision: no hard refusal on unproven absence) — a row bound to one
+// of these is accepted and earns a server-log WARN whose text states the
+// row WILL be refused at request-time construction.
+//
+// The minimax family is NOT listed: it is refused at the responses WRAP
+// step (providers.ResponsesWireSupported — the exported single source
+// of truth) and is HARD-refused at save by gateAPITypeResponsesWire, so
+// the refusal fact comes from the factory, not from a second list. A
+// hard-coded list would need an edit on every config-only provider
+// addition and would block the primary follow-up, hence the narrow
+// advisory set.
+var apiTypeResponsesAdvisoryProviders = map[string]bool{
 	"9router":   true,
 	"anthropic": true,
 	"gemini":    true,
@@ -2419,27 +2460,93 @@ var apiTypeResponsesIncompatibleProviders = map[string]bool{
 }
 
 // warnAPITypeIncompatibleProvider emits a SERVER-LOG WARN (no
-// client-visible behaviour) when api_type=responses is combined with a
-// known-incompatible provider. The provider is resolved the way the
-// existing model→credential gates resolve it (flatPrimaryCredential: the
-// first FLATTENED ref, so a credential-GROUP primary resolves to the
-// group's first member — same provider as the group). Unresolvable
-// provider identity (no credential, dangling ref) ⇒ no warning — this is
-// advisory only.
-func (s *Server) warnAPITypeIncompatibleProvider(modelID, apiType string, refs []models.CredentialRef) {
+// client-visible behaviour) when api_type=responses is bound to a
+// provider identity the factory refuses at construction.
+//
+// The WARN text states the row WILL be refused at request-time
+// construction — for these identities the refusal is a FACT (the factory
+// refuses them), not a "may fail" guess.
+//
+// provider is the RESOLVED, lowercased provider identity and reason
+// names the refusal; the caller (gateAPITypeResponsesWire) owns the
+// resolution, so the gate and the warning can never disagree about
+// which credential was consulted.
+func (s *Server) warnAPITypeIncompatibleProvider(modelID, provider, reason string) {
+	log.Printf("[WARN] [models] model %s: api_type=responses is configured with provider %q, %s — the row WILL be refused at request-time construction (accepted as configured; no provider allowlist is enforced)",
+		modelID, provider, reason)
+}
+
+// gateAPITypeResponsesWire is the SAVE-TIME responses-wire gate
+// (dual-wire upstream, D7c). ONE helper, FOUR call sites: POST
+// /fe/api/models, PUT /fe/api/models/{id}, the COPY route
+// (handleModelCopy) and the dry-run validate endpoint
+// (handleValidateModel). The rules are IDENTICAL at every site:
+//
+//   - PRECONDITION — the gate is consulted ONLY when the row's api_type
+//     is "responses". A chat_completions row (or an absent api_type) is
+//     never gated and never warned about: the minimax family is
+//     perfectly serviceable on the chat wire.
+//   - The provider identity is resolved the way the existing
+//     model→credential gates resolve it (flatPrimaryCredential: the
+//     first FLATTENED ref, so a credential-GROUP primary resolves to the
+//     group's first member — the group's provider). An UNRESOLVABLE
+//     credential (no credential, a dangling ref, an empty group) ⇒ the
+//     gate is SKIPPED ENTIRELY — never a panic, never a 400 (the
+//     request path resolves the provider per attempt anyway).
+//   - On a RESOLVED credential a minimax-family provider (compared
+//     LOWERCASED) is HARD-REFUSED: the provider factory refuses that
+//     family at the responses wrap step, so the row could never serve.
+//     The refusal wording is the FACTORY's own (responsesWireRefusalError
+//     calls the factory — no second phrasing can drift from the
+//     request-time refusal).
+//   - The four construction-refused identities (9router / anthropic /
+//     gemini / typesafe) and an UNKNOWN provider-type string stay
+//     ADVISORY: accepted, with a server-log WARN, never a 400.
+//
+// Returns nil when the row may be saved; a non-nil error is the 400
+// body (the model-API dialect: {"error": "<string>"}).
+func (s *Server) gateAPITypeResponsesWire(modelID, apiType string, refs []models.CredentialRef) error {
 	if apiType != models.APITypeResponses {
-		return
+		return nil
 	}
 	pcred := s.flatPrimaryCredential(modelID, refs)
 	if pcred == nil {
-		return
+		return nil
 	}
 	provider := strings.ToLower(pcred.Provider)
-	if !apiTypeResponsesIncompatibleProviders[provider] {
-		return
+	if !providers.ResponsesWireSupported(provider) {
+		return responsesWireRefusalError(provider)
 	}
-	log.Printf("[WARN] [models] model %s: api_type=responses is configured with provider %q, which is not known to support the /v1/responses wire — the model's upstream call may fail at request time (accepted as configured; no provider allowlist is enforced)",
-		modelID, provider)
+	switch {
+	case apiTypeResponsesAdvisoryProviders[provider]:
+		s.warnAPITypeIncompatibleProvider(modelID, provider, "whose provider base cannot be constructed")
+	case !providers.IsProviderSupported(provider):
+		s.warnAPITypeIncompatibleProvider(modelID, provider, "which is not a known provider identity")
+	}
+	return nil
+}
+
+// responsesWireRefusalError returns the FACTORY's own refusal error for
+// a provider type that cannot carry the responses wire.
+//
+// The factory is CALLED (the wording is not re-phrased here) so the
+// save-time refusal can never drift from the request-time refusal:
+// providers.NewProviderWithAPIType refuses the minimax family at the
+// responses wrap step with `provider %q does not support api_type %q`.
+//
+// The provider type is lowercased before the call: the gate compares
+// case-insensitively (the ResponsesWireSupported precedent), so a
+// case-variant must produce the SAME refusal wording as the canonical
+// spelling. The credential's api key and base URL are NOT passed — the
+// refusal wording depends on neither, and no secret is touched.
+func responsesWireRefusalError(providerType string) error {
+	if _, err := providers.NewProviderWithAPIType(providerType, "", "", models.APITypeResponses); err != nil {
+		return err
+	}
+	// Unreachable — the factory refuses every provider the predicate
+	// refuses. The fallback keeps the gate total and still carries the
+	// factory's own phrasing.
+	return fmt.Errorf("provider %q does not support api_type %q", providerType, models.APITypeResponses)
 }
 
 // handleValidateModel handles POST /fe/api/models/validate
@@ -2492,6 +2599,18 @@ func (s *Server) handleValidateModel(w http.ResponseWriter, r *http.Request) {
 	// the caller's payload is read-only.
 	if credErrs := validateCredentials(model.Credentials, model.Internal, s.modelsConfig.GetCredentials(), s.modelsConfig.GetCredentialGroups(), model.Kind); len(credErrs) > 0 {
 		validationErrors = append(validationErrors, credErrs...)
+	}
+
+	// dual-wire upstream / D7c — the SAVE-TIME responses-wire gate
+	// (dry-run leg; identical rules to POST/PUT/COPY — one helper, four
+	// sites). This surface gated NOTHING before; it now reports the same
+	// refusal the write surfaces return, so the operator sees the
+	// refusal BEFORE the save. The endpoint's own dialect answers
+	// {"valid": false, "errors": [...]}, so the gate's message (the
+	// FACTORY's own wording — identical to the write surfaces' 400 body)
+	// joins the error list instead of replacing the shape.
+	if err := s.gateAPITypeResponsesWire(model.ID, model.APIType, model.Credentials); err != nil {
+		validationErrors = append(validationErrors, err.Error())
 	}
 
 	w.Header().Set("Content-Type", "application/json")

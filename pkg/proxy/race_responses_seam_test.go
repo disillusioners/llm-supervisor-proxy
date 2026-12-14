@@ -12,7 +12,8 @@ package proxy
 //     the real factory (=> *providers.ResponsesProvider) and every other
 //     api_type through the newProviderClient VAR (byte-identical primary);
 //   - the executor passes the right api_type to the seam (responses on a
-//     secondary binding, "" on the primary path);
+//     secondary binding AND on the primary leg of a responses-flagged row —
+//     dual-wire D1; "" on every other primary path);
 //   - the B4 gated setters (reasoning_effort / top_p / metadata /
 //     max_completion_tokens fallback) land only on the responses lane;
 //   - the B3 tool_choice gate (not Anthropic-mangled);
@@ -260,12 +261,21 @@ func TestChatCompletionsLane_ProviderUnchanged(t *testing.T) {
 	}
 }
 
-// TestResponsesLane_PrimaryPath_ByteIdentical — api_type=responses on the
-// row but the PRIMARY path (useSecondaryUpstream=false) must NOT activate the
-// responses lane: the seam receives "" (never "responses") and the typed
-// request is byte-identical to the api_type-absent primary control.
+// TestResponsesLane_PrimaryPath_ByteIdentical — dual-wire D1 (the rewrite
+// of the former same-named bug-pin, which asserted the OLD precedence: a
+// row with a secondary upstream left its main leg on the chat wire).
+//
+// NEW truth: on a row WITH a secondary upstream, the MAIN leg honours the
+// row's api_type. api_type=responses ⇒ the seam receives "responses" and
+// the responses-lane gated setters fire — the request DIVERGES from the
+// api_type-absent chat control. api_type="" keeps the v211 chat control
+// byte-for-byte (the seam receives "", no setters).
+//
+// The no-secondary rows (seamConfigNoSecondary) remain the byte-identical
+// control pair: "" stays on the v211 chat bytes; responses-flagged was —
+// and stays — the live lane (api-type-01 T1.16).
 func TestResponsesLane_PrimaryPath_ByteIdentical(t *testing.T) {
-	run := func(apiType string) []byte {
+	run := func(apiType string) ([]byte, []string) {
 		cap := &seamCaptureProvider{
 			chatResp: &providers.ChatCompletionResponse{
 				ID: "p-1", Object: "chat.completion", Created: 1, Model: "glm-5.0",
@@ -279,46 +289,62 @@ func TestResponsesLane_PrimaryPath_ByteIdentical(t *testing.T) {
 		if err := executeInternalRequest(context.Background(), cfg, body, req, false); err != nil {
 			t.Fatalf("executeInternalRequest: %v", err)
 		}
-		if len(*types) != 1 || (*types)[0] != "" {
-			t.Fatalf("primary path construction api_type = %v, want [\"\"]", *types)
-		}
 		captured := cap.captured()
 		if captured == nil {
 			t.Fatal("provider captured no request")
-		}
-		// The gated setters must NOT have fired on the primary path.
-		if captured.TopP != nil || captured.Metadata != nil || captured.ReasoningEffort != "" {
-			t.Fatalf("primary path leaked responses-lane setters: top_p=%v metadata=%v effort=%q", captured.TopP, captured.Metadata, captured.ReasoningEffort)
 		}
 		b, err := json.Marshal(captured)
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
 		}
-		return b
+		return b, *types
 	}
 
-	absent := run("")
-	responses := run(models.APITypeResponses)
-	if string(absent) != string(responses) {
-		t.Fatalf("primary request differs by api_type:\n absent=%s\n responses=%s", absent, responses)
+	// — the chat CONTROL: an unflagged row's main leg keeps the v211 seam
+	// argument ("") and the byte-identical request (no responses-lane
+	// setters fire).
+	absentBytes, absentTypes := run("")
+	if len(absentTypes) != 1 || absentTypes[0] != "" {
+		t.Fatalf("unflagged main-leg seam api_type = %v, want [\"\"] (the chat control keeps the v211 seam argument)", absentTypes)
+	}
+	var absentReq providers.ChatCompletionRequest
+	if err := json.Unmarshal(absentBytes, &absentReq); err != nil {
+		t.Fatalf("unmarshal chat control: %v", err)
+	}
+	if absentReq.TopP != nil || absentReq.Metadata != nil || absentReq.ReasoningEffort != "" {
+		t.Fatalf("the chat control leaked responses-lane setters: top_p=%v metadata=%v effort=%q", absentReq.TopP, absentReq.Metadata, absentReq.ReasoningEffort)
 	}
 
-	// api-type-01 (2026-12-11) — the BRANCH GUARD. The fixture above carries
-	// a secondary upstream, so its PRIMARY leg binds nothing: the primary
-	// path is byte-identical whether the row is flagged or not.
+	// — the FLIP (dual-wire D1): the SAME row, flagged ⇒ its MAIN leg rides
+	// the responses lane: the seam receives "responses" and the gated
+	// setters fire, so the request DIVERGES from the chat control.
+	responsesBytes, responsesTypes := run(models.APITypeResponses)
+	if len(responsesTypes) != 1 || responsesTypes[0] != models.APITypeResponses {
+		t.Fatalf("responses main-leg seam api_type = %v, want [responses] (dual-wire D1: the main leg honours the row's api_type)", responsesTypes)
+	}
+	var responsesReq providers.ChatCompletionRequest
+	if err := json.Unmarshal(responsesBytes, &responsesReq); err != nil {
+		t.Fatalf("unmarshal responses lane: %v", err)
+	}
+	if responsesReq.TopP == nil || responsesReq.Metadata == nil || responsesReq.ReasoningEffort != "high" {
+		t.Fatalf("the responses main leg did not receive the responses-lane setters: top_p=%v metadata=%v effort=%q", responsesReq.TopP, responsesReq.Metadata, responsesReq.ReasoningEffort)
+	}
+	if string(absentBytes) == string(responsesBytes) {
+		t.Fatalf("the responses row's main-leg request is byte-identical to the chat control — the flip did not land:\n%s", string(responsesBytes))
+	}
+
+	// dual-wire-upstream (2026-12-14) — the no-secondary controls (kept from
+	// the pre-rewrite test, unchanged in meaning). A row with NO secondary
+	// upstream: the PRIMARY leg IS the leg the flag binds to. This block
+	// pins BOTH halves:
 	//
-	// The mirror image is a row with NO secondary upstream: there the
-	// PRIMARY leg IS the leg the flag binds to. This block pins BOTH
-	// halves of the new branch:
-	//
-	//   - DEAD CODE until a row is flagged: with api_type="" the seam
-	//     still receives "" and the request carries NO responses-lane
-	//     setters — and its bytes are identical to the v211 primary-leg
-	//     request (the fixture WITH a secondary, whose primary leg v211
-	//     never touched);
-	//   - LIVE once a row is flagged: with api_type=responses the seam
-	//     receives "responses" and the responses-lane setters fire — the
-	//     flag is effective on its own.
+	//   - the "" lane: the seam still receives "" and the request bytes are
+	//     identical to the v211 primary-leg chat control above (the
+	//     WITH-secondary fixture's unflagged main leg — v211 never touched
+	//     it);
+	//   - the flagged lane (api-type-01 T1.16): the seam receives
+	//     "responses" and the responses-lane setters fire — the flag is
+	//     effective on its own.
 	runNoSecondary := func(apiType string) ([]byte, []string) {
 		cap := &seamCaptureProvider{
 			chatResp: &providers.ChatCompletionResponse{
@@ -344,18 +370,18 @@ func TestResponsesLane_PrimaryPath_ByteIdentical(t *testing.T) {
 		return b, *types
 	}
 
-	// — DEAD CODE: the "" lane on a row with no secondary binding.
+	// — the "" lane on a row with no secondary binding: byte-identical to
+	// the v211 chat control.
 	emptyBytes, emptyTypes := runNoSecondary("")
 	if len(emptyTypes) != 1 || emptyTypes[0] != "" {
-		t.Fatalf("no-secondary '' lane seam api_type = %v, want [\"\"] (the new branch must be DEAD CODE until a row is flagged)", emptyTypes)
+		t.Fatalf("no-secondary '' lane seam api_type = %v, want [\"\"] (the chat control keeps the v211 seam argument)", emptyTypes)
 	}
-	emptyCaptured := &seamCaptureProvider{}
-	_ = emptyCaptured
-	if string(emptyBytes) != string(absent) {
-		t.Fatalf("the no-secondary '' lane is not byte-identical to the v211 primary leg:\n got=%s\nwant=%s", string(emptyBytes), string(absent))
+	if string(emptyBytes) != string(absentBytes) {
+		t.Fatalf("the no-secondary '' lane is not byte-identical to the v211 primary leg:\n got=%s\nwant=%s", string(emptyBytes), string(absentBytes))
 	}
 
-	// — LIVE: the same row, flagged ⇒ the primary leg IS the responses lane.
+	// — the flagged no-secondary lane (api-type-01): the primary leg IS the
+	// responses lane.
 	flaggedBytes, flaggedTypes := runNoSecondary(models.APITypeResponses)
 	if len(flaggedTypes) != 1 || flaggedTypes[0] != models.APITypeResponses {
 		t.Fatalf("no-secondary flagged lane seam api_type = %v, want [responses] (the flag must be effective on its own)", flaggedTypes)
