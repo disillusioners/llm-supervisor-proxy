@@ -7,15 +7,15 @@ package ui
 // THE SUBJECT UNDER TEST
 //
 // The save-time responses-wire gate is ONE helper called at FOUR sites
-// (server.go:1338 POST, :1932 PUT, :2356 COPY, :2609 dry-run validate):
-// gateAPITypeResponsesWire (server.go:2505). Its decision predicate is
-// providers.ResponsesWireSupported (pkg/providers/factory.go:227) —
-// the SAME exported predicate the request-time wrap step consumes
-// (wrapResponsesProvider, factory.go:202-239). The save-time verdict
+// (POST /fe/api/models, PUT /fe/api/models/{id}, the COPY leg, and the
+// /fe/api/models/validate dry-run): gateAPITypeResponsesWire. Its
+// decision predicate is providers.ResponsesWireSupported — the SAME
+// exported predicate the request-time wrap step consumes
+// (wrapResponsesProvider). The save-time verdict
 // and the factory's verdict are therefore comparable directly: the
 // gate REFUSES exactly the family the wrap step refuses, and every
 // other identity is either served by the factory or surfaced as an
-// advisory WARN.
+// advisory WARN (warnAPITypeIncompatibleProvider).
 //
 // NOT DUPLICATED (P3-owned, pkg/ui/server_api_type_test.go — this file
 // does NOT edit that file):
@@ -257,8 +257,8 @@ const (
 	dualWireGateAcceptSilent dualWireGateOutcome = "accept-silent"
 )
 
-// dualWireGateVerdict runs the SAVE-TIME gate — the ONE helper all
-// four write sites call (server.go:2505) — against a resolved
+// dualWireGateVerdict runs the SAVE-TIME gate — gateAPITypeResponsesWire,
+// the ONE helper all four write sites call — against a resolved
 // credential whose provider identity is providerType, and classifies
 // the verdict.
 //
@@ -292,8 +292,8 @@ func dualWireGateVerdict(t *testing.T, ts *modelTestServer, modelID, credID, pro
 // FACTORY's verdict agree.
 //
 // The comparison is by OUTCOME, never by string equality of the
-// comparisons: the gate lowercases the provider (server.go:2503) while
-// wrapResponsesProvider compares the RAW string (factory.go:239). A
+// comparisons: the gate lowercases the provider (the strings.ToLower
+// precedent) while wrapResponsesProvider compares the RAW string. A
 // case-variant therefore reaches the factory's DEFAULT arm (a
 // construction refusal) while the gate refuses it as a minimax-family
 // row (a wrap refusal) — the OUTCOME agrees (both refuse), the KIND

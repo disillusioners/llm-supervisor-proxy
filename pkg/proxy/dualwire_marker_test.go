@@ -361,6 +361,8 @@ func (s *dwStrictSource) ResolveInternalConfigWithAffinityCached(cached *models.
 // The upstream path flips with it: /v1/chat/completions → /v1/responses.
 func TestDualWire_T8_HotFlip_NextRequestChangesWire(t *testing.T) {
 	t.Setenv("APPLY_ENV_OVERRIDES", "true")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	mgr, err := config.NewManager()
 	if err != nil {
 		t.Fatalf("config.NewManager: %v", err)

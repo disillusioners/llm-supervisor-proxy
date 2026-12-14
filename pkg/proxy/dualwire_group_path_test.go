@@ -208,11 +208,11 @@ func dwGroupConfig(t *testing.T, modelID, groupID string, memberCred models.Cred
 //
 // Assertions, both on the same attempt:
 //
-//  (a) the [API-TYPE] marker reports norm=chat_stringify (and its
-//      provider field is the MEMBER's provider identity, never the
-//      group id);
-//  (b) the marshalled OUTBOUND body's tool content is a STRING —
-//      never an array, never null.
+//	(a) the [API-TYPE] marker reports norm=chat_stringify (and its
+//	    provider field is the MEMBER's provider identity, never the
+//	    group id);
+//	(b) the marshalled OUTBOUND body's tool content is a STRING —
+//	    never an array, never null.
 func TestDualWire_CredentialGroupPath_ConverterFlagFromMember(t *testing.T) {
 	// The parts-array content — the shape the live upstream rejected
 	// (two text parts, so the join is also pinned).

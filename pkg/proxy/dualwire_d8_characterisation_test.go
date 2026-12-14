@@ -22,6 +22,7 @@ package proxy
 //
 //	if mc := directGetModel(cfg, req.modelID); mc != nil && mc.SecondaryUpstreamModel == "" && mc.APIType != "" {
 //	    primaryAPIType = models.NormalizeAPIType(mc.APIType)
+// )
 //
 // — so the characterisation is a COMPARISON against the old rule, not a
 // restatement of the new one.

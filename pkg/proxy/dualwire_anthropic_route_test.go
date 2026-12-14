@@ -44,6 +44,8 @@ import (
 func dwAnthropicHandler(t *testing.T, upstreamURL string, row dwRow, provider string) *Handler {
 	t.Helper()
 	t.Setenv("APPLY_ENV_OVERRIDES", "true")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	mgr, err := config.NewManager()
 	if err != nil {
 		t.Fatalf("config.NewManager: %v", err)
@@ -355,19 +357,19 @@ func TestDualWire_T7_AnthropicRoute_ChatRow_StaysOnChatWire(t *testing.T) {
 // wording (TranslateError passes the plain-text construction error
 // through verbatim).
 //
-//   1. the request fails with the route's actual 502 status and an
-//      Anthropic error envelope;
-//   2. the envelope's message contains the factory's own refusal —
-//      derived IN THE TEST by calling the factory, so the assertion
-//      cannot drift from the production wording;
-//   3. ZERO upstream calls (the load-bearing "no silent chat-wire
-//      fallback" claim);
-//   4. ZERO [API-TYPE] markers (the construction failure returns before
-//      the marker — the plan's D6 cardinality rule);
-//   5. a CONTROL: the same route with an opencode-go credential +
-//      api_type=responses IS served — upstream hit on /v1/responses,
-//      exactly one marker — so the refusal assertions above cannot pass
-//      vacuously on a broken harness.
+//  1. the request fails with the route's actual 502 status and an
+//     Anthropic error envelope;
+//  2. the envelope's message contains the factory's own refusal —
+//     derived IN THE TEST by calling the factory, so the assertion
+//     cannot drift from the production wording;
+//  3. ZERO upstream calls (the load-bearing "no silent chat-wire
+//     fallback" claim);
+//  4. ZERO [API-TYPE] markers (the construction failure returns before
+//     the marker — the plan's D6 cardinality rule);
+//  5. a CONTROL: the same route with an opencode-go credential +
+//     api_type=responses IS served — upstream hit on /v1/responses,
+//     exactly one marker — so the refusal assertions above cannot pass
+//     vacuously on a broken harness.
 func TestDualWire_F3_AnthropicRoute_MinimaxResponses_ConstructionRefusal(t *testing.T) {
 	// Derive the refusal wording from the factory itself: if the
 	// factory's message ever changes, this assertion follows it.
@@ -401,7 +403,7 @@ func TestDualWire_F3_AnthropicRoute_MinimaxResponses_ConstructionRefusal(t *test
 			t.Fatalf("status = %d, want 502 (body=%q)", rr.Code, rr.Body.String())
 		}
 		var envelope struct {
-			Type string `json:"type"`
+			Type  string `json:"type"`
 			Error struct {
 				Type    string `json:"type"`
 				Message string `json:"message"`
