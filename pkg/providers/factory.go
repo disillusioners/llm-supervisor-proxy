@@ -2,6 +2,7 @@ package providers
 
 import (
 	"fmt"
+	"strings"
 )
 
 // ProviderType represents a supported provider type
@@ -132,6 +133,12 @@ func NewProvider(providerType, apiKey, baseURL string) (Provider, error) {
 		}
 		p := NewOpenAIProvider(apiKey, baseURL)
 		p.openCodeGo = true
+		// D5 (dual-wire-upstream): opencode-go is the ONE proven
+		// chat→Responses converter — its gateway validates tool-result
+		// content as a string on the chat wire, so the executor's D5
+		// call site stringifies tool outputs for this provider only.
+		// Every other provider keeps the pass-through chat wire.
+		p.chatToResponsesConverter = true
 		return p, nil
 	case ProviderLightLLM:
 		// LightLLM gateway uses the OpenAI-compatible API. Default
@@ -195,12 +202,40 @@ func NewProviderWithAPIType(providerType, apiKey, baseURL, apiType string) (Prov
 	return wrapResponsesProvider(base, providerType)
 }
 
+// ResponsesWireSupported reports whether a provider type can carry the
+// Responses API wire (api_type "responses") when wrapped by
+// wrapResponsesProvider. It is the SINGLE SOURCE OF TRUTH for that
+// refusal: wrapResponsesProvider consumes this exact predicate, so the
+// request-time factory refusal and any save-time consumer (P3's
+// /fe/api gate) cannot drift apart.
+//
+// False ONLY for the minimax family — the one provider refused at the
+// wrap step (its wire is chat-completions plus translator mutations).
+// True for every other provider type, INCLUDING unknown types: the four
+// known non-OpenAI-compatible identities (9router / anthropic / gemini /
+// typesafe) are refused EARLIER, by NewProvider's own construction arms
+// (not-implemented errors), so from the wrap step's seat they never
+// arrive — an unknown type on a resolved credential is a request-time
+// fact, surfaced as an advisory WARN at save, never refused here.
+//
+// The comparison is lowercased (the warnAPITypeIncompatibleProvider
+// precedent, server.go): the family is refused case-insensitively.
+// Outcome-equivalence note: a case-variant type string never reaches
+// this predicate through NewProviderWithAPIType anyway — NewProvider's
+// default arm already refuses it — so lowercasing changes no observable
+// refusal through the factory.
+func ResponsesWireSupported(providerType string) bool {
+	return strings.ToLower(providerType) != string(ProviderMiniMax)
+}
+
 // wrapResponsesProvider overlays the Responses wire on a provider built by
 // NewProvider. It is the single place that decides whether a constructed
 // provider can carry the responses api_type, so the refusal is testable
-// independently of the factory switch.
+// independently of the factory switch. The refusal predicate is
+// ResponsesWireSupported — the exported single source of truth — so the
+// factory refusal and the predicate cannot drift.
 func wrapResponsesProvider(base Provider, providerType string) (Provider, error) {
-	if ProviderType(providerType) == ProviderMiniMax {
+	if !ResponsesWireSupported(providerType) {
 		return nil, fmt.Errorf("provider %q does not support api_type %q", providerType, APITypeResponses)
 	}
 	openAIProvider, ok := base.(*OpenAIProvider)
