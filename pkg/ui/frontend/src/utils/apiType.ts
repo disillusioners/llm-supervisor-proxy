@@ -23,7 +23,12 @@
 // The per-row wire badge (models list / chain picker) is how a hop's wire
 // becomes visible: it is the LANDED row's badge.
 
-export type UpstreamWire = 'chat_completions' | 'responses';
+// L12: the wire literal union has ONE source — `ApiType` (src/types.ts:153).
+// apiType.ts stays the AUTHORITATIVE derivation module: everything downstream
+// (normalizeApiType, the per-leg wire, the badge text) still flows through here.
+import type { ApiType } from '../types';
+
+export type UpstreamWire = ApiType;
 
 // FE twin of NormalizeAPIType (pkg/models/config.go:201-212). Empty/absent
 // and 'chat_completions' resolve to chat_completions; 'responses' resolves to

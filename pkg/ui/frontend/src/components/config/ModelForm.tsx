@@ -10,8 +10,8 @@ import { FallbackChainEditor } from './FallbackChainEditor';
 const MAX_CREDENTIALS = 16;
 
 // Dual-wire (P4, wi-2ff031d4): providers KNOWN not to speak the chat-lane
-// /v1/responses wire — the FE mirror of apiTypeResponsesIncompatibleProviders
-// (pkg/ui/server.go:2414-2420) minus `minimax`, which is handled separately
+// /v1/responses wire — the FE mirror of apiTypeResponsesAdvisoryProviders
+// (pkg/ui/server.go) minus `minimax`, which is handled separately
 // below (on a resolved minimax-family credential the server hard-refuses the
 // save — leader decision, plan-overview.md:104). The other four get a
 // NON-BLOCKING inline advisory (the server's own WARN is log-only; no API
@@ -537,11 +537,11 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
 
   // Dual-wire upstream support (P4, wi-2ff031d4) — FE-computed save-time
   // advisory for api_type=responses, mirroring the server's own advisory
-  // resolution (warnAPITypeIncompatibleProvider, pkg/ui/server.go:2424-2442):
-  // the provider of the PRIMARY credential ref — the first FLATTENED ref, so
-  // a credential-GROUP primary resolves to the group (pools are
-  // provider-homogeneous, server.go:928-942 — the group's provider IS the
-  // member provider). Compared LOWERCASED (precedent server.go:2437).
+  // resolution (warnAPITypeIncompatibleProvider, pkg/ui/server.go):
+  // the provider of the PRIMARY credential ref — resolved the way the server
+  // resolves it (flatPrimaryCredential: the first FLATTENED ref, so a
+  // credential-GROUP primary resolves to the group — the group's provider IS
+  // the member provider). Compared LOWERCASED (precedent gateAPITypeResponsesWire).
   // Unresolvable provider identity (no ref yet / dangling id) ⇒ no advisory —
   // advisory only, never a refusal, and the save button stays enabled.
   //
@@ -778,7 +778,7 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
               not "may fail". For minimax the server additionally refuses
               the save itself (hard 400 on a resolved minimax-family
               credential + responses). Unresolvable provider identity ⇒ no
-              advisory (advisory only, mirror server.go:2434-2435). */}
+              advisory (advisory only, mirror gateAPITypeResponsesWire). */}
           {advisoryProvider && showApiTypeAdvisory && (
             <p
               class="text-xs text-amber-300 bg-amber-900/30 border border-amber-700/50 rounded-md p-2"
