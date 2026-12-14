@@ -174,8 +174,11 @@ func NewProvider(providerType, apiKey, baseURL string) (Provider, error) {
 
 // NewProviderWithAPIType builds a provider for an upstream binding that
 // carries an api_type — the MODEL-LEVEL upstream wire protocol, handed
-// over for whichever leg of the row is being served (the secondary leg
-// of a row with a secondary upstream, else the primary leg).
+// over for EVERY leg of the row being served: the main leg, the secondary
+// hedge, a fallback hop and a credential-failover retry all get the row's
+// own flag, never a per-leg override (the client-sent model selects only
+// the first leg; the pre-D1 behaviour — primary on plain chat while a
+// secondary is set — is GONE as of D1, commit 6c6380b).
 //
 // apiType "" or "chat_completions" (or anything else that is not
 // "responses"): the result is EXACTLY what NewProvider(providerType,

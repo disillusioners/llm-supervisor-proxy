@@ -544,7 +544,11 @@ func responsesMapToolOutput(content any) string {
 // parts join in order with "\n", a surviving image part renders as its
 // single-line Responses-wire JSON, a parts array that maps to no part
 // at all becomes the empty string, anything else rides as its JSON
-// text).
+// text — but that object/other branch is reachable ONLY from DIRECT
+// callers of this helper: the production chat path calls here after
+// convertToProviderRequest, which has already collapsed object/number
+// tool content to nil (rendered ""), so the sole call site sees only
+// nil, string and []ContentPart content).
 //
 // converter=false is the byte-identical pass-through: the content is
 // returned untouched, so a chat lane without a proven converter keeps

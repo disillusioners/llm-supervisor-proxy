@@ -74,8 +74,11 @@ type Model struct {
 	// APIType is the upstream wire protocol of the MODEL
 	// (responses-api-adapter / wi-ac82df5d; api-type-01 2026-12-11): "" or
 	// "chat_completions" (default) = /chat/completions; "responses" =
-	// /v1/responses. It binds to the secondary leg when a secondary upstream
-	// is set, otherwise to the primary leg. The
+	// /v1/responses. At serve time the row's flag applies to EVERY leg
+	// attempted for the row — main leg, secondary hedge, fallback hop and
+	// cred-failover retry alike; the client-sent model selects only the
+	// first leg. The pre-D1 behaviour — primary on plain chat while a
+	// secondary is set — is GONE as of D1 (commit 6c6380b). The
 	// wire key is `api_type`; omitempty so existing payloads round-trip
 	// unchanged. WRITE validation is strict (models.ValidateAPIType —
 	// unknown ⇒ 400) at POST and PUT. PUT is a FULL-ROW replace like
