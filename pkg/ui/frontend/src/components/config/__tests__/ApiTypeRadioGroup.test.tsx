@@ -11,12 +11,13 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
   });
 
   // Mirrors the options SHIPPED by ModelForm.tsx (pinned verbatim there by
-  // ModelForm.apiType.test.tsx). api_type is a MODEL-LEVEL property
-  // (ruling 2026-12-11) — this fixture carries the model-level helper text,
-  // superseding the wi-ac82df5d "secondary binding" wording.
+  // ModelForm.apiType.test.tsx). Dual-wire semantics (wi-2ff031d4): api_type
+  // applies to this row on EVERY leg — the primary upstream and the secondary
+  // model share it — superseding both the wi-ac82df5d "secondary binding"
+  // wording and the 2026-12-11 "secondary-when-set" wording.
   const options = [
     { value: 'chat_completions' as const, label: 'v1/chat/completions', helper: 'v1/chat/completions sends requests on the chat-completions wire. **Default**.' },
-    { value: 'responses' as const, label: 'v1/responses', helper: 'v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model\'s own upstream.' },
+    { value: 'responses' as const, label: 'v1/responses', helper: 'v1/responses sends requests on the Responses wire — applies to this row on every leg — the primary upstream and the secondary model share it.' },
   ];
 
   it('renders group + both options with verbatim labels', () => {
@@ -45,7 +46,7 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
     // helper text normalized (no asterisks)
     expect(container.textContent).toContain('v1/chat/completions sends requests on the chat-completions wire. Default.');
     expect(container.textContent).toContain(
-      "v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model's own upstream.",
+      'v1/responses sends requests on the Responses wire — applies to this row on every leg — the primary upstream and the secondary model share it.',
     );
   });
 
@@ -123,7 +124,7 @@ describe('ApiTypeRadioGroup — structure + verbatim strings (FE-1, FE-6a/b, AC-
       'v1/chat/completions sends requests on the chat-completions wire. Default.',
     );
     expect(responsesHelper!.textContent).toBe(
-      "v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model's own upstream.",
+      'v1/responses sends requests on the Responses wire — applies to this row on every leg — the primary upstream and the secondary model share it.',
     );
   });
 
