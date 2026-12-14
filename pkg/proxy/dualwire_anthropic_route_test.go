@@ -34,6 +34,7 @@ import (
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/config"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/events"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/models"
+	"github.com/disillusioners/llm-supervisor-proxy/pkg/providers"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/store"
 )
 
@@ -335,4 +336,134 @@ func TestDualWire_T7_AnthropicRoute_ChatRow_StaysOnChatWire(t *testing.T) {
 	if s != "tool result text" {
 		t.Fatalf("tool message content = %q, want %q", s, "tool result text")
 	}
+}
+
+// ---------------------------------------------------------------------------
+// F3 — /v1/messages construction refusal (Phase 2 Task 4 acceptance)
+// ---------------------------------------------------------------------------
+
+// TestDualWire_F3_AnthropicRoute_MinimaxResponses_ConstructionRefusal —
+// review finding F3.
+//
+// Phase 2 Task 4's acceptance, pinned on the /v1/messages route: a
+// responses row on a minimax credential FAILS the request at provider
+// construction. The factory (providers.NewProviderWithAPIType →
+// wrapResponsesProvider) refuses the minimax family for the Responses
+// wire, internal_handler.go returns the wrapped factory error BEFORE any
+// upstream write, and the route surfaces it to the client as an
+// Anthropic error envelope whose message carries the FACTORY's own
+// wording (TranslateError passes the plain-text construction error
+// through verbatim).
+//
+//   1. the request fails with the route's actual 502 status and an
+//      Anthropic error envelope;
+//   2. the envelope's message contains the factory's own refusal —
+//      derived IN THE TEST by calling the factory, so the assertion
+//      cannot drift from the production wording;
+//   3. ZERO upstream calls (the load-bearing "no silent chat-wire
+//      fallback" claim);
+//   4. ZERO [API-TYPE] markers (the construction failure returns before
+//      the marker — the plan's D6 cardinality rule);
+//   5. a CONTROL: the same route with an opencode-go credential +
+//      api_type=responses IS served — upstream hit on /v1/responses,
+//      exactly one marker — so the refusal assertions above cannot pass
+//      vacuously on a broken harness.
+func TestDualWire_F3_AnthropicRoute_MinimaxResponses_ConstructionRefusal(t *testing.T) {
+	// Derive the refusal wording from the factory itself: if the
+	// factory's message ever changes, this assertion follows it.
+	_, factoryErr := providers.NewProviderWithAPIType("minimax", "", "", models.APITypeResponses)
+	if factoryErr == nil {
+		t.Fatal("factory accepted minimax + responses; want the construction refusal")
+	}
+	wantWording := factoryErr.Error()
+
+	t.Run("minimax refused", func(t *testing.T) {
+		srv, rec := dwUpstream(t, func(w http.ResponseWriter, _ string, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, dwResponsesBody)
+		})
+		logBuf := dwCaptureLog(t)
+		h := dwAnthropicHandler(t, srv.URL, dwRow{
+			ID:            "dw-msg-refusal",
+			APIType:       models.APITypeResponses,
+			InternalModel: "glm-5.0",
+			Creds:         []string{"dw-cred"},
+		}, "minimax")
+
+		rr := httptest.NewRecorder()
+		h.HandleAnthropicMessages(rr, dwAnthropicRequest(t, dwToolResultBody("dw-msg-refusal", `"tool result text"`), true))
+
+		// 1. The request FAILS with the route's actual status: the
+		// construction error is a plain wrapped error (no
+		// *providers.ProviderError), so anthropicStoreUpstreamFailure
+		// stores 502 and TranslateError emits an Anthropic envelope.
+		if rr.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (body=%q)", rr.Code, rr.Body.String())
+		}
+		var envelope struct {
+			Type string `json:"type"`
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("client body is not an Anthropic error envelope: %q (%v)", rr.Body.String(), err)
+		}
+		if envelope.Type != "error" || envelope.Error.Type != "api_error" {
+			t.Fatalf("envelope = %q, want type=error / error.type=api_error", rr.Body.String())
+		}
+
+		// 2. The failure text carries the FACTORY's own wording — the
+		// %w wrap must preserve it verbatim through the route.
+		if !strings.Contains(envelope.Error.Message, wantWording) {
+			t.Fatalf("client error message = %q, want it to contain the factory refusal %q (status=%d)", envelope.Error.Message, wantWording, rr.Code)
+		}
+
+		// 3. ZERO upstream calls — no silent chat-wire fallback.
+		if calls := rec.snapshot(); len(calls) != 0 {
+			t.Fatalf("upstream calls = %d, want 0 (the attempt must die before any upstream write): %+v", len(calls), calls)
+		}
+
+		// 4. ZERO [API-TYPE] markers — the construction failure returns
+		// before the marker (D6 cardinality rule).
+		if markers := dwMarkers(logBuf); len(markers) != 0 {
+			t.Fatalf("[API-TYPE] markers = %d, want 0 on a construction failure:\n%s", len(markers), logBuf.String())
+		}
+	})
+
+	t.Run("opencode-go control", func(t *testing.T) {
+		srv, rec := dwUpstream(t, func(w http.ResponseWriter, path string, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(path, "/responses") {
+				fmt.Fprint(w, dwResponsesBody)
+				return
+			}
+			fmt.Fprint(w, dwChatBody)
+		})
+		logBuf := dwCaptureLog(t)
+		h := dwAnthropicHandler(t, srv.URL, dwRow{
+			ID:            "dw-msg-ctl",
+			APIType:       models.APITypeResponses,
+			InternalModel: "glm-5.0",
+			Creds:         []string{"dw-cred"},
+		}, "opencode-go")
+
+		rr := httptest.NewRecorder()
+		h.HandleAnthropicMessages(rr, dwAnthropicRequest(t, dwToolResultBody("dw-msg-ctl", `"tool result text"`), true))
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%q)", rr.Code, rr.Body.String())
+		}
+		calls := rec.snapshot()
+		if len(calls) != 1 {
+			t.Fatalf("upstream calls = %d, want exactly 1 (control harness sanity): %+v", len(calls), calls)
+		}
+		if calls[0].Path != "/v1/responses" {
+			t.Fatalf("upstream path = %q, want /v1/responses", calls[0].Path)
+		}
+		if markers := dwMarkers(logBuf); len(markers) != 1 {
+			t.Fatalf("[API-TYPE] markers = %d, want exactly 1 on a served attempt:\n%s", len(markers), logBuf.String())
+		}
+	})
 }
