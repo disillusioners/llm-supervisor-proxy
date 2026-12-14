@@ -813,7 +813,7 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	//                   deriving it from the normalised leg apiType
 	//                   would mislabel every leg row_flag.
 	chatWireConverter := false
-	if conv, ok := providerClient.(interface{ ChatToResponsesConverter() bool }); ok {
+	if conv, ok := providerClient.(providers.ChatToResponsesConverter); ok {
 		chatWireConverter = conv.ChatToResponsesConverter()
 	}
 	attemptLeg := "main"

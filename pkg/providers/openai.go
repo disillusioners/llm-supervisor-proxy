@@ -61,7 +61,7 @@ type OpenAIProvider struct {
 	// D5 call site, race_executor.go). Set ONLY by the factory's
 	// ProviderOpencodeGo case (the one proven converter); every other
 	// provider keeps the pass-through chat wire. Read by the optional
-	// ChatToResponsesConverter capability interface.
+	// ChatToResponsesConverter capability interface (capabilities.go).
 	chatToResponsesConverter bool
 	// attribution carries the provider-native OpenCode attribution
 	// headers (session and/or UA). Set via SetSessionAttribution

@@ -37,16 +37,24 @@ type RepairerSetter interface {
 	SetRepairer(repairer *toolrepair.Repairer, callback toolrepair.RepairEventCallback)
 }
 
+// ChatToResponsesConverter is implemented by providers that reach the
+// Responses API through a chat→Responses conversion (D5, dual-wire-upstream).
+type ChatToResponsesConverter interface {
+	ChatToResponsesConverter() bool
+}
+
 // Compile-time proof that both provider implementations carry the
 // capabilities.
 var (
 	_ SessionAttributionSetter = (*OpenAIProvider)(nil)
 	_ DebugContextSetter       = (*OpenAIProvider)(nil)
 	_ RepairerSetter           = (*OpenAIProvider)(nil)
+	_ ChatToResponsesConverter = (*OpenAIProvider)(nil)
 
 	_ SessionAttributionSetter = (*ResponsesProvider)(nil)
 	_ DebugContextSetter       = (*ResponsesProvider)(nil)
 	_ RepairerSetter           = (*ResponsesProvider)(nil)
+	_ ChatToResponsesConverter = (*ResponsesProvider)(nil)
 
 	_ openCodeAttributionAttacher = (*OpenAIProvider)(nil)
 	_ openCodeAttributionAttacher = (*ResponsesProvider)(nil)
