@@ -545,13 +545,16 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	//
 	// api-type-01 (2026-12-11) — api_type is a MODEL-LEVEL property and is
 	// EFFECTIVE ON ITS OWN: it names the wire protocol the model's upstream
-	// speaks, INDEPENDENT of secondary_upstream_model. It binds to exactly
-	// ONE leg:
+	// speaks, INDEPENDENT of secondary_upstream_model. dual-wire-upstream
+	// (2026-12-14, Emperor clarification: the row being attempted
+	// determines the upstream protocol) — it binds to EVERY leg of the row:
 	//
-	//   - the row HAS a secondary upstream ⇒ the SECONDARY leg binds it
-	//     (the PRIMARY leg of such a row stays on the plain
-	//     chat-completions wire — byte-identical to v211);
-	//   - the row has NO secondary upstream  ⇒ the PRIMARY leg binds it.
+	//   - the row HAS a secondary upstream ⇒ BOTH legs ride the row's
+	//     wire: the PRIMARY leg reads it in the read block below (the old
+	//     SecondaryUpstreamModel guard is gone), the SECONDARY leg already
+	//     read it in the swap (D2);
+	//   - the row has NO secondary upstream ⇒ the PRIMARY leg binds it
+	//     (unchanged).
 	//
 	// primaryAPIType is the PRIMARY leg's binding (read below in a
 	// CONFIGURATION-SCOPED step: a cache-enabled hit is an in-memory RLock
@@ -677,13 +680,18 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 
 	// api-type-01 — the PRIMARY leg's binding. Read ONLY when this attempt
 	// is on the PRIMARY leg (the secondary block above did not swap the
-	// model) and ONLY for a row with NO secondary upstream: a row WITH one
-	// binds api_type to the secondary leg, so its primary leg stays on the
-	// plain chat-completions wire (byte-identical to v211).
+	// model), for the row the attempt SERVES — req.modelID: the requested
+	// row on a main attempt, the hop's row on a fallback, the member row
+	// on a group lane. dual-wire-upstream (2026-12-14, Emperor
+	// clarification: the row being attempted determines the upstream
+	// protocol): the old `mc.SecondaryUpstreamModel == ""` clause is GONE —
+	// a row WITH a secondary upstream now binds its PRIMARY leg to its own
+	// api_type too, exactly like the secondary leg already did (D2).
 	//
 	// Placement: AFTER the resolution bail above, so an attempt that failed
 	// credential resolution returns before this read — a doomed attempt
-	// pays no model lookup (and emits no [API-TYPE] log).
+	// pays no model lookup (and never reaches provider construction, so it
+	// emits no [API-TYPE] marker either).
 	//
 	// The read is CONFIGURATION-SCOPED. directGetModel is the SAME accessor
 	// the secondary path uses. On the default cache-enabled path
@@ -701,7 +709,7 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// empty flag never reaches NormalizeAPIType, never leaves this block
 	// with a non-empty binding, and never reaches the responses lane.
 	if !secondaryLeg && cfg.ModelsConfig != nil {
-		if mc := directGetModel(cfg, req.modelID); mc != nil && mc.SecondaryUpstreamModel == "" && mc.APIType != "" {
+		if mc := directGetModel(cfg, req.modelID); mc != nil && mc.APIType != "" {
 			primaryAPIType = models.NormalizeAPIType(mc.APIType)
 			// D6: the raw row flag this (primary-leg) attempt
 			// serves — captured on the SAME read (no second
@@ -742,19 +750,20 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// Every other binding leaves this false, so the seam routes through the
 	// newProviderClient VAR and the lane stays byte-identical to v211.
 	//
-	// primaryResponses is the api-type-01 branch. It is DEAD CODE until a
-	// row carries api_type=responses WITHOUT a secondary upstream:
-	// primaryAPIType is only ever non-empty when the stored flag is
-	// non-empty, and only "responses" opens the branch.
+	// primaryResponses is the api-type-01 branch. dual-wire-upstream:
+	// it is LIVE for any row whose api_type is "responses" on a
+	// non-secondary attempt — with or without a secondary upstream
+	// (primaryAPIType is only ever non-empty when the stored flag is
+	// non-empty, and only "responses" opens the branch).
 	primaryResponses := !secondaryLeg && primaryAPIType == models.APITypeResponses
 	useResponses := (useSecondary && apiType == models.APITypeResponses) || primaryResponses
 
-	// The construction seam's apiType argument keeps its v211 semantics:
-	// "" on the primary path, the normalized SECONDARY binding's value on
-	// the secondary path. The PRIMARY leg passes "responses" ONLY when the
-	// primary leg is the binding that carries the responses wire — every
-	// other primary-leg row keeps passing "" (never "chat_completions"), so
-	// the "" lane stays byte-identical to v211.
+	// The construction seam's apiType argument: "" on a primary path
+	// whose row carries no responses flag (never "chat_completions" —
+	// the "" lane stays byte-identical to v211 for those rows), the
+	// normalized SECONDARY binding's value on the secondary path, and
+	// "responses" on a primary leg whose ROW binds the responses wire —
+	// with or without a secondary upstream (dual-wire-upstream D1).
 	seamAPIType := apiType
 	if primaryResponses {
 		seamAPIType = models.APITypeResponses

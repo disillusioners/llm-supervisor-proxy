@@ -2,18 +2,20 @@ package proxy
 
 // race_api_type_model_level_test.go — api-type-01 (2026-12-11):
 // api_type is a MODEL-LEVEL property that is EFFECTIVE ON ITS OWN.
+// dual-wire-upstream (2026-12-14): it is effective on EVERY leg of the
+// row — the row being attempted determines the upstream protocol.
 //
 // The product contract under test:
 //
-//   - a row WITH a secondary upstream + api_type=responses ⇒ the SECONDARY
-//     leg rides the Responses wire (v211) and the PRIMARY leg does NOT
-//     (byte-identical to v211);
+//   - a row WITH a secondary upstream + api_type=responses ⇒ BOTH legs
+//     ride the Responses wire: the PRIMARY leg (dual-wire D1 — the old
+//     SecondaryUpstreamModel guard is gone) and the SECONDARY leg (D2,
+//     unchanged);
 //   - a row with NO secondary upstream + api_type=responses ⇒ the PRIMARY
 //     leg — the model's OWN upstream calls — rides the Responses wire;
-//   - api_type absent / "" / "chat_completions" ⇒ byte-identical to v211 on
-//     every leg. The "" lane is DEAD CODE until a row is flagged: the
-//     primary-leg branch is only entered when the normalized stored value
-//     is "responses".
+//   - api_type absent / "" / "chat_completions" ⇒ byte-identical to v211
+//     on every leg: "" and "chat_completions" never open the responses
+//     branch, so their wires (and the seam's "" argument) are unchanged.
 //
 // Seam-test discipline (S13): NO t.Parallel(); every seam swap is restored
 // via t.Cleanup. The real providers.ResponsesProvider is driven against an
@@ -341,24 +343,68 @@ func TestPrimaryLeg_ChatCompletionsAPIType_KeepsV211SeamArgument(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// T3 — precedence: the row HAS a secondary upstream ⇒ the PRIMARY leg is
-//      NOT the adapter (byte-identical to v211) and the SECONDARY leg keeps
-//      v211's adapter behaviour.
+// T1/T2 — dual-wire D1: the flag is effective on EVERY leg. A row WITH a
+//         secondary upstream binds BOTH legs to its own api_type: the main
+//         leg reads the row's flag now (the old SecondaryUpstreamModel
+//         guard is gone), the secondary leg already did (D2).
 // ---------------------------------------------------------------------------
 
-// TestPrimaryLeg_SecondaryBinding_PrimaryLegNotAdapter — T3.
+// TestPrimaryLeg_SecondaryBinding_ChatRowStaysOnChatWire — T1 (dual-wire
+// rewrite of the former TestPrimaryLeg_SecondaryBinding_PrimaryLegNotAdapter
+// bug-pin).
 //
-// A row with a secondary upstream + api_type=responses keeps EXACTLY v211's
-// behaviour: the PRIMARY leg (the model's own upstream) stays on the
-// chat-completions wire, byte-identical to the "" lane; the SECONDARY leg
-// rides the Responses wire (v211's adapter).
-func TestPrimaryLeg_SecondaryBinding_PrimaryLegNotAdapter(t *testing.T) {
+// A chat_completions row WITH a secondary upstream: the MAIN leg hits
+// /v1/chat/completions with the exact v211 bytes (the chat golden), and the
+// construction seam still receives "" (never "chat_completions") — a chat
+// row is byte-identical to v211 on the primary leg regardless of secondary
+// presence, because "" and "chat_completions" never open the responses
+// branch.
+func TestPrimaryLeg_SecondaryBinding_ChatRowStaysOnChatWire(t *testing.T) {
 	const v211Golden = `{"model":"glm-5.0","messages":[{"role":"user","content":"hi"}],"stream":false}`
 
-	t.Run("primary leg is NOT the adapter", func(t *testing.T) {
+	var seamArgs []string
+	apiTypeRecordSeam(t, &seamArgs)
+	srv, up := apiTypeUpstreamServer(t, func(w http.ResponseWriter, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c","object":"chat.completion","created":1,"model":"glm-5.0","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`)
+	})
+
+	cfg := apiTypeModelLevelConfig("ml-model", models.APITypeChatCompletions, "glm-4-flash", srv.URL+"/v1")
+	req := newUpstreamRequest(1, modelTypeMain, "ml-model", 1024*1024)
+	body := []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":false}`)
+	if err := executeInternalRequest(context.Background(), cfg, body, req, false); err != nil {
+		t.Fatalf("executeInternalRequest: %v", err)
+	}
+
+	path, sent, _ := up.snapshot()
+	if path != "/v1/chat/completions" {
+		t.Fatalf("upstream path = %q, want /v1/chat/completions (a chat row's main leg stays on the chat wire — secondary presence or not)", path)
+	}
+	if string(sent) != v211Golden {
+		t.Fatalf("chat-row main-leg bytes drifted from v211:\n got=%s\nwant=%s", string(sent), v211Golden)
+	}
+	if len(seamArgs) != 1 || seamArgs[0] != "" {
+		t.Fatalf("seam api_type args = %v, want [\"\"] (a chat row keeps the v211 seam argument — never \"chat_completions\")", seamArgs)
+	}
+}
+
+// TestPrimaryLeg_SecondaryBinding_ResponsesRowRidesResponsesWire — T2
+// (dual-wire golden, new).
+//
+// A responses row WITH a secondary upstream: the MAIN leg — the leg the old
+// guard left on the chat wire, which was the bug — now rides the Responses
+// wire (dual-wire D1): the upstream receives /v1/responses with the
+// Responses wire shape, and the construction seam receives "responses".
+// The client still sees the ordinary chat-completions contract.
+//
+// The SECONDARY leg keeps the responses wire too (D2, v211 behaviour): the
+// same row's secondary attempt rides /v1/responses with the secondary model
+// name.
+func TestPrimaryLeg_SecondaryBinding_ResponsesRowRidesResponsesWire(t *testing.T) {
+	t.Run("main leg rides the Responses wire", func(t *testing.T) {
 		srv, up := apiTypeUpstreamServer(t, func(w http.ResponseWriter, _ []byte) {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"id":"c","object":"chat.completion","created":1,"model":"glm-5.0","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`)
+			fmt.Fprint(w, `{"id":"resp_1","object":"response","created_at":1,"model":"glm-5.0","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`)
 		})
 		var seamArgs []string
 		apiTypeRecordSeam(t, &seamArgs)
@@ -369,19 +415,31 @@ func TestPrimaryLeg_SecondaryBinding_PrimaryLegNotAdapter(t *testing.T) {
 		if err := executeInternalRequest(context.Background(), cfg, body, req, false); err != nil {
 			t.Fatalf("executeInternalRequest: %v", err)
 		}
-		path, sent, _ := up.snapshot()
-		if path != "/v1/chat/completions" {
-			t.Fatalf("upstream path = %q, want /v1/chat/completions (the PRIMARY leg of a row WITH a secondary upstream is NOT the adapter — v211)", path)
+		path, sent, calls := up.snapshot()
+		if path != "/v1/responses" {
+			t.Fatalf("upstream path = %q, want /v1/responses (a responses row's MAIN leg rides the Responses wire — secondary presence does not demote it)", path)
 		}
-		if string(sent) != v211Golden {
-			t.Fatalf("primary-leg bytes drifted from v211:\n got=%s\nwant=%s", string(sent), v211Golden)
+		if calls != 1 {
+			t.Fatalf("upstream calls = %d, want 1", calls)
 		}
-		if len(seamArgs) != 1 || seamArgs[0] != "" {
-			t.Fatalf("seam api_type args = %v, want [\"\"] (the primary leg of a row WITH a secondary upstream keeps the v211 seam argument)", seamArgs)
+		// The Responses wire shape: input items, NOT chat messages.
+		if !strings.Contains(string(sent), `"input"`) || strings.Contains(string(sent), `"messages"`) {
+			t.Fatalf("upstream body is not the Responses wire shape:\n%s", string(sent))
+		}
+		if len(seamArgs) != 1 || seamArgs[0] != models.APITypeResponses {
+			t.Fatalf("seam api_type args = %v, want [responses] (the main leg builds the Responses provider)", seamArgs)
+		}
+		// The client still sees the chat-completions contract.
+		var cc map[string]interface{}
+		if err := json.Unmarshal(req.buffer.GetAllRawBytes(), &cc); err != nil {
+			t.Fatalf("decode client body %q: %v", string(req.buffer.GetAllRawBytes()), err)
+		}
+		if cc["object"] != "chat.completion" {
+			t.Fatalf("client object = %v, want chat.completion", cc["object"])
 		}
 	})
 
-	t.Run("secondary leg keeps the v211 adapter", func(t *testing.T) {
+	t.Run("secondary leg keeps the Responses wire", func(t *testing.T) {
 		srv, up := apiTypeUpstreamServer(t, func(w http.ResponseWriter, _ []byte) {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"id":"r","object":"response","created_at":1,"model":"glm-4-flash","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`)
@@ -398,7 +456,7 @@ func TestPrimaryLeg_SecondaryBinding_PrimaryLegNotAdapter(t *testing.T) {
 		}
 		path, sent, _ := up.snapshot()
 		if path != "/v1/responses" {
-			t.Fatalf("upstream path = %q, want /v1/responses (the SECONDARY leg keeps v211's adapter)", path)
+			t.Fatalf("upstream path = %q, want /v1/responses (the SECONDARY leg keeps the Responses wire)", path)
 		}
 		if !strings.Contains(string(sent), `"model":"glm-4-flash"`) {
 			t.Fatalf("the secondary leg must call the SECONDARY upstream model:\n%s", string(sent))

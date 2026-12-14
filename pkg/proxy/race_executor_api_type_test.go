@@ -233,43 +233,123 @@ func TestExecuteInternalRequest_SecondaryBranch_APITypeHoistedAndNormalized(t *t
 	}
 }
 
-// TestExecuteInternalRequest_PrimaryPath_APITypeNotConsulted — the
-// PRIMARY path is untouched: with api_type=responses on the row but
-// useSecondaryUpstream=false (every modelTypeMain attempt), no
-// race_secondary_model_used event fires, the primary model reaches the
-// provider, and nothing is logged about api_type. (D-1: the flag is a
-// property of the secondary binding only.)
-func TestExecuteInternalRequest_PrimaryPath_APITypeNotConsulted(t *testing.T) {
-	var logBuf bytes.Buffer
-	origWriter := log.Writer()
-	log.SetOutput(&logBuf)
-	t.Cleanup(func() { log.SetOutput(origWriter) })
-
-	bus := events.NewBus()
-	ch, err := bus.Subscribe()
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
+// apiTypeExtractMarker returns the [API-TYPE] marker line's field body
+// ("client_model=… source=…") from the captured server log. Fails the test
+// unless EXACTLY ONE marker line is present (the D6 cardinality: one marker
+// per attempt that reaches provider construction).
+func apiTypeExtractMarker(t *testing.T, logBuf string) string {
+	t.Helper()
+	var found []string
+	for _, ln := range strings.Split(logBuf, "\n") {
+		if i := strings.Index(ln, "[API-TYPE] "); i >= 0 {
+			found = append(found, ln[i+len("[API-TYPE] "):])
+		}
 	}
-	t.Cleanup(func() { bus.Unsubscribe(ch) })
+	if len(found) != 1 {
+		t.Fatalf("[API-TYPE] marker lines = %d, want exactly 1:\n%s", len(found), logBuf)
+	}
+	return found[0]
+}
 
-	cfg, provider := apiTypeSecondaryFixture(bus, models.APITypeResponses)
-	apiTypeStubProvider(t, provider)
+// apiTypeMarkerField reads one key=value field off the marker body. All
+// marker values are space-free (model ids, provider ids, enum words), so
+// whitespace-splitting is exact.
+func apiTypeMarkerField(t *testing.T, marker, key string) string {
+	t.Helper()
+	for _, kv := range strings.Fields(marker) {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v
+		}
+	}
+	t.Fatalf("marker %q lacks the %q field", marker, key)
+	return ""
+}
 
-	// Primary attempt — useSecondaryUpstream stays false.
-	req := newUpstreamRequest(1, modelTypeMain, "api-type-model", 1024*1024)
-
-	rawBody := []byte(`{"messages":[{"role":"user","content":"test"}],"stream":false}`)
-	if err := executeInternalRequest(context.Background(), cfg, rawBody, req, false); err != nil {
-		t.Fatalf("executeInternalRequest: %v", err)
+// TestExecuteInternalRequest_PrimaryPath_APIMarkerWire — dual-wire D1/D6
+// POSITIVE assertion (the rewrite of the former
+// TestExecuteInternalRequest_PrimaryPath_APITypeNotConsulted, which pinned
+// the OLD precedence — "the flag is a property of the secondary binding
+// only" — and asserted api_type was never logged on the primary path).
+//
+// The primary leg of EVERY row — flagged or not — emits exactly ONE
+// [API-TYPE] marker reporting the wire actually used:
+//
+//	responses row        → wire=responses,        source=row_flag, norm=wire_stringify
+//	chat_completions row → wire=chat_completions, source=row_flag, norm=none
+//	unflagged row        → wire=chat_completions, source=default,   norm=none
+//
+// All cases: leg=main, client_model=api-type-model, internal_model=glm-5.0
+// (the primary model reaches the provider), provider=openai, and zero
+// race_secondary_model_used events (the secondary swap never happens on a
+// primary attempt). `source` comes from the RAW row flag: an unflagged row
+// reports default even though its normalised wire is chat_completions.
+func TestExecuteInternalRequest_PrimaryPath_APIMarkerWire(t *testing.T) {
+	cases := []struct {
+		name       string
+		stored     string
+		wantWire   string
+		wantSource string
+		wantNorm   string
+	}{
+		{name: "responses row", stored: models.APITypeResponses, wantWire: models.APITypeResponses, wantSource: "row_flag", wantNorm: "wire_stringify"},
+		{name: "chat_completions row", stored: models.APITypeChatCompletions, wantWire: models.APITypeChatCompletions, wantSource: "row_flag", wantNorm: "none"},
+		{name: "unflagged row", stored: "", wantWire: models.APITypeChatCompletions, wantSource: "default", wantNorm: "none"},
 	}
 
-	if got := provider.getCapturedModel(); got != "glm-5.0" {
-		t.Errorf("provider received model %q, want glm-5.0 (primary model — the row's api_type must not alter the primary path)", got)
-	}
-	if evts := apiTypeDrainEvents(ch, "race_secondary_model_used"); len(evts) != 0 {
-		t.Errorf("race_secondary_model_used fired %d time(s) on a PRIMARY attempt, want 0", len(evts))
-	}
-	if logged := logBuf.String(); strings.Contains(logged, "api_type") {
-		t.Errorf("the primary path touched api_type:\n%s", logged)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			origWriter := log.Writer()
+			log.SetOutput(&logBuf)
+			t.Cleanup(func() { log.SetOutput(origWriter) })
+
+			bus := events.NewBus()
+			ch, err := bus.Subscribe()
+			if err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			t.Cleanup(func() { bus.Unsubscribe(ch) })
+
+			cfg, provider := apiTypeSecondaryFixture(bus, tc.stored)
+			apiTypeStubProvider(t, provider)
+
+			// Primary attempt — useSecondaryUpstream stays false.
+			req := newUpstreamRequest(1, modelTypeMain, "api-type-model", 1024*1024)
+
+			rawBody := []byte(`{"messages":[{"role":"user","content":"test"}],"stream":false}`)
+			if err := executeInternalRequest(context.Background(), cfg, rawBody, req, false); err != nil {
+				t.Fatalf("executeInternalRequest: %v", err)
+			}
+
+			if got := provider.getCapturedModel(); got != "glm-5.0" {
+				t.Errorf("provider received model %q, want glm-5.0 (primary model)", got)
+			}
+			if evts := apiTypeDrainEvents(ch, "race_secondary_model_used"); len(evts) != 0 {
+				t.Errorf("race_secondary_model_used fired %d time(s) on a PRIMARY attempt, want 0", len(evts))
+			}
+
+			marker := apiTypeExtractMarker(t, logBuf.String())
+			if got := apiTypeMarkerField(t, marker, "wire"); got != tc.wantWire {
+				t.Errorf("marker wire = %q, want %q", got, tc.wantWire)
+			}
+			if got := apiTypeMarkerField(t, marker, "source"); got != tc.wantSource {
+				t.Errorf("marker source = %q, want %q (derived from the RAW row flag)", got, tc.wantSource)
+			}
+			if got := apiTypeMarkerField(t, marker, "norm"); got != tc.wantNorm {
+				t.Errorf("marker norm = %q, want %q", got, tc.wantNorm)
+			}
+			if got := apiTypeMarkerField(t, marker, "leg"); got != "main" {
+				t.Errorf("marker leg = %q, want main", got)
+			}
+			if got := apiTypeMarkerField(t, marker, "client_model"); got != "api-type-model" {
+				t.Errorf("marker client_model = %q, want api-type-model", got)
+			}
+			if got := apiTypeMarkerField(t, marker, "internal_model"); got != "glm-5.0" {
+				t.Errorf("marker internal_model = %q, want glm-5.0", got)
+			}
+			if got := apiTypeMarkerField(t, marker, "provider"); got != "openai" {
+				t.Errorf("marker provider = %q, want openai", got)
+			}
+		})
 	}
 }
