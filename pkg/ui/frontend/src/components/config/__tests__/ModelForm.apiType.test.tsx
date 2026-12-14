@@ -288,8 +288,8 @@ describe('ModelForm — api_type is a MODEL-LEVEL control (ruling 2026-12-11)', 
     );
     await waitForCredsLoaded(container);
     fillAndAddCred(container);
-    // The secondary upstream stays EMPTY on purpose — the precedence rule
-    // then routes the Responses wire to this model's own (primary) leg.
+    // The secondary upstream stays EMPTY on purpose — api_type applies to
+    // this row on every leg, so with no secondary the secondary leg is n/a.
     const secondaryInput = container.querySelector(
       `input[placeholder="${SECONDARY_PLACEHOLDER}"]`,
     ) as HTMLInputElement;
