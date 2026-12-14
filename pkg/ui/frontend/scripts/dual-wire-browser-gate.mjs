@@ -1,4 +1,32 @@
 #!/usr/bin/env node
+// LAST VERIFIED RUN — T10 browser gate, dual-wire upstream support (wi-2ff031d4)
+//   HEAD      ffbf99aad60dfcfa94d2c93e9d5849fddafac46e  (P3 in tree: the save-time
+//             responses-wire gate at all four sites, ffbf99a)
+//   command   NODE_PATH=/home/nea/.nvm/versions/node/v24.23.0/lib/node_modules/@mermaid-js/mermaid-cli/node_modules \
+//               node pkg/ui/frontend/scripts/dual-wire-browser-gate.mjs \
+//               --chromium /home/nea/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome
+//   browser   puppeteer 25.19.0 (NODE_PATH) + cached chromium-1223 (Chrome/148.0.7778.96)
+//   verdict   BROWSER: PASS  (exit 0) — all eight assertions PASS
+//
+//   [T10-1] PASS — 3 dummy credentials created: dw-t10-cred-og(opencode-go), dw-t10-cred-minimax(minimax), dw-t10-cred-9router(9router); base_url=http://127.0.0.1:14562/v1 (dead local port)
+//   [T10-2] PASS — create via UI: readout="effective wire: main=responses · secondary=n/a" POST /fe/api/models -> 201; row badge="responses" (want responses)
+//   [T10-3] PASS — after reload: api-type-responses checked=true; readout="effective wire: main=responses · secondary=n/a"; list badge="responses"
+//   [T10-4] PASS — advisory via in-form credential switch (anthropic — same advisory family as 9router): text="WARN: provider "Anthropic" is not known to support the /v1/responses wire — the row WILL be refused at request-time provider construction. Accepted as configured (advisory, non-blocking)."; submit enabled=true; 9router offered by the picker=false; 9router-backed chat row via POST /fe/api/models -> 400 {"error":"kind \"chat\" cannot use \"9router\" provider (image-generation only)"}
+//   [T10-5] PASS — PUT -> 400; body="provider "minimax" does not support api_type "responses""; visible in UI=true; row unchanged=true (credential=dw-t10-cred-og, responses=true)
+//   [T10-6] PASS — responses->chat: readout="effective wire: main=chat_completions · secondary=n/a" PUT=200, badge="chat_completions"; chat->responses: readout="effective wire: main=responses · secondary=n/a" PUT=200, badge="responses" (same server, no restart)
+//   [T10-7] PASS — chain picker: dual-wire-t10 added to dual-wire-t10-b; chain-picker-wire-badge texts=[responses] (want responses)
+//   [T10-8] PASS — request-path marker: [API-TYPE] wire=responses on the responses row (request 502), wire=chat_completions after the hot flip (request 502); the upstream is a dead local port, so the request itself fails as expected
+//
+//   The 9router advisory is unreachable for a chat-kind row in the shipped
+//   product: the credential picker filters 9router out (ModelForm.tsx:669) and
+//   the server refuses a chat row carrying a 9router credential
+//   (server.go:1387 — "kind \"chat\" cannot use \"9router\" provider
+//   (image-generation only)"). The advisory SURFACE is therefore proven with
+//   anthropic — the FE check is ONE set-membership over
+//   {9router, anthropic, gemini, typesafe} (ModelForm.tsx:19-24), so the
+//   behaviour is identical; both 9router attempts are reported verbatim in the
+//   T10-4 line.
+
 // dual-wire-browser-gate.mjs — Phase-5 T10 BROWSER GATE for the dual-wire
 // upstream support commission (wi-2ff031d4, llm-supervisor-proxy).
 //
