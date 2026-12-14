@@ -955,6 +955,26 @@ func (h *Handler) denyAnthropicModelNotAllowed(w http.ResponseWriter, arc *anthr
 	h.sendModelNotAllowedError(w, arc.reqLog.Model)
 }
 
+// anthropicAttemptLeg maps the /v1/messages candidate loop index to the
+// [API-TYPE] marker's leg label.
+//
+// D6 (dual-wire-upstream): this route derives the leg from the
+// candidate loop var (modelIndex — the walk at handler_anthropic.go:672
+// feeds it into attemptAnthropicModel): index 0 ⇒ "main", index > 0 ⇒
+// "fallback".
+//
+// This route has NO secondary-name swap and NO cred-failover LEG label,
+// so "secondary" never occurs here; the cred-failover RETRY still
+// happens and re-emits the marker with the SAME leg (≤2 [API-TYPE]
+// markers per request) — less granular than the chat path's explicit
+// "cred-failover" label. Log triage only, no behavioural impact.
+func anthropicAttemptLeg(modelIndex int) string {
+	if modelIndex > 0 {
+		return "fallback"
+	}
+	return "main"
+}
+
 // attemptAnthropicModel attempts a single model request
 func (h *Handler) attemptAnthropicModel(w http.ResponseWriter, arc *anthropicRequestContext, modelIndex int, currentModel string) bool {
 	// Check if this model uses internal upstream
@@ -1170,7 +1190,11 @@ func (h *Handler) attemptAnthropicModel(w http.ResponseWriter, arc *anthropicReq
 				}
 			}
 		} else {
-			success = h.doAnthropicInternalRequest(w, arc, modelConfig)
+			// D6 (dual-wire-upstream): the leg label for the [API-TYPE]
+			// marker — derived from the candidate loop var (modelIndex,
+			// the walk var at handler_anthropic.go:672): 0 ⇒ "main",
+			// >0 ⇒ "fallback".
+			success = h.doAnthropicInternalRequest(w, arc, modelConfig, anthropicAttemptLeg(modelIndex))
 		}
 	} else {
 		// remove-external-upstream P1 (task 4): the external dispatch
@@ -1288,7 +1312,12 @@ func (f *flushingResponseRecorder) Flush() {
 // doAnthropicInternalRequest handles requests for internal models (direct provider calls)
 // It uses the InternalHandler to call the provider directly, then translates the response
 // from OpenAI format to Anthropic format.
-func (h *Handler) doAnthropicInternalRequest(w http.ResponseWriter, arc *anthropicRequestContext, modelConfig *models.ModelConfig) bool {
+//
+// leg is the [API-TYPE] marker's leg label for this attempt — "main" or
+// "fallback" (D6, dual-wire-upstream; see anthropicAttemptLeg). It is a
+// LABEL only: it is installed on the InternalHandler and never steers
+// behaviour.
+func (h *Handler) doAnthropicInternalRequest(w http.ResponseWriter, arc *anthropicRequestContext, modelConfig *models.ModelConfig, leg string) bool {
 	// Parse the OpenAI request body
 	var openaiReq map[string]interface{}
 	if err := json.Unmarshal(arc.requestBody, &openaiReq); err != nil {
@@ -1320,6 +1349,11 @@ func (h *Handler) doAnthropicInternalRequest(w http.ResponseWriter, arc *anthrop
 
 	// Use InternalHandler to make the request
 	internalHandler := NewInternalHandler(modelConfig, arc.conf.ModelsConfig)
+	// D6 (dual-wire-upstream): label this attempt for the [API-TYPE]
+	// marker — "main" (the requested row) or "fallback" (a chain hop),
+	// derived from the candidate loop var. The label is consumed by the
+	// marker at the provider-construction site in internal_handler.go.
+	internalHandler.WithAttemptLeg(leg)
 	// Phase 3 / Task 22 — install the engine + bus so the
 	// InternalHandler seam owns the /v1/messages rate-limit failover
 	// hook (ExcludeAndReselect + single retry) for this request. The

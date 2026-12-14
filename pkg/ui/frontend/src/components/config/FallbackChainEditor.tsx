@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import type { Model } from '../../types';
+import { normalizeApiType } from '../../utils/apiType';
 import { buildKindIndex, splitGroupsByLane } from './groupLane';
 
 interface FallbackChainEditorProps {
@@ -78,6 +79,23 @@ export function FallbackChainEditor({ value, onChange, models }: FallbackChainEd
                   <span class="flex-1 text-sm text-white truncate">
                     {label}
                   </span>
+                  {/* Dual-wire (P4, wi-2ff031d4): the LANDED row's own wire —
+                      a fallback hop runs on whichever row it lands on, so the
+                      hop's wire is THAT row's api_type. Shown only where
+                      api_type applies (kind chat / absent): image-gen /
+                      decision / group rows reject any non-empty api_type
+                      (ValidateAPIType kind guard), so a badge there would be
+                      a lie — a group hop's wire comes from its member rows. */}
+                  {model && (model.kind === undefined || model.kind === 'chat') && (
+                    <span
+                      class="text-xs font-mono bg-gray-800 text-gray-300 border border-gray-600 px-1.5 py-0.5 rounded"
+                      data-testid="chain-picker-wire-badge"
+                      title="upstream wire of this row — applies on every leg"
+                      aria-label="upstream wire of this row — applies on every leg"
+                    >
+                      {normalizeApiType(model.api_type)}
+                    </span>
+                  )}
                   {!known && (
                     <span
                       class="text-xs text-yellow-400"

@@ -140,13 +140,17 @@ const (
 // responses-api-adapter / wi-ac82df5d, api-type-01 2026-12-11). The wire
 // key is `api_type` (decisions.md D-5 ruling — the brief-literal name).
 //
-// api_type is a MODEL-LEVEL property: it names the wire protocol the
-// model's upstream speaks, and it is EFFECTIVE ON ITS OWN — it does NOT
-// require a secondary_upstream_model. At SERVE time it binds to exactly ONE
-// leg (pkg/proxy/race_executor.go): a row WITH a secondary upstream binds it
-// to the SECONDARY leg (its primary leg stays on the plain chat-completions
-// wire — byte-identical to v211); a row WITHOUT one binds it to the PRIMARY
-// leg, so that model's own upstream calls ride the Responses wire.
+// api_type is a MODEL-LEVEL property: it names the wire protocol THAT
+// row's own upstream speaks, and it is EFFECTIVE ON ITS OWN — it does NOT
+// require a secondary_upstream_model. At SERVE time it applies to EVERY
+// leg attempted for the row (pkg/proxy/race_executor.go): the main leg,
+// the secondary hedge, a fallback hop and a credential-failover retry all
+// ride the row's own wire. The client-sent model selects only the FIRST
+// leg — it never selects the wire of a later leg. A row with a secondary
+// upstream no longer routes its primary leg to the plain chat-completions
+// wire: the secondary inherits the row's own flag too. The pre-D1
+// behaviour — primary on plain chat while a secondary is set — is GONE
+// as of D1, commit 6c6380b.
 //
 // The DB column is `models.api_type` (migration 036, TEXT NOT NULL DEFAULT
 // <empty string>); absent / NULL / empty all mean chat_completions.
@@ -155,9 +159,12 @@ const (
 	// /chat/completions (also the value an absent/empty flag resolves
 	// to).
 	APITypeChatCompletions = "chat_completions"
-	// APITypeResponses selects the OpenAI /v1/responses protocol for the
-	// leg the flag binds to (the secondary leg when the row has a
-	// secondary upstream, the primary leg when it does not).
+	// APITypeResponses selects the OpenAI /v1/responses protocol as the
+	// row's wire — applied to EVERY leg attempted for the row (main leg,
+	// secondary hedge, fallback hop, cred-failover retry alike); the
+	// client-sent model picks only the first leg. The pre-D1 behaviour —
+	// primary on plain chat while a secondary is set — is GONE as of D1
+	// (commit 6c6380b).
 	APITypeResponses = "responses"
 )
 
@@ -227,11 +234,15 @@ func NormalizeAPIType(s string) string {
 //     2026-12-11) — the wire protocol the model's upstream speaks — and it
 //     is EFFECTIVE ON ITS OWN. It is NOT a property of the secondary
 //     binding any more, so a secondary_upstream_model is NOT required.
-//     Which LEG it binds to at serve time is decided by the executor
-//     (pkg/proxy/race_executor.go): a row WITH a secondary upstream binds
-//     it to the SECONDARY leg, a row WITHOUT one binds it to the PRIMARY
-//     leg. (The internal=true requirement of the SECONDARY rule is
-//     unchanged — it still applies to the secondary field itself.)
+//     Which wire that protocol drives at serve time is decided by the
+//     executor (pkg/proxy/race_executor.go): the attempted row's own flag
+//     applies to EVERY leg — main, secondary hedge, fallback hop and
+//     credential-failover retry alike; the client-sent model selects only
+//     the first leg. A secondary inherits its row's flag; the pre-D1
+//     behaviour — primary on plain chat while a secondary is set — is GONE
+//     as of D1, commit 6c6380b. (The internal=true requirement of the
+//     SECONDARY rule is unchanged — it still applies to the secondary
+//     field itself.)
 //   - any other value            ⇒ rejected
 //   - image-gen / decision / group kinds carry no upstream wire to name ⇒
 //     any non-empty api_type is rejected (ValidateKindRules mirrors the
@@ -518,11 +529,15 @@ type ModelConfig struct {
 	// It is a MODEL-LEVEL property, INDEPENDENT of
 	// SecondaryUpstreamModel: it names the wire protocol the model's own
 	// upstream speaks and it is EFFECTIVE ON ITS OWN (no secondary
-	// binding is required). At serve time it binds to exactly ONE leg
-	// (pkg/proxy/race_executor.go): a row WITH a secondary upstream binds
-	// it to the SECONDARY leg (its primary leg stays on chat-completions
-	// — byte-identical to v211); a row WITHOUT one binds it to the PRIMARY
-	// leg.
+	// binding is required). At serve time it applies to EVERY leg
+	// attempted for the row (pkg/proxy/race_executor.go): the main leg,
+	// the secondary hedge, a fallback hop and a credential-failover retry
+	// all ride the row's own wire; the client-sent model selects only the
+	// FIRST leg and never the wire of a later leg. A row with a secondary
+	// upstream no longer keeps its primary leg on chat-completions — the
+	// secondary inherits the row's own flag too (the pre-D1 behaviour —
+	// primary on plain chat while a secondary is set — is GONE as of D1,
+	// commit 6c6380b).
 	//
 	// Absent / NULL / empty all mean chat_completions (no rewrite on read;
 	// the admin GET returns the stored value raw). The two validation

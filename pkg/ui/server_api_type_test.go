@@ -808,3 +808,255 @@ func TestModelConfigToDTO_APIType_RawAndOmitted(t *testing.T) {
 		}
 	}
 }
+
+// ──────────────────────────────────────────────────────────────────────
+// dual-wire upstream / D7c — the SAVE-TIME responses-wire gate.
+//
+// The gate is ONE helper consulted at FOUR sites (POST, PUT, COPY,
+// dry-run validate). These tests pin the four sites and the four
+// branches of the gate's decision table:
+//
+//   - a RESOLVED minimax-family provider + api_type=responses ⇒ 400
+//     with the FACTORY's own refusal wording (never a second phrasing);
+//   - an UNRESOLVABLE credential ⇒ the gate is SKIPPED entirely (never
+//     a panic, never a 400);
+//   - minimax + chat_completions ⇒ accepted, and the gate is not even
+//     consulted (no WARN);
+//   - an UNKNOWN provider-type string on a resolved credential ⇒
+//     advisory WARN, never a 400;
+//   - the live rows (chat rows, and the responses row on an
+//     opencode-go credential) all remain savable.
+// ──────────────────────────────────────────────────────────────────────
+
+// apiTypeGateRefusalPhrase is the FACTORY's own refusal wording — the
+// message providers.NewProviderWithAPIType produces at the responses
+// wrap step (pkg/providers/factory.go). The save-time gate must reuse
+// it verbatim: a second phrasing would drift from the request-time
+// refusal.
+const apiTypeGateRefusalPhrase = `provider "minimax" does not support api_type "responses"`
+
+// validAPITypeUnknownProviderCred is a credential whose provider
+// identity is NOT known to the provider factory (the unknown-type
+// advisory branch).
+func validAPITypeUnknownProviderCred() models.CredentialConfig {
+	return models.CredentialConfig{ID: "unknown-cred", Provider: "not-a-real-provider", APIKey: "k"}
+}
+
+// validAPITypeOpencodeGoCred is the wire-capable credential of the
+// live coding-free2 row (responses on an opencode-go credential).
+func validAPITypeOpencodeGoCred() models.CredentialConfig {
+	return models.CredentialConfig{ID: "opencode-go-cred", Provider: "opencode-go", APIKey: "k"}
+}
+
+// apiTypeValidate POSTs a body map to the dry-run validate endpoint and
+// returns (statusCode, rawBody).
+func apiTypeValidate(t *testing.T, srv *httptest.Server, body map[string]interface{}) (int, []byte) {
+	t.Helper()
+	buf, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal validate body: %v", err)
+	}
+	resp, err := http.Post(srv.URL+"/fe/api/models/validate", "application/json", strings.NewReader(string(buf)))
+	if err != nil {
+		t.Fatalf("validate POST failed: %v", err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, []byte(readBody(resp))
+}
+
+// apiTypeValidateErrors extracts the dry-run endpoint's error list
+// (its own dialect: {"valid": false, "errors": [...]}).
+func apiTypeValidateErrors(t *testing.T, body []byte) []string {
+	t.Helper()
+	decoded := apiTypeDecodeMap(t, body)
+	raw, _ := decoded["errors"].([]interface{})
+	out := make([]string, 0, len(raw))
+	for _, e := range raw {
+		if s, ok := e.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// apiTypeErrorsContain reports whether the dry-run error list carries
+// the given phrase.
+func apiTypeErrorsContain(errs []string, phrase string) bool {
+	for _, e := range errs {
+		if strings.Contains(e, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestServer_APITypeGate_ResolvedMinimaxResponsesRefusedAtAllFourSites
+// — the hard 400 at EVERY gate site: POST, PUT, COPY and the dry-run
+// validate endpoint. The refusal wording is the factory's own, and the
+// refused write never reaches the store.
+func TestServer_APITypeGate_ResolvedMinimaxResponsesRefusedAtAllFourSites(t *testing.T) {
+	ts := newModelTestServer()
+	ts.mockModels.AddCredential(validAPITypeMinimaxCred())
+	srv := ts.serve()
+	defer srv.Close()
+
+	// --- POST ---
+	status, body := apiTypePost(t, srv, apiTypeModelPayload("api-type-gate-post", "API Type Gate Post", "minimax-cred", models.APITypeResponses, "glm-4-flash"))
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST (minimax + responses): status = %d, want 400 (body: %s)", status, string(body))
+	}
+	if msg := apiTypeErrorString(t, body); !strings.Contains(msg, apiTypeGateRefusalPhrase) {
+		t.Errorf("POST error = %q, want the factory's own refusal wording %q", msg, apiTypeGateRefusalPhrase)
+	}
+	if ts.mockModels.GetModel("api-type-gate-post") != nil {
+		t.Error("the refused POST reached the store")
+	}
+
+	// --- PUT (the row exists on the chat wire; the PUT flips it to responses) ---
+	apiTypeSeedForPUT(t, ts, "api-type-gate-put")
+	status, body = apiTypePut(t, srv, "api-type-gate-put", apiTypeModelPayload("api-type-gate-put", "API Type Gate Put", "minimax-cred", models.APITypeResponses, "glm-4-flash"))
+	if status != http.StatusBadRequest {
+		t.Fatalf("PUT (minimax + responses): status = %d, want 400 (body: %s)", status, string(body))
+	}
+	if msg := apiTypeErrorString(t, body); !strings.Contains(msg, apiTypeGateRefusalPhrase) {
+		t.Errorf("PUT error = %q, want the factory's own refusal wording %q", msg, apiTypeGateRefusalPhrase)
+	}
+	if stored := ts.mockModels.GetModel("api-type-gate-put"); stored == nil || stored.APIType != "" {
+		t.Errorf("the refused PUT changed the stored row: %+v (want the untouched chat row)", stored)
+	}
+
+	// --- COPY (the SOURCE row carries responses on a minimax credential) ---
+	src := validAPITypeSeedRow("api-type-gate-copy-src")
+	src.Credentials = models.TestRefs("minimax-cred")
+	src.APIType = models.APITypeResponses
+	if err := ts.mockModels.AddModel(src); err != nil {
+		t.Fatalf("seed the minimax + responses copy source: %v", err)
+	}
+	copyResp := postCopy(t, srv, "api-type-gate-copy-src", `{"new_id":"api-type-gate-copy-dst"}`)
+	defer copyResp.Body.Close()
+	copyBody := readBody(copyResp)
+	if copyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("copy (minimax + responses source): status = %d, want 400 (body: %s)", copyResp.StatusCode, copyBody)
+	}
+	if msg := apiTypeErrorString(t, []byte(copyBody)); !strings.Contains(msg, apiTypeGateRefusalPhrase) {
+		t.Errorf("copy error = %q, want the factory's own refusal wording %q", msg, apiTypeGateRefusalPhrase)
+	}
+	if ts.mockModels.GetModel("api-type-gate-copy-dst") != nil {
+		t.Error("the refused copy reached the store")
+	}
+
+	// --- dry-run validate ---
+	status, body = apiTypeValidate(t, srv, apiTypeModelPayload("api-type-gate-validate", "API Type Gate Validate", "minimax-cred", models.APITypeResponses, "glm-4-flash"))
+	if status != http.StatusBadRequest {
+		t.Fatalf("validate (minimax + responses): status = %d, want 400 (body: %s)", status, string(body))
+	}
+	if valid, _ := apiTypeDecodeMap(t, body)["valid"].(bool); valid {
+		t.Errorf("validate (minimax + responses): valid = true, want false (body: %s)", string(body))
+	}
+	if errs := apiTypeValidateErrors(t, body); !apiTypeErrorsContain(errs, apiTypeGateRefusalPhrase) {
+		t.Errorf("validate errors = %v, want the factory's own refusal wording %q", errs, apiTypeGateRefusalPhrase)
+	}
+}
+
+// TestServer_APITypeGate_UnresolvedCredentialSkipsTheGate — an
+// unresolvable provider identity (no credential, a dangling ref) ⇒ the
+// gate is SKIPPED entirely: never a panic, never a 400. The dangling
+// row is refused by the credential rule (b) — NOT by the gate.
+func TestServer_APITypeGate_UnresolvedCredentialSkipsTheGate(t *testing.T) {
+	ts := newModelTestServer()
+	srv := ts.serve()
+	defer srv.Close()
+
+	// (a) POST with a DANGLING credential id: refused by rule (b) — the
+	// gate did not fire (its refusal phrase is absent).
+	status, body := apiTypePost(t, srv, apiTypeModelPayload("api-type-gate-dangling", "API Type Gate Dangling", "no-such-cred", models.APITypeResponses, "glm-4-flash"))
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST (dangling credential): status = %d, want 400 (body: %s)", status, string(body))
+	}
+	if msg := apiTypeErrorString(t, body); strings.Contains(msg, "does not support api_type") {
+		t.Errorf("the gate fired on an UNRESOLVABLE credential: %q", msg)
+	}
+
+	// (b) dry-run with NO credential at all: the provider identity
+	// cannot be resolved ⇒ the gate is skipped ⇒ the dry-run is valid.
+	status, body = apiTypeValidate(t, srv, map[string]interface{}{
+		"id":       "api-type-gate-nocred",
+		"name":     "API Type Gate NoCred",
+		"internal": false,
+		"api_type": models.APITypeResponses,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("validate (no credential): status = %d, want 200 (body: %s)", status, string(body))
+	}
+	if valid, _ := apiTypeDecodeMap(t, body)["valid"].(bool); !valid {
+		t.Errorf("validate (no credential): valid = false, want true — the gate must SKIP an unresolvable credential (body: %s)", string(body))
+	}
+}
+
+// TestServer_APITypeGate_MinimaxChatCompletionsAcceptedWithoutWarning
+// — the PRECONDITION: the gate is consulted only for api_type=responses.
+// A minimax row on the CHAT wire is serviceable and is neither gated
+// nor warned about.
+func TestServer_APITypeGate_MinimaxChatCompletionsAcceptedWithoutWarning(t *testing.T) {
+	logBuf := apiTypeCaptureLog(t)
+	ts := newModelTestServer()
+	ts.mockModels.AddCredential(validAPITypeMinimaxCred())
+	srv := ts.serve()
+	defer srv.Close()
+
+	status, body := apiTypePost(t, srv, apiTypeModelPayload("api-type-gate-chat", "API Type Gate Chat", "minimax-cred", models.APITypeChatCompletions, "glm-4-flash"))
+	if status != http.StatusCreated {
+		t.Fatalf("POST (minimax + chat_completions): status = %d, want 201 (body: %s)", status, string(body))
+	}
+	if logged := logBuf.String(); strings.Contains(logged, "api_type=responses") {
+		t.Errorf("a chat_completions row must not be gated and must not WARN:\n%s", logged)
+	}
+}
+
+// TestServer_APITypeGate_UnknownProviderTypeWarnsButIsNotRefused — an
+// UNKNOWN provider-type string on a RESOLVED credential is ADVISORY: the
+// row is accepted (201) and a WARN names the provider. Never a 400.
+func TestServer_APITypeGate_UnknownProviderTypeWarnsButIsNotRefused(t *testing.T) {
+	logBuf := apiTypeCaptureLog(t)
+	ts := newModelTestServer()
+	ts.mockModels.AddCredential(validAPITypeUnknownProviderCred())
+	srv := ts.serve()
+	defer srv.Close()
+
+	status, body := apiTypePost(t, srv, apiTypeModelPayload("api-type-gate-unknown", "API Type Gate Unknown", "unknown-cred", models.APITypeResponses, "glm-4-flash"))
+	if status != http.StatusCreated {
+		t.Fatalf("POST (unknown provider + responses): status = %d, want 201 — an unknown identity is advisory, never a refusal (body: %s)", status, string(body))
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "WARN") || !strings.Contains(logged, "not-a-real-provider") {
+		t.Errorf("an unknown provider identity must WARN naming the provider:\n%s", logged)
+	}
+	if strings.Contains(logged, "WILL be refused at request-time construction") == false {
+		t.Errorf("the advisory WARN must state the row WILL be refused at request-time construction:\n%s", logged)
+	}
+}
+
+// TestServer_APITypeGate_LiveRowsRemainSavable — no existing row
+// becomes unsavable: the chat rows (agentic-Main / agentic-sub) and
+// the responses row on an opencode-go credential (coding-free2) are all
+// ACCEPTED by the gate.
+func TestServer_APITypeGate_LiveRowsRemainSavable(t *testing.T) {
+	ts := newModelTestServer()
+	ts.mockModels.AddCredential(validAPITypeOpencodeGoCred())
+	srv := ts.serve()
+	defer srv.Close()
+
+	cases := []struct {
+		id, cred, apiType string
+	}{
+		{"agentic-Main", "test-cred", models.APITypeChatCompletions},
+		{"agentic-sub", "test-cred", models.APITypeChatCompletions},
+		{"coding-free2", "opencode-go-cred", models.APITypeResponses},
+	}
+	for _, tc := range cases {
+		status, body := apiTypePost(t, srv, apiTypeModelPayload(tc.id, tc.id, tc.cred, tc.apiType, "glm-4-flash"))
+		if status != http.StatusCreated {
+			t.Errorf("POST %s (api_type=%s): status = %d, want 201 — the gate must not make a live row unsavable (body: %s)", tc.id, tc.apiType, status, string(body))
+		}
+	}
+}

@@ -2,9 +2,10 @@ import type { ApiType } from '../../types';
 
 /**
  * Protocol selector for a model's upstream wire (`api_type`) — a MODEL-LEVEL
- * property, independent of the optional secondary upstream. With a secondary
- * upstream set the protocol applies to the SECONDARY leg; with none, to the
- * model's own (primary) leg. Default: 'chat_completions'.
+ * property: the wire applies to this row on EVERY leg — the primary upstream
+ * and the secondary model share it (the secondary leg inherits the row's
+ * api_type; a fallback hop uses the LANDED row's own api_type).
+ * Default: 'chat_completions'.
  *
  * Test-id scheme (fixed): the group container is `${testIdPrefix}-group`; each
  * option is `api-type-<value>` with snake_case `_` → `-` (e.g.
