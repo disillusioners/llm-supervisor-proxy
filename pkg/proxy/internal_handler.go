@@ -27,6 +27,12 @@ import (
 // walk treats it as an attempt failure so the fallback chain runs.
 var errContentLessCompletion = errors.New("content-less completion (no usable model output)")
 
+// apiTypeMarkerFormat is the byte-exact [API-TYPE] marker format shared by
+// the two emitters — the /v1/messages internal-handler site below and the
+// race-executor attempt site (race_executor.go). Cross-route log triage
+// depends on the prefix, field order and separators staying identical.
+const apiTypeMarkerFormat = "[API-TYPE] client_model=%s internal_model=%s leg=%s wire=%s provider=%s norm=%s source=%s"
+
 // InternalHandler handles requests to internal providers (bypassing upstream)
 type InternalHandler struct {
 	config        *models.ModelConfig
@@ -430,8 +436,9 @@ func (h *InternalHandler) executeWithResolved(ctx context.Context, requestBody m
 	// provider construction, emitted AFTER the err-check above (a
 	// construction failure returns first ⇒ zero markers, which is the
 	// correct signal: the error path IS the signal). The format string
-	// is byte-identical to the chat path's (pkg/proxy/race_executor.go),
-	// so log triage stays uniform across the two routes.
+	// is the shared const apiTypeMarkerFormat — byte-identical to the
+	// race path's by construction, so log triage stays uniform across
+	// the two routes.
 	//
 	// Field derivation on THIS route:
 	//   client_model   = h.config.ID — the row being attempted. This is
@@ -480,7 +487,7 @@ func (h *InternalHandler) executeWithResolved(ctx context.Context, requestBody m
 	if attemptLeg == "" {
 		attemptLeg = "main"
 	}
-	log.Printf("[API-TYPE] client_model=%s internal_model=%s leg=%s wire=%s provider=%s norm=%s source=%s",
+	log.Printf(apiTypeMarkerFormat,
 		h.config.ID, internalModel, attemptLeg, attemptWire, provider, attemptNorm, attemptSource)
 
 	// opencode-go attribution (opencode-go commission): attach the

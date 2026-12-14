@@ -836,7 +836,7 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	if attemptSourceRowFlagged {
 		attemptSource = "row_flag"
 	}
-	log.Printf("[API-TYPE] client_model=%s internal_model=%s leg=%s wire=%s provider=%s norm=%s source=%s",
+	log.Printf(apiTypeMarkerFormat,
 		req.modelID, internalModel, attemptLeg, models.NormalizeAPIType(seamAPIType), provider, attemptNorm, attemptSource)
 
 	// opencode-go attribution (opencode-go commission): attach the
