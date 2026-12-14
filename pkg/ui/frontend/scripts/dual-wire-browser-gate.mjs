@@ -51,9 +51,14 @@
 // DESIGN (lifted from the proven recipes .agents/tester/browser/phase3-browser.{sh,mjs}
 // and .agents/tester/harness-feature.mjs):
 //   * SCRATCH build: `git -C <tree> archive HEAD | tar -x` into /tmp — the WORKTREE
-//     is NEVER written to. The FE bundle is rebuilt INSIDE the scratch because the
-//     COMMITTED bundle at HEAD does not contain the P4 UI (no "model-row-wire-badge",
-//     no "effective wire" strings) — the binary must embed the FRESH bundle.
+//     is NEVER written to. The FE bundle is rebuilt INSIDE the scratch so the gate
+//     always exercises the FE SOURCE at HEAD, regardless of whether the committed
+//     pkg/ui/static bundle (a separate build(ui) commit; it lagged the source
+//     until 98a8602) has been refreshed — the binary embeds the FRESH bundle.
+//   * SCRATCH POLICY (M8f): assertion-level FAIL / BLOCKED-P3 and fatal() paths
+//     KEEP the scratch and print its path (forensics); PASS wipes it (unless
+//     --keep); the 300s watchdog wipes it (after printing the server.log tail).
+//     No path may exit without the processes killed and the port checked.
 //   * hermetic boot: DATABASE_URL stripped, HOME/TMPDIR quarantined under the
 //     scratch, PORT set, OAUTH2_* stripped (a leaked OAUTH2_ENABLED would gate
 //     /fe/api/* and make the readiness probe lie).
@@ -393,6 +398,7 @@ let page = null;
 let chromeProfileDir = null;
 let finalVerdict = null; // 'PASS' | 'FAIL'
 let exitCode = 0;
+let finishCalled = false; // M9: finish() is idempotent — never double-exit / double-clean
 
 // ─────────────────────────────────────────────────────────── main ────────
 async function main() {
@@ -401,24 +407,20 @@ async function main() {
   // ── STEP 1 — PREFLIGHT ────────────────────────────────────────────────
   log('=== T10 gate: step 1 — preflight ===');
   if (!CHROMIUM) {
-    log('BROWSER: FAIL — preflight: --chromium <path> is required');
-    process.exit(2);
+    await fatal('preflight: --chromium <path> is required');
   }
   if (!fs.existsSync(CHROMIUM)) {
-    log(`BROWSER: FAIL — preflight: chromium executable not found: ${CHROMIUM}`);
-    process.exit(2);
+    await fatal(`preflight: chromium executable not found: ${CHROMIUM}`);
   }
   if (!fs.existsSync(path.join(TREE, 'pkg', 'ui', 'frontend', 'node_modules'))) {
-    log('BROWSER: FAIL — preflight: pkg/ui/frontend/node_modules missing in the worktree (P4 install)');
-    process.exit(2);
+    await fatal('preflight: pkg/ui/frontend/node_modules missing in the worktree (P4 install)');
   }
   let puppeteer;
   try {
     puppeteer = requireCJS('puppeteer');
     RES.puppeteerVersion = requireCJS('puppeteer/package.json').version;
   } catch (e) {
-    log(`BROWSER: FAIL — preflight: require('puppeteer') failed: ${e && e.message ? e.message : e}`);
-    process.exit(2);
+    await fatal(`preflight: require('puppeteer') failed: ${e && e.message ? e.message : e}`);
   }
   log(`puppeteer ${RES.puppeteerVersion} resolved via NODE_PATH; chromium ${CHROMIUM}`);
 
@@ -429,6 +431,9 @@ async function main() {
   fs.mkdirSync(path.join(scratchDir, 'tmp'), { recursive: true });
   chromeProfileDir = path.join(scratchDir, 'tmp', 'chrome-profile');
 
+  // M8c: the preflight browser is closed on EVERY path (try/finally) — a failed
+  // launch must not leave a chromium process. The inner finally runs BEFORE the
+  // outer catch funnels into fatal(), so no path exits with the probe alive.
   try {
     const b = await puppeteer.launch({
       executablePath: CHROMIUM,
@@ -436,30 +441,29 @@ async function main() {
       args: ['--no-sandbox', '--disable-dev-shm-usage'],
       userDataDir: path.join(scratchDir, 'tmp', 'preflight-profile'),
     });
-    const p = await b.newPage();
-    await p.goto('about:blank');
-    await b.close();
-    log('preflight: chromium launch + about:blank OK');
+    try {
+      const p = await b.newPage();
+      await p.goto('about:blank');
+      log('preflight: chromium launch + about:blank OK');
+    } finally {
+      try { await b.close(); } catch { /* already gone */ }
+      const killed = killByCmdline(path.join(scratchDir, 'tmp', 'preflight-profile')); // belt: cmdline-verified, ours only
+      if (killed.length) log(`preflight: terminated ${killed.length} leftover preflight chromium pid(s)`);
+    }
   } catch (e) {
-    log(`BROWSER: FAIL — preflight: ${e && e.stack ? e.stack.split('\n')[0] : e}`);
-    // nothing worth keeping in the scratch yet
-    try { fs.rmSync(scratchDir, { recursive: true, force: true }); } catch { /* ignore */ }
-    process.exit(2);
+    await fatal(`preflight: ${e && e.stack ? e.stack.split('\n')[0] : e}`);
   }
 
   // ── STEP 2 — PORTS ─────────────────────────────────────────────────────
   log('=== T10 gate: step 2 — ports ===');
   if (FORBIDDEN_PORTS.includes(PORT) || FORBIDDEN_PORTS.includes(STUB_PORT)) {
-    log(`BROWSER: FAIL — ports: ${PORT}/${STUB_PORT} is on the forbidden-port list`);
-    process.exit(2);
+    await fatal(`ports: ${PORT}/${STUB_PORT} is on the forbidden-port list`);
   }
   if (await portBusy(PORT)) {
-    log(`BROWSER: FAIL — ports: ${PORT} is already in use (refusing to touch a foreign listener)`);
-    process.exit(2);
+    await fatal(`ports: ${PORT} is already in use (refusing to touch a foreign listener)`);
   }
   if (await portBusy(STUB_PORT)) {
-    log(`BROWSER: FAIL — ports: ${STUB_PORT} is already in use (refusing to touch a foreign listener)`);
-    process.exit(2);
+    await fatal(`ports: ${STUB_PORT} is already in use (refusing to touch a foreign listener)`);
   }
   log(`ports ${PORT} (server) + ${STUB_PORT} (dead stub upstream) are free`);
 
@@ -467,8 +471,7 @@ async function main() {
   log('=== T10 gate: step 3 — scratch build ===');
   const headSha = run('git', ['-C', TREE, 'rev-parse', 'HEAD']);
   if (headSha.status !== 0) {
-    log(`BROWSER: FAIL — build: git rev-parse HEAD failed in ${TREE}: ${headSha.stderr}`);
-    process.exit(2);
+    await fatal(`build: git rev-parse HEAD failed in ${TREE}: ${headSha.stderr}`);
   }
   RES.headSha = headSha.stdout.trim();
   log(`scratch source: ${TREE} @ ${RES.headSha}`);
@@ -476,13 +479,11 @@ async function main() {
   // The archive is BINARY — it must never go through a utf8 string conversion.
   const archive = run('git', ['-C', TREE, 'archive', 'HEAD'], { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024 });
   if (archive.status !== 0) {
-    log(`BROWSER: FAIL — build: git archive HEAD failed: ${String(archive.stderr)}`);
-    process.exit(2);
+    await fatal(`build: git archive HEAD failed: ${String(archive.stderr)}`);
   }
   const tar = spawnSync('tar', ['-x', '-C', scratchTree], { input: archive.stdout, maxBuffer: 256 * 1024 * 1024 });
   if (tar.status !== 0) {
-    log(`BROWSER: FAIL — build: tar extract failed: ${tar.stderr}`);
-    process.exit(2);
+    await fatal(`build: tar extract failed: ${tar.stderr}`);
   }
   log(`scratch tree extracted: ${scratchTree}`);
 
@@ -500,14 +501,13 @@ async function main() {
     maxBuffer: 64 * 1024 * 1024,
   });
   if (feBuild.status !== 0) {
-    log('BROWSER: FAIL — build: npm run build failed:');
+    // forensics BEFORE the single BROWSER: line (fatal prints exactly one)
     log((feBuild.stdout || '') + (feBuild.stderr || ''));
-    process.exit(2);
+    await fatal('build: npm run build failed');
   }
   const bundle = path.join(scratchTree, 'pkg', 'ui', 'static', 'index.html');
   if (!fs.existsSync(bundle)) {
-    log('BROWSER: FAIL — build: the scratch FE build produced no pkg/ui/static/index.html');
-    process.exit(2);
+    await fatal('build: the scratch FE build produced no pkg/ui/static/index.html');
   }
   const staticFiles = fs.readdirSync(path.join(scratchTree, 'pkg', 'ui', 'static', 'assets'));
   log(`FE bundle built in the scratch: pkg/ui/static/assets (${staticFiles.length} files)`);
@@ -518,8 +518,7 @@ async function main() {
     .join('\n');
   for (const needle of ['model-row-wire-badge', 'chain-picker-wire-badge', 'effective wire']) {
     if (!assetsBlob.includes(needle)) {
-      log(`BROWSER: FAIL — build: the fresh scratch bundle does not contain "${needle}" (P4 UI missing)`);
-      process.exit(2);
+      await fatal(`build: the fresh scratch bundle does not contain "${needle}" (P4 UI missing)`);
     }
   }
   log('fresh scratch bundle carries the P4 selectors (model-row-wire-badge / chain-picker-wire-badge / effective wire)');
@@ -549,9 +548,9 @@ async function main() {
       maxBuffer: 64 * 1024 * 1024,
     });
     if (goBuild.status !== 0) {
-      log('BROWSER: FAIL — build: go build failed:');
+      // forensics BEFORE the single BROWSER: line (fatal prints exactly one)
       log((goBuild.stdout || '') + (goBuild.stderr || ''));
-      process.exit(2);
+      await fatal('build: go build failed');
     }
   }
   log(`binary: ${binPath} (${fs.statSync(binPath).size} bytes)`);
@@ -590,9 +589,13 @@ async function main() {
     await sleep(300);
   }
   if (!ready) {
-    log('BROWSER: FAIL — boot: the instance did not answer /healthz within 30s');
-    log(fs.readFileSync(serverLog, 'utf8').split('\n').slice(-15).join('\n'));
-    process.exit(2);
+    // M8d: fatal() kills the server child (cmdline-verified) and frees the port
+    // BEFORE exiting — cleanup(false) inside fatal does both. The boot-log tail
+    // goes out first as PLAIN lines (never a second BROWSER: line).
+    try {
+      log(fs.readFileSync(serverLog, 'utf8').split('\n').slice(-15).join('\n'));
+    } catch { /* log not readable */ }
+    await fatal('boot: the instance did not answer /healthz within 30s');
   }
   const verRes = await fetch(`${BASE}/fe/api/version`).catch(() => null);
   const verText = verRes ? await verRes.text() : 'n/a';
@@ -821,13 +824,34 @@ async function main() {
     idx = modelResponses.length;
     await page.click('[data-testid="model-form-submit"]');
     const putRes = await waitModelResponse('PUT', idx);
-    await sleep(600);
     const status = putRes ? putRes.status : 0;
     const bodyText = putRes ? putRes.body : '';
+    const bodyErr = (() => { try { return String(JSON.parse(bodyText).error || ''); } catch { return bodyText; } })();
+    // M10 (tidier): the toast read no longer rides a fixed 600ms sleep — under
+    // load the toast can render later than 600ms (false FAIL) and a fixed sleep
+    // can never PROVE the toast appeared. Poll for an alert element whose text
+    // contains the expected 400 body (same deadline pattern as the other
+    // waitForFunction waits), THEN read the alerts. On deadline the read below
+    // returns the DOM's ACTUAL alert text (or "no alert") — the T10-5 assertion
+    // then FAILS on real evidence, never a false FAIL from a short sleep, never
+    // a false PASS.
+    if (status === 400 && bodyErr) {
+      await page
+        .waitForFunction(
+          (needle) =>
+            Array.from(document.querySelectorAll('[role="alert"]')).some((a) =>
+              (a.textContent || '').includes(needle),
+            ),
+          { timeout: 20000 },
+          bodyErr.slice(0, 40),
+        )
+        .catch(() => { /* deadline — the read below reports what the DOM actually shows */ });
+    }
     // The server's 400 body text must be VISIBLE in the UI (error toast, role=alert).
     const alertText = await page.evaluate(() => {
       const alerts = Array.from(document.querySelectorAll('[role="alert"]'));
-      return alerts.map((a) => (a.textContent || '').trim()).join(' || ');
+      const joined = alerts.map((a) => (a.textContent || '').trim()).join(' || ');
+      return joined || 'no alert';
     });
     if (!p3Present) {
       // P3 is not in HEAD: the server ACCEPTS the save. Report honestly and restore.
@@ -856,7 +880,6 @@ async function main() {
         `ResponsesWireSupported absent from pkg/ui/server.go @ ${RES.headSha} (git grep rc=${p3Grep.status}); save returned ${status}; row restored to opencode-go+responses=${restored}`,
       );
     } else if (status === 400) {
-      const bodyErr = (() => { try { return String(JSON.parse(bodyText).error || ''); } catch { return bodyText; } })();
       const visible = bodyErr.length > 0 && alertText.includes(bodyErr.slice(0, 40));
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
       await gotoModelsTab(page);
@@ -1045,8 +1068,33 @@ async function main() {
   await finish(null, null);
 }
 
+// ──────────────────────────────────────────────── failure funnel (M8) ────
+// EVERY infra failure (CLI parse, preflight, ports, scratch build, boot)
+// exits through fatal() — no path can orphan a process, a port or the
+// scratch dir. Every step is null-guarded, so it is safe from the EARLIEST
+// failure, before scratchDir / browser / chromeProfileDir / serverChild exist.
+// fatal() paths KEEP the scratch (result.json written best-effort for
+// forensics). The single BROWSER: line is printed AFTER cleanup resolves, so
+// it is the LAST line of output — never a second line from a caller.
+async function fatal(msg, code = 2) {
+  RES.fatal = msg;
+  try {
+    if (scratchDir) {
+      RES.verdict = 'FAIL';
+      RES.exitCode = code;
+      RES.assertions = RESULTS.map((r) => ({ id: r.id, verdict: r.verdict, detail: r.detail, at: r.at }));
+      fs.writeFileSync(path.join(scratchDir, 'result.json'), JSON.stringify(RES, null, 2) + '\n');
+    }
+  } catch { /* forensics are best effort */ }
+  try { await cleanup(false); } catch { /* hygiene is best effort */ }
+  log(`BROWSER: FAIL — ${msg}`); // exactly ONE BROWSER: line, and the last line
+  process.exit(code);
+}
+
 // ────────────────────────────────────────────────────── final verdict ────
 async function finish(forced, forcedExit) {
+  if (finishCalled) return; // M9: a second call must not double-exit or double-clean
+  finishCalled = true;
   const fails = RESULTS.filter((r) => r.verdict === 'FAIL');
   const blocked = RESULTS.filter((r) => r.verdict === 'BLOCKED-P3');
   let verdict;
@@ -1082,11 +1130,18 @@ async function finish(forced, forcedExit) {
   if (verdict === 'PASS') {
     log('BROWSER: PASS');
   } else {
-    log(`BROWSER: FAIL — ${bad.join(',')}`);
+    // M9: exactly ONE BROWSER: line. Assertion failures name the failing ids;
+    // a driver error (funnelled here from main().catch with no assertions)
+    // carries RES.fatal instead — today that path printed TWO BROWSER lines.
+    const why = bad.length ? bad.join(',') : clip(RES.fatal || 'no failing assertion recorded', 200);
+    log(`BROWSER: FAIL — ${why}`);
   }
   log(`scratch: ${scratchDir}${verdict === 'PASS' && !KEEP ? ' (wiped on PASS)' : ' (kept)'}`);
 
   await cleanup(verdict === 'PASS');
+  // M9: disarm the watchdog ONLY after cleanup resolved — a wedged cleanup is
+  // still caught by hardKill. Immediately before process.exit (no .finally).
+  clearTimeout(hardKill);
   process.exit(code);
 }
 
@@ -1135,9 +1190,23 @@ async function cleanup(passed) {
   }
 }
 
-// hard self-timeout
+// hard self-timeout (300 s). The event loop may be wedged — this callback must
+// stay SYNCHRONOUS (no await): SIGKILL our server + chromium, best-effort-close
+// the browser, print the server.log tail, wipe the scratch, then ONE final line.
 const hardKill = setTimeout(() => {
-  log('BROWSER: FAIL — self-timeout (300s)');
+  // 1) forensics FIRST (before the wipe) — dummy creds only, never a secret value
+  if (scratchDir) {
+    try {
+      const tail = fs.readFileSync(path.join(scratchDir, 'server.log'), 'utf8').split('\n').slice(-20).join('\n');
+      log('--- server.log tail (last 20 lines) ---');
+      log(tail);
+    } catch { /* no log yet */ }
+  }
+  // 2) best-effort browser close (fire-and-forget: cannot await in a wedged loop)
+  if (browser) {
+    try { browser.close().catch(() => {}); } catch { /* already gone */ }
+  }
+  // 3) synchronous SIGKILL of OUR server + chromium (cmdline-verified)
   try {
     if (serverChild && serverChild.pid) {
       const cmd = (() => { try { return fs.readFileSync(`/proc/${serverChild.pid}/cmdline`, 'utf8').replace(/\0/g, ' '); } catch { return ''; } })();
@@ -1145,15 +1214,23 @@ const hardKill = setTimeout(() => {
     }
     if (chromeProfileDir) killByCmdline(chromeProfileDir, 'SIGKILL');
   } catch { /* best effort */ }
+  // 4) the port must be checked too — synchronous /dev/tcp probe (no await)
+  try {
+    const chk = spawnSync('bash', ['-c', `(exec 3<>/dev/tcp/127.0.0.1/${PORT}) 2>/dev/null && echo BUSY || echo FREE`], { encoding: 'utf8', timeout: 5000 });
+    log(`cleanup: port ${PORT} ${(chk.stdout || '').trim() || 'UNKNOWN'} (watchdog, sync probe)`);
+  } catch { /* best effort */ }
+  // 5) SAME scratch wipe cleanup uses on PASS — the watchdog keeps no forensics
+  if (!KEEP && scratchDir) {
+    try { fs.rmSync(scratchDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+  log('BROWSER: FAIL — self-timeout (300s)'); // the FINAL line
   process.exit(124);
 }, SELF_TIMEOUT_MS);
 
-main()
-  .catch((e) => {
-    RES.fatal = clip(String(e && e.stack ? e.stack : e), 1200);
-    log(`BROWSER: FAIL — driver error: ${RES.fatal}`);
-    finish('FAIL', 1);
-  })
-  .finally(() => {
-    clearTimeout(hardKill);
-  });
+// M9: driver errors funnel through finish (ONE BROWSER: line) and the catch
+// RETURNS finish's promise — the chain must not resolve before cleanup completes.
+// No .finally: the watchdog is cleared inside finish, only after cleanup resolved.
+main().catch((e) => {
+  RES.fatal = clip(String(e && e.stack ? e.stack : e), 1200);
+  return finish('FAIL', 1);
+});
