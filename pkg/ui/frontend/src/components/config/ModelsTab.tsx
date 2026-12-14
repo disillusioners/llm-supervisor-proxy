@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import type { Model, InternalProvider, CredentialRef, ApiType } from '../../types';
 import { escapeHtml } from '../../utils/helpers';
+import { normalizeApiType } from '../../utils/apiType';
 import { ModelForm } from './ModelForm';
 
 interface ModelsTabProps {
@@ -409,6 +410,23 @@ export function ModelsTab({
                       </p>
                       {/* Internal model and secondary upstream model badges */}
                       <div class="mt-1 flex items-center gap-1.5 flex-wrap">
+                        {/* Dual-wire (P4, wi-2ff031d4): per-row wire badge —
+                            the row's OWN normalized wire. api_type applies to
+                            this row on EVERY leg (primary upstream + secondary
+                            model share it); a fallback hop uses the LANDED
+                            row's wire, which is exactly what this badge shows.
+                            Chat tab only: the kind filter above excludes
+                            image-gen / decision / group rows — the only kinds
+                            whose kind guard (ValidateAPIType) makes api_type
+                            meaningless. */}
+                        <span
+                          class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium font-mono bg-gray-900/60 text-gray-300 border border-gray-600"
+                          data-testid="model-row-wire-badge"
+                          title="upstream wire of this row — applies on every leg"
+                          aria-label="upstream wire of this row — applies on every leg"
+                        >
+                          {normalizeApiType(model.api_type)}
+                        </span>
                         {model.internal_model && (
                           <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium 
                                        bg-blue-900/50 text-blue-300 border border-blue-700">

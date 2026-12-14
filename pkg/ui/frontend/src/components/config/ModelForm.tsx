@@ -3,10 +3,25 @@ import { getCredentials, getCredentialGroups, useProviders, useModels } from '..
 import { guardedFetch } from '../../utils/apiFetch';
 import type { Model, Credential, CredentialRef, CredentialGroup, ApiType } from '../../types';
 import { ApiTypeRadioGroup } from './ApiTypeRadioGroup';
+import { effectiveWirePerLeg, formatEffectiveWire } from '../../utils/apiType';
 import { MultiCredentialEditor } from './MultiCredentialEditor';
 import { FallbackChainEditor } from './FallbackChainEditor';
 
 const MAX_CREDENTIALS = 16;
+
+// Dual-wire (P4, wi-2ff031d4): providers KNOWN not to speak the chat-lane
+// /v1/responses wire — the FE mirror of apiTypeResponsesIncompatibleProviders
+// (pkg/ui/server.go:2414-2420) minus `minimax`, which is handled separately
+// below (on a resolved minimax-family credential the server hard-refuses the
+// save — leader decision, plan-overview.md:104). The other four get a
+// NON-BLOCKING inline advisory (the server's own WARN is log-only; no API
+// response-shape change is allowed).
+const API_TYPE_RESPONSES_ADVISORY_PROVIDERS: ReadonlySet<string> = new Set([
+  '9router',
+  'anthropic',
+  'gemini',
+  'typesafe',
+]);
 
 // credential-groups commission (O-10): a credential GROUP reference is
 // only valid on a CHAT-kind model — the backend rule is
@@ -520,6 +535,42 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
   // Get provider display name from primary credential/group
   const selectedProvider = selectedGroup?.provider ?? selectedCredential?.provider;
 
+  // Dual-wire upstream support (P4, wi-2ff031d4) — FE-computed save-time
+  // advisory for api_type=responses, mirroring the server's own advisory
+  // resolution (warnAPITypeIncompatibleProvider, pkg/ui/server.go:2424-2442):
+  // the provider of the PRIMARY credential ref — the first FLATTENED ref, so
+  // a credential-GROUP primary resolves to the group (pools are
+  // provider-homogeneous, server.go:928-942 — the group's provider IS the
+  // member provider). Compared LOWERCASED (precedent server.go:2437).
+  // Unresolvable provider identity (no ref yet / dangling id) ⇒ no advisory —
+  // advisory only, never a refusal, and the save button stays enabled.
+  //
+  // P3 STATUS: the server-side WARN is log-only and the plan forbids an API
+  // response-shape change, so the four advisory providers are computed HERE
+  // (no `warnings` field exists on the POST/PUT response — verified
+  // read-only at worktree base 83cfc22). The advisory text states the row
+  // WILL be refused at request-time provider construction (plan-overview.md:104),
+  // not "may fail".
+  const primaryRef = formData.credentials[0];
+  const primaryProviderRaw = primaryRef
+    ? primaryRef.group_id
+      ? groups.find((g) => g.id === primaryRef.group_id)?.provider
+      : credentials.find((c) => c.id === primaryRef.credential_id)?.provider
+    : undefined;
+  const primaryProvider = primaryProviderRaw?.toLowerCase();
+  const advisoryProvider =
+    formData.api_type === 'responses' && primaryProvider ? primaryProvider : null;
+  const showApiTypeAdvisory =
+    advisoryProvider !== null &&
+    (API_TYPE_RESPONSES_ADVISORY_PROVIDERS.has(advisoryProvider) || advisoryProvider === 'minimax');
+
+  // Live per-leg readout: main = normalizeApiType(api_type) ALWAYS; the
+  // secondary leg inherits the row's api_type when a secondary is set.
+  const effectiveLegs = effectiveWirePerLeg({
+    api_type: formData.api_type,
+    secondary_upstream_model: formData.secondary_upstream_model,
+  });
+
   // Compute live status (depends on currentTimeTick to update every minute)
   const peakHourActive = formData.peak_hour_start && formData.peak_hour_end && formData.peak_hour_model
     ? isPeakHourActive(formData.peak_hour_start, formData.peak_hour_end, formData.peak_hour_timezone)
@@ -685,23 +736,60 @@ export function ModelForm({ mode, initialData, onSave, onCancel, onStatus, onNav
             <p class="text-xs text-gray-400 mt-1">Actual model name at the provider (e.g., "gpt-4o" for OpenAI)</p>
           </div>
 
-          {/* Upstream API Protocol — a MODEL-LEVEL property, independent of the
-              optional secondary upstream below: the wire protocol this model's
-              upstream speaks. With a secondary upstream set it applies to the
-              SECONDARY leg; with none, to this model's own (primary) leg.
+          {/* Upstream API Protocol — a MODEL-LEVEL property: the wire protocol
+              this model's upstream speaks on EVERY leg — the primary upstream
+              and the secondary model share it (the secondary leg inherits the
+              row's api_type; the executor drives both legs from this one flag).
               Deliberately placed next to the model's own upstream name, NOT
-              under the secondary-upstream field. */}
+              under the secondary-upstream field. A fallback hop uses the
+              LANDED row's own api_type — not a property of this row (see the
+              per-row wire badge in the models list / chain picker). */}
           <ApiTypeRadioGroup
             name="api_type"
             value={formData.api_type}
             legend="Upstream API Protocol"
             options={[
               { value: 'chat_completions', label: 'v1/chat/completions', helper: 'v1/chat/completions sends requests on the chat-completions wire. **Default**.' },
-              { value: 'responses', label: 'v1/responses', helper: 'v1/responses sends requests on the Responses wire — for the secondary upstream when one is set, otherwise for this model\'s own upstream.' },
+              { value: 'responses', label: 'v1/responses', helper: 'v1/responses sends requests on the Responses wire — applies to this row on every leg — the primary upstream and the secondary model share it.' },
             ]}
             onChange={(v) => handleInputChange('api_type', v)}
             testIdPrefix="model-form-api-type"
           />
+
+          {/* Effective wire PER LEG (dual-wire P4): live readout under the
+              selector. main = normalizeApiType(api_type) ALWAYS — secondary
+              present or not; the secondary leg inherits the same wire. There
+              is no `fallback` leg here on purpose: a fallback hop lands on
+              ANOTHER row and uses THAT row's wire (per-row badge in the
+              models list / chain picker), so rendering a fallback leg on THIS
+              row would be a lie. */}
+          <p
+            class="text-xs text-gray-400 mt-1 font-mono"
+            data-testid="model-form-api-type-effective-wire"
+          >
+            effective wire: {formatEffectiveWire(effectiveLegs)}
+          </p>
+
+          {/* Save-time advisory (FE-computed, NON-BLOCKING — the save button
+              stays enabled). Shown for api_type=responses + a primary
+              credential whose provider is not known to support the
+              /v1/responses wire. The text states the row WILL be refused at
+              request-time provider construction (plan-overview.md:104) —
+              not "may fail". For minimax the server additionally refuses
+              the save itself (hard 400 on a resolved minimax-family
+              credential + responses). Unresolvable provider identity ⇒ no
+              advisory (advisory only, mirror server.go:2434-2435). */}
+          {advisoryProvider && showApiTypeAdvisory && (
+            <p
+              class="text-xs text-amber-300 bg-amber-900/30 border border-amber-700/50 rounded-md p-2"
+              data-testid="model-form-api-type-advisory"
+              role="status"
+            >
+              {advisoryProvider === 'minimax'
+                ? `WARN: provider "${getProviderName(advisoryProvider)}" does not support the /v1/responses wire — the row WILL be refused at request-time provider construction. The server will refuse this save with 400 (minimax-family credential + api_type=responses).`
+                : `WARN: provider "${getProviderName(advisoryProvider)}" is not known to support the /v1/responses wire — the row WILL be refused at request-time provider construction. Accepted as configured (advisory, non-blocking).`}
+            </p>
+          )}
 
           {/* Secondary Upstream Model - for retry */}
           <div>
