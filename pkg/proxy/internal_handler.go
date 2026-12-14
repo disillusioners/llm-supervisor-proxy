@@ -35,6 +35,19 @@ type InternalHandler struct {
 	requestID     string                         // Optional: request ID for buffer naming
 	repairer      *toolrepair.Repairer           // Optional: for repairing tool call JSON
 	eventCallback toolrepair.RepairEventCallback // Optional: callback for repair events
+
+	// attemptLeg labels the attempt THIS handler serves, for the
+	// [API-TYPE] marker (D6, dual-wire-upstream). The /v1/messages
+	// route derives it from the candidate loop var (modelIndex at
+	// handler_anthropic.go:672): 0 ⇒ "main", >0 ⇒ "fallback". This
+	// route has no secondary-name swap and no cred-failover LEG label,
+	// so "secondary" never occurs here.
+	//
+	// Installed via WithAttemptLeg at the construction site. It is a
+	// LABEL only — it never steers behaviour, and the cred-failover
+	// retry (which re-runs the same construction path) re-emits the
+	// marker with the SAME leg (≤2 markers per request).
+	attemptLeg string
 	// thinkingSink is an OPTIONAL, capture-only side channel for case
 	// "thinking" reasoning text. INVARIANT (Phase 3 / task 3.9 dual-
 	// mode wording): thinking bytes must NEVER be written to the
@@ -102,6 +115,22 @@ func (h *InternalHandler) SetCredentialFailover(engine *credentiallb.Engine, bus
 // The resolver is used to resolve credentials from the model's credential_id
 func NewInternalHandler(config *models.ModelConfig, resolver models.ModelsConfigInterface) *InternalHandler {
 	return &InternalHandler{config: config, resolver: resolver}
+}
+
+// WithAttemptLeg labels the attempt this handler serves, for the
+// [API-TYPE] marker (D6, dual-wire-upstream).
+//
+// The /v1/messages route calls it at the construction site with the leg
+// derived from the candidate loop var (modelIndex): "main" for the
+// requested row, "fallback" for a chain hop. It is a LABEL only — it
+// never steers behaviour — and it returns the receiver so it can be
+// chained with the other construction-time setters.
+//
+// Empty means "unlabelled": the marker then reports the "main" default
+// (a handler built without this setter is always the first candidate).
+func (h *InternalHandler) WithAttemptLeg(leg string) *InternalHandler {
+	h.attemptLeg = leg
+	return h
 }
 
 // SetDebugContext sets the buffer store and request ID for debug file saving
@@ -374,11 +403,85 @@ func (h *InternalHandler) executeWithResolved(ctx context.Context, requestBody m
 	baseURL := resolved.BaseURL
 	internalModel := resolved.InternalModel
 
-	// Create provider
-	providerClient, err := providers.NewProvider(provider, apiKey, baseURL)
+	// Create provider.
+	//
+	// D4 (dual-wire-upstream): the upstream wire protocol is the
+	// DECLARED wire of the row THIS attempt serves — h.config IS that
+	// row's *models.ModelConfig, and the /v1/messages route builds a
+	// fresh handler per candidate, so the wire is per-hop by
+	// construction. A "responses" row therefore speaks the Responses
+	// wire to its upstream on this route too, instead of silently
+	// speaking chat-completions.
+	//
+	// Both the streaming and the non-streaming path below use THIS
+	// providerClient, so the swap cannot split the two paths.
+	providerClient, err := providers.NewProviderWithAPIType(provider, apiKey, baseURL, models.NormalizeAPIType(h.config.APIType))
 	if err != nil {
+		// Refusal semantics (D4): the factory cannot carry the declared
+		// wire for this provider (minimax / a base that is not an
+		// *OpenAIProvider) ⇒ fail the request with the FACTORY's own
+		// error — the %w wrap preserves its wording verbatim. NO silent
+		// chat-wire fallback and NO upstream call: a binding that cannot
+		// speak its declared wire must not silently speak another one.
 		return fmt.Errorf("failed to create provider: %w", err)
 	}
+
+	// D6 marker — exactly ONE [API-TYPE] line per attempt that reaches
+	// provider construction, emitted AFTER the err-check above (a
+	// construction failure returns first ⇒ zero markers, which is the
+	// correct signal: the error path IS the signal). The format string
+	// is byte-identical to the chat path's (pkg/proxy/race_executor.go),
+	// so log triage stays uniform across the two routes.
+	//
+	// Field derivation on THIS route:
+	//   client_model   = h.config.ID — the row being attempted. This is
+	//                    the chat path's analogue (req.modelID): on a
+	//                    fallback hop that is the HOP's row, not the
+	//                    client's original model.
+	//   internal_model = resolved.InternalModel — the upstream model
+	//                    name the provider actually calls.
+	//   leg            = h.attemptLeg — "main" (candidate index 0) or
+	//                    "fallback" (index > 0), derived from the
+	//                    candidate loop var at handler_anthropic.go:672.
+	//                    This route has no secondary-name swap and no
+	//                    cred-failover LEG label, so "secondary" never
+	//                    occurs here; the cred-failover retry re-runs
+	//                    this same path and re-emits the marker with
+	//                    the SAME leg (≤2 markers per request).
+	//   wire           = models.NormalizeAPIType(h.config.APIType) —
+	//                    "" resolves to chat_completions.
+	//   provider       = resolved.Provider.
+	//   norm           = the normalisation THIS route actually applies.
+	//                    On the responses wire the ResponsesProvider
+	//                    stringifies tool output itself ⇒
+	//                    wire_stringify. On the chat wire this route
+	//                    UNCONDITIONALLY stringifies message/tool
+	//                    content in convertRequest (the content switch:
+	//                    a string passes through, an array of parts is
+	//                    flattened to text, anything else becomes "")
+	//                    ⇒ chat_stringify. Policy N2: /v1/messages
+	//                    ALWAYS stringifies; the chat route's D5 site
+	//                    normalises CONDITIONALLY — two different
+	//                    mechanisms, the same safety.
+	//   source         = row_flag when the row's raw flag is set,
+	//                    default otherwise. NO re-lookup: the row is
+	//                    already in hand as h.config, so this route pays
+	//                    no model lookup at the marker site either.
+	attemptWire := models.NormalizeAPIType(h.config.APIType)
+	attemptNorm := "chat_stringify"
+	if attemptWire == models.APITypeResponses {
+		attemptNorm = "wire_stringify"
+	}
+	attemptSource := "default"
+	if h.config.APIType != "" {
+		attemptSource = "row_flag"
+	}
+	attemptLeg := h.attemptLeg
+	if attemptLeg == "" {
+		attemptLeg = "main"
+	}
+	log.Printf("[API-TYPE] client_model=%s internal_model=%s leg=%s wire=%s provider=%s norm=%s source=%s",
+		h.config.ID, internalModel, attemptLeg, attemptWire, provider, attemptNorm, attemptSource)
 
 	// opencode-go attribution (opencode-go commission): attach the
 	// provider-native x-opencode-session + User-Agent headers. Kind-
