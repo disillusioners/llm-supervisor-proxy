@@ -1297,9 +1297,18 @@ func (h *InternalHandler) convertRequest(body map[string]interface{}) (*provider
 				if name, ok := msgMap["name"].(string); ok {
 					msg.Name = name
 				}
-				// Handle tool_call_id for tool role messages
-				if toolCallID, ok := msgMap["tool_call_id"].(string); ok {
-					msg.ToolCallID = toolCallID
+				// Handle tool_call_id for tool role messages.
+				//
+				// The pointer keeps "absent" and "present but empty" apart
+				// on the wire: an id the client sent as "" stays an
+				// EXPLICIT empty string instead of being silently dropped
+				// by omitempty (the empty-id seam of the phantom-tool_call
+				// family). An absent key stays absent — byte-identical to
+				// the pre-fix wire for every well-formed request.
+				if raw, present := msgMap["tool_call_id"]; present {
+					if toolCallID, ok := raw.(string); ok {
+						msg.ToolCallID = providers.ToolCallIDPtr(toolCallID)
+					}
 				}
 				// Handle tool_calls in messages
 				if toolCalls, ok := msgMap["tool_calls"].([]interface{}); ok {

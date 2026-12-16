@@ -1,0 +1,298 @@
+package proxy
+
+// toolcall-buffer-integrity — the request-side tests.
+//
+// The proxy must not forward a conversation whose tool-call ids cannot
+// paired: the upstream answers `tool call result does not follow tool
+// call (2013)` / `duplicate tool_call id:  (2013)` and the client's turn
+// dies. The proxy knows the conversation is broken BEFORE any upstream is
+// contacted, so it rejects it locally with a 400 (the existing
+// invalid_request_error envelope).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/disillusioners/llm-supervisor-proxy/pkg/models"
+)
+
+// ── the validator ────────────────────────────────────────────────────────
+
+func TestValidateToolCallIDs(t *testing.T) {
+	cases := []struct {
+		name     string
+		messages []interface{}
+		wantErr  bool
+	}{
+		{
+			name: "well-formed conversation",
+			messages: []interface{}{
+				map[string]interface{}{"role": "user", "content": "hi"},
+				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+					map[string]interface{}{"id": "call_1", "type": "function"},
+				}},
+				map[string]interface{}{"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "tool result with an EMPTY tool_call_id",
+			messages: []interface{}{
+				map[string]interface{}{"role": "tool", "tool_call_id": "", "content": "ok"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "tool result with NO tool_call_id",
+			messages: []interface{}{
+				map[string]interface{}{"role": "tool", "content": "ok"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "tool result with a non-string tool_call_id",
+			messages: []interface{}{
+				map[string]interface{}{"role": "tool", "tool_call_id": 42, "content": "ok"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "declared tool call with an EMPTY id (the phantom fingerprint)",
+			messages: []interface{}{
+				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+					map[string]interface{}{"id": "", "type": "function"},
+					map[string]interface{}{"id": "call_1", "type": "function"},
+				}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "declared tool call with NO id key is left alone",
+			messages: []interface{}{
+				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+					map[string]interface{}{"type": "function"},
+				}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "a non-tool message with an empty tool_call_id is left alone",
+			messages: []interface{}{
+				map[string]interface{}{"role": "user", "content": "hi", "tool_call_id": ""},
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateToolCallIDs(tc.messages)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected a validation error, got nil")
+				}
+				if !errors.Is(err, ErrInvalidToolCallID) {
+					t.Errorf("expected the ErrInvalidToolCallID sentinel, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected no validation error, got %v", err)
+			}
+		})
+	}
+}
+
+// ── the converter (the detection point) ──────────────────────────────────
+
+func TestConvertToProviderRequest_RejectsUnpairableToolCallID(t *testing.T) {
+	cases := []struct {
+		name string
+		body map[string]interface{}
+	}{
+		{
+			name: "tool result with an empty tool_call_id",
+			body: map[string]interface{}{
+				"model": "glm-5",
+				"messages": []interface{}{
+					map[string]interface{}{"role": "user", "content": "hi"},
+					map[string]interface{}{"role": "tool", "tool_call_id": "", "content": "ok"},
+				},
+			},
+		},
+		{
+			name: "declared tool call with an empty id",
+			body: map[string]interface{}{
+				"model": "glm-5",
+				"messages": []interface{}{
+					map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+						map[string]interface{}{"id": "", "type": "function"},
+					}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := convertToProviderRequest(tc.body, "glm-5")
+			if err == nil {
+				t.Fatalf("expected the converter to reject the request, got a request: %+v", req)
+			}
+			if !errors.Is(err, ErrInvalidToolCallID) {
+				t.Errorf("expected the ErrInvalidToolCallID sentinel, got %v", err)
+			}
+			if req != nil {
+				t.Errorf("expected a nil request on rejection, got %+v", req)
+			}
+		})
+	}
+}
+
+// TestConvertToProviderRequest_EmptyToolCallIDIsExplicitNotDropped pins
+// the wire shape: an id the client sent as "" must reach the outbound
+// body EXPLICITLY (never silently dropped), while an absent key stays
+// absent.
+//
+// The RACE lane's converter REJECTS the empty id (hard validation), so
+// the hydration guarantee is proven on the sibling converter (the
+// internal lane), which hydrates the same providers.ChatMessage field.
+func TestConvertToProviderRequest_EmptyToolCallIDIsExplicitNotDropped(t *testing.T) {
+	body := map[string]interface{}{
+		"model": "glm-5",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "tool", "tool_call_id": "", "content": "ok"},
+		},
+	}
+	// The converter REJECTS the empty id (hard validation) — the
+	// explicit-wire guarantee is proven on the hydration layer below,
+	// which is what the validator sits in front of.
+	if _, err := convertToProviderRequest(body, "glm-5"); err == nil {
+		t.Fatal("expected the converter to reject the empty tool_call_id")
+	}
+
+	// The hydration keeps the empty id EXPLICIT (present, not dropped)
+	// and keeps an absent key absent.
+	h := &InternalHandler{}
+	hydrated, err := h.convertRequest(body)
+	if err != nil {
+		t.Fatalf("convertRequest: %v", err)
+	}
+	if len(hydrated.Messages) != 1 {
+		t.Fatalf("expected 1 hydrated message, got %d", len(hydrated.Messages))
+	}
+	if hydrated.Messages[0].ToolCallID == nil {
+		t.Fatal("an explicitly empty tool_call_id must stay present, not be dropped")
+	}
+	if *hydrated.Messages[0].ToolCallID != "" {
+		t.Errorf("expected an explicitly empty tool_call_id, got %q", *hydrated.Messages[0].ToolCallID)
+	}
+
+	absentBody := map[string]interface{}{
+		"model": "glm-5",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "tool", "content": "ok"},
+		},
+	}
+	absent, err := h.convertRequest(absentBody)
+	if err != nil {
+		t.Fatalf("convertRequest: %v", err)
+	}
+	if absent.Messages[0].ToolCallID != nil {
+		t.Errorf("an absent tool_call_id must stay absent, got %q", *absent.Messages[0].ToolCallID)
+	}
+}
+
+// ── the end-to-end 400 ───────────────────────────────────────────────────
+
+// TestRaceCoordinator_UnpairableToolCallID_Returns400 proves the whole
+// request-side chain: the race coordinator runs the attempt, the request
+// is rejected locally with a 400 + invalid_request_error (the proxy's
+// existing client-attributable envelope), and NO upstream is contacted
+// (no tokens burned on a request that cannot succeed).
+func TestRaceCoordinator_UnpairableToolCallID_Returns400(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := newTestConfigSnapshot("glm-agentic")
+	cfg.ModelsConfig = &mockModelsConfig{
+		models: []models.ModelConfig{{
+			ID:            "glm-agentic",
+			Name:          "glm-agentic",
+			Enabled:       true,
+			Internal:      true,
+			Credentials:   models.TestRefs("openai-cred"),
+			InternalModel: "glm-5",
+		}},
+		credentials: []models.CredentialConfig{{
+			ID:       "openai-cred",
+			Provider: "openai",
+			APIKey:   "test-key",
+			BaseURL:  srv.URL,
+		}},
+	}
+	cfg.StreamDeadline = 5 * time.Second
+	cfg.MaxGenerationTime = 10 * time.Second
+	cfg.RaceParallelOnIdle = true
+
+	// The incident shape: the assistant declared a tool call and the
+	// tool result carries an EMPTY tool_call_id (the id the proxy used
+	// to drop silently).
+	body := []byte(`{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	coord, err := newRaceCoordinatorWithEvents(
+		ctx, cfg, newTestRequest(), body,
+		[]string{"glm-agentic"},
+		nil, // bus
+		"req-test-toolcall-id-400",
+		false, // interleaved
+		nil,   // engine
+		"conv-key-toolcall-id-400",
+		true, // liveFirstByteGate
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
+	}
+	coord.Start()
+
+	if winner := coord.WaitForWinner(); winner != nil {
+		t.Fatalf("expected NO winner (the request must be rejected locally), got model=%s", winner.modelID)
+	}
+	// Wait for the all-failed resolution so GetFinalErrorInfo sees the
+	// finished attempt.
+	select {
+	case <-coord.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the race coordinator to finish")
+	}
+
+	errInfo := coord.GetFinalErrorInfo()
+	if errInfo.HTTPStatus != http.StatusBadRequest {
+		t.Errorf("HTTP status = %d, want %d (the unpairable tool id is client-attributable)", errInfo.HTTPStatus, http.StatusBadRequest)
+	}
+	if errInfo.ErrorType != models.ErrorTypeInvalidRequest {
+		t.Errorf("error type = %q, want %q", errInfo.ErrorType, models.ErrorTypeInvalidRequest)
+	}
+	if !strings.Contains(errInfo.Message, "tool_call_id") {
+		t.Errorf("the error message must name the offending field, got: %s", errInfo.Message)
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Errorf("upstream hit count = %d, want 0 (a locally-rejected request must not reach an upstream)", got)
+	}
+}

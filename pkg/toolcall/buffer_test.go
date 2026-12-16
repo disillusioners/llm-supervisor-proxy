@@ -40,11 +40,21 @@ func extractToolCallArgs(obj map[string]interface{}, toolCallIndex int) string {
 }
 
 // TestToolCallBuffer_EmitWhenComplete tests that fragments are accumulated and emitted when complete
+//
+// FIXTURE NOTE (toolcall-buffer-integrity): the fragments below carry an
+// `id` because EVERY OpenAI-compatible upstream sends the call id in the
+// first delta of a tool call (see the captured MiniMax chunks in
+// buffer_minimax_test.go). The previous fixture streamed an id-less
+// tool call, which the buffer now DROPS by design (an id-less call
+// cannot be paired with a tool result — the phantom-tool_call class
+// behind MiniMax's `tool call result does not follow tool call (2013)`).
+// The test's intent — fragments accumulate and emit once the arguments
+// form a complete JSON object — is unchanged.
 func TestToolCallBuffer_EmitWhenComplete(t *testing.T) {
 	buffer := NewToolCallBuffer(1024*1024, "gpt-4", "test-123")
 
 	// Fragment 1 - incomplete, should not emit
-	chunk1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}`
+	chunk1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]}}]}`
 	chunks := buffer.ProcessChunk([]byte(chunk1))
 	if len(chunks) != 0 {
 		t.Errorf("Should not emit incomplete tool call, got %d chunks", len(chunks))
@@ -440,24 +450,29 @@ func TestToolCallBuffer_DefaultMaxSize(t *testing.T) {
 
 // TestToolCallBuffer_BufferOverflow tests buffer overflow behavior
 // When the buffer exceeds maxSize, it should emit what it has and reset
+//
+// FIXTURE NOTE (toolcall-buffer-integrity): the fragments carry an `id`
+// (every OpenAI-compatible upstream sends the call id in the first
+// delta). The overflow RESET rebuilds the slot from scratch, so the
+// remainder that follows the reset carries NO id any more — an id-less
+// slot is unpairable and is therefore DROPPED by the empty-id guard
+// instead of being flushed as a phantom with "id":"".
 func TestToolCallBuffer_BufferOverflow(t *testing.T) {
 	// Create buffer with very small limit (15 bytes)
 	buffer := NewToolCallBuffer(15, "gpt-4", "test-123")
 
 	// Add first fragment - incomplete JSON that fits within limit
-	// {"city":" is 10 bytes
 	chunks := buffer.ProcessChunk([]byte(
-		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\""}}]}}]}`,
 	))
 	// Should not emit (incomplete JSON)
 	if len(chunks) != 0 {
 		t.Errorf("Should not emit incomplete, got %d chunks", len(chunks))
 	}
 
-	// Add second fragment - triggers overflow (10 + 12 = 22 bytes > 15 limit)
-	// Paris"} is 8 bytes but total would exceed limit
+	// Add second fragment - triggers overflow (17 bytes total > 15 limit)
 	chunks = buffer.ProcessChunk([]byte(
-		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"Paris\"}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]}}]}`,
 	))
 	// Should emit on overflow (the first fragment that was accumulated)
 	if len(chunks) != 1 {
@@ -476,21 +491,13 @@ func TestToolCallBuffer_BufferOverflow(t *testing.T) {
 		t.Errorf("Expected first fragment args '{\"city\":\"', got: %s", args)
 	}
 
-	// The second fragment should have been written to a fresh builder
-	// Flush to see what remains
+	// The second fragment went to a fresh builder (the overflow reset
+	// drops the id with it), so the remainder is an id-less slot and is
+	// NOT flushed — emitting it would put an unpairable tool call on the
+	// wire (the phantom-tool_call class behind MiniMax 2013).
 	chunks = buffer.Flush()
-	if len(chunks) != 1 {
-		t.Errorf("Flush should emit remaining buffer, got %d chunks", len(chunks))
-	}
-	// The remaining buffer should have "Paris"}"
-	data = strings.TrimPrefix(string(chunks[0]), "data: ")
-	data = strings.TrimSuffix(data, "\n")
-	if err := json.Unmarshal([]byte(data), &obj); err != nil {
-		t.Fatalf("Invalid JSON: %v", err)
-	}
-	args = extractToolCallArgs(obj, 0)
-	if args != `Paris"}` {
-		t.Errorf("Expected remaining args 'Paris\"}', got: %s", args)
+	if len(chunks) != 0 {
+		t.Errorf("Flush should not emit the id-less remainder, got %d chunks", len(chunks))
 	}
 }
 
@@ -621,8 +628,9 @@ func TestToolCallBufferWithRepair_Disabled(t *testing.T) {
 	}
 	buffer := NewToolCallBufferWithRepair(1024*1024, "gpt-4", "test", config)
 
-	// Send malformed JSON
-	frag1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{key: "}}]}}]}`
+	// Send malformed JSON (the slot carries an id — see the
+	// toolcall-buffer-integrity fixture note)
+	frag1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"test","arguments":"{key: "}}]}}]}`
 	buffer.ProcessChunk([]byte(frag1))
 
 	frag2 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"value}"}}]}}]}`
@@ -664,8 +672,9 @@ func TestToolCallBufferWithRepair_NilConfig(t *testing.T) {
 		t.Error("Should not have repairer with nil config")
 	}
 
-	// Send valid JSON
-	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}`
+	// Send valid JSON (the slot carries an id — see the
+	// toolcall-buffer-integrity fixture note)
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"test","arguments":"{}"}}]}}]}`
 	chunks := buffer.ProcessChunk([]byte(input))
 
 	if len(chunks) != 1 {
@@ -681,8 +690,9 @@ func TestToolCallBufferWithRepair_TrailingComma(t *testing.T) {
 	}
 	buffer := NewToolCallBufferWithRepair(1024*1024, "gpt-4", "test", config)
 
-	// JSON with trailing comma (malformed)
-	frag1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"key\":\"value\", "}}]}}]}`
+	// JSON with trailing comma (malformed) — the slot carries an id (see
+	// the toolcall-buffer-integrity fixture note)
+	frag1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"test","arguments":"{\"key\":\"value\", "}}]}}]}`
 	buffer.ProcessChunk([]byte(frag1))
 
 	frag2 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}`
@@ -766,8 +776,9 @@ func TestToolCallBuffer_GetRepairStats(t *testing.T) {
 		t.Errorf("Initial stats should be zero: %+v", stats)
 	}
 
-	// Process a malformed tool call
-	frag1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{bad: "}}]}}]}`
+	// Process a malformed tool call (the slot carries an id — see the
+	// toolcall-buffer-integrity fixture note)
+	frag1 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"test","arguments":"{bad: "}}]}}]}`
 	buffer.ProcessChunk([]byte(frag1))
 
 	frag2 := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"json}"}}]}}]}`

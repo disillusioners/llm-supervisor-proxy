@@ -88,7 +88,7 @@ func responsesRequestFixtures() []struct {
 		{"tool_loop_replay", &ChatCompletionRequest{Model: "gpt-test", ToolChoice: "required", Messages: []ChatMessage{
 			{Role: "user", Content: "weather in Tokyo?"},
 			{Role: "assistant", ToolCalls: []ToolCall{{ID: "call_1", Type: "function", Function: ToolCallFunction{Name: "get_weather", Arguments: `{"location":"Tokyo"}`}}}},
-			{Role: "tool", ToolCallID: "call_1", Content: `{"temp":12}`},
+			{Role: "tool", ToolCallID: ToolCallIDPtr("call_1"), Content: `{"temp":12}`},
 		}, Tools: []Tool{{Type: "function", Function: ToolFunction{
 			Name:        "get_weather",
 			Description: "Get weather",
@@ -437,7 +437,7 @@ func TestResponsesRequest_EncryptedReasoningReplayedFirst(t *testing.T) {
 	body := string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{Model: "gpt-test", Messages: []ChatMessage{
 		{Role: "user", Content: "weather?"},
 		chatMsg,
-		{Role: "tool", ToolCallID: "call_9", Content: "{}"},
+		{Role: "tool", ToolCallID: ToolCallIDPtr("call_9"), Content: "{}"},
 	}}).Body)
 
 	var parsed struct {
@@ -729,7 +729,7 @@ func toolOutputBody(t *testing.T, content any) string {
 	return string(captureResponsesRequest(t, "openai", &ChatCompletionRequest{
 		Model: "gpt-test",
 		Messages: []ChatMessage{
-			{Role: "tool", ToolCallID: "call_1", Content: content},
+			{Role: "tool", ToolCallID: ToolCallIDPtr("call_1"), Content: content},
 		},
 	}).Body)
 }

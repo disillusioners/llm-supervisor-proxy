@@ -98,8 +98,31 @@ type ChatMessage struct {
 	Content          interface{} `json:"content"` // string or []ContentPart for multimodal
 	Name             string      `json:"name,omitempty"`
 	ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID       string      `json:"tool_call_id,omitempty"`      // Required for tool role messages
 	ReasoningContent string      `json:"reasoning_content,omitempty"` // For DeepSeek R1-style thinking models
+
+	// ToolCallID carries the id of the tool call a tool-role message
+	// answers (required for tool role messages).
+	//
+	// It is a POINTER so that "absent" and "present but EMPTY" stay
+	// distinguishable on the wire. With a plain string + omitempty an
+	// empty id is SILENTLY DROPPED, so a malformed conversation is
+	// forwarded as a DIFFERENT malformed conversation (a tool result
+	// with no id at all) and the upstream answers
+	// `tool call result does not follow tool call (2013)` instead of the
+	// proxy naming the actual defect.
+	//
+	//   nil   → the key is absent from the JSON (byte-identical to the
+	//           pre-fix behaviour for every well-formed request)
+	//   &""   → the key is present and EXPLICITLY empty
+	//   &"id" → the key is present with the id
+	//
+	// The pointer (rather than dropping `omitempty` outright) is
+	// deliberate: removing `omitempty` from a plain string would put
+	// `"tool_call_id":""` on EVERY message of EVERY request — an
+	// unbounded wire-shape change on the substrate the whole ensemble
+	// depends on, with no guarantee that MiniMax/GLM tolerate a
+	// tool_call_id on non-tool roles.
+	ToolCallID *string `json:"tool_call_id,omitempty"`
 
 	// ReasoningDetails carries MiniMax-format per-message reasoning_details
 	// on request-side map→struct hydration (D1), and — on the Responses
@@ -110,6 +133,24 @@ type ChatMessage struct {
 	// the field dead surface on the stream type). omitempty drops the
 	// key when nil.
 	ReasoningDetails []ReasoningDetailEntry `json:"reasoning_details,omitempty"`
+}
+
+// ToolCallIDPtr returns a pointer to the given tool-call id.
+//
+// The carrier for the "present but empty" case on the wire: ToolCallIDPtr("")
+// is a NON-NIL pointer to an empty string, so the `tool_call_id` key is
+// emitted explicitly instead of being dropped.
+func ToolCallIDPtr(id string) *string {
+	return &id
+}
+
+// ToolCallIDValue flattens a (possibly nil) tool-call id back to a
+// string — the nil-safe read side of the ToolCallID pointer.
+func ToolCallIDValue(id *string) string {
+	if id == nil {
+		return ""
+	}
+	return *id
 }
 
 // Tool represents a tool definition
