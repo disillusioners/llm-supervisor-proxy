@@ -1421,6 +1421,20 @@ func (c *raceCoordinator) meterAttemptError(req *upstreamRequest, fr failureReas
 	if isSuppressedAttempt(req.GetError()) {
 		return
 	}
+	// toolcall-buffer-integrity: the LOCAL tool-call-id validation
+	// fabricates a 400 — the rejection is decided BEFORE any upstream is
+	// contacted (race_executor.go convertToProviderRequest →
+	// executeInternalRequest stamps SetHTTPStatus(400)). Recording it
+	// would inflate the model's upstream-error rate/heat for a failure
+	// the upstream never saw. isLocalValidationFailure is the PRECISE
+	// discriminator (errors.Is on that one sentinel — the F1 pattern), so
+	// no real upstream 400 is excluded. OBSERVATION-ONLY: it does not
+	// change the client-facing 400, the common-status agreement, the
+	// rotation gate (401/403/limit classes only) or the fail-fast advance
+	// (clientAttributableStatuses rides the STATUS, not this exclusion).
+	if isLocalValidationFailure(req.GetError()) {
+		return
+	}
 	status := req.GetHTTPStatus()
 	if status < 400 {
 		return

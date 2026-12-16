@@ -33,6 +33,21 @@ import (
 // race_executor.go:executeInternalRequest.
 var ErrInvalidToolCallID = errors.New("invalid tool_call id")
 
+// isLocalValidationFailure reports whether err is the LOCAL tool-call-id
+// validation failure — the discriminator for the fabricated 400.
+//
+// toolcall-buffer-integrity: the request-side validation REJECTS the
+// request before any upstream is contacted (race_executor.go
+// convertToProviderRequest → executeInternalRequest stamps
+// SetHTTPStatus(400)). That 400 is therefore NOT an upstream error, even
+// though it carries a 4xx status. The predicate is errors.Is on the one
+// sentinel — the same precision contract as the F1 exclusion
+// (isSuppressedAttempt): true ONLY for that error, so no real upstream
+// 400 is ever excluded and no fabricated status is recorded.
+func isLocalValidationFailure(err error) bool {
+	return errors.Is(err, ErrInvalidToolCallID)
+}
+
 // validateToolCallIDs checks that every tool call / tool result in the
 // conversation carries a usable id.
 //
@@ -84,8 +99,16 @@ func validateToolCallIDs(messages []interface{}) error {
 			if !present {
 				continue
 			}
-			if id, ok := raw.(string); ok && id == "" {
-				return fmt.Errorf("%w: messages[%d].tool_calls[%d]: tool call has an empty id — a declared tool call must carry a non-empty id so its result can be paired", ErrInvalidToolCallID, i, j)
+			// An id that is PRESENT and (empty OR not a string) is invalid.
+			// The non-string arm is load-bearing, not pedantry: the
+			// request-side hydration type-asserts the id to a string, so
+			// `"id": 42` / `null` / `{}` silently hydrates to "" and —
+			// providers.ToolCall.ID carrying `json:"id"` WITHOUT
+			// omitempty — reaches the upstream as `"id":""`, which is the
+			// phantom shape this validation exists to stop. An id that is
+			// merely ABSENT stays untouched (see the doc comment above).
+			if id, ok := raw.(string); !ok || id == "" {
+				return fmt.Errorf("%w: messages[%d].tool_calls[%d]: tool call id must be a non-empty string (got %T) — a non-string or empty id hydrates to \"\" and reaches the upstream as an unpairable tool call", ErrInvalidToolCallID, i, j, raw)
 			}
 		}
 	}

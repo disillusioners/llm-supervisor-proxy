@@ -74,6 +74,45 @@ func TestValidateToolCallIDs(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			// Review fix O-5: a non-string id must NOT fail open — the
+			// hydration type-asserts it to a string, so it reaches the
+			// upstream as "id":"" (providers.ToolCall.ID has no omitempty).
+			name: "declared tool call with a NON-STRING id (42)",
+			messages: []interface{}{
+				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+					map[string]interface{}{"id": 42, "type": "function"},
+				}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "declared tool call with a NULL id",
+			messages: []interface{}{
+				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+					map[string]interface{}{"id": nil, "type": "function"},
+				}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "declared tool call with an OBJECT id",
+			messages: []interface{}{
+				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+					map[string]interface{}{"id": map[string]interface{}{"k": "v"}, "type": "function"},
+				}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "declared tool call with a BOOLEAN id",
+			messages: []interface{}{
+				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
+					map[string]interface{}{"id": true, "type": "function"},
+				}},
+			},
+			wantErr: true,
+		},
+		{
 			name: "declared tool call with NO id key is left alone",
 			messages: []interface{}{
 				map[string]interface{}{"role": "assistant", "tool_calls": []interface{}{
@@ -294,5 +333,100 @@ func TestRaceCoordinator_UnpairableToolCallID_Returns400(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&hits); got != 0 {
 		t.Errorf("upstream hit count = %d, want 0 (a locally-rejected request must not reach an upstream)", got)
+	}
+}
+
+// TestRaceCoordinator_NonStringToolCallID_Returns400 — review fix O-5.
+//
+// A tool_calls[].id that is PRESENT but NOT A STRING (`42`, `null`, `{}`)
+// used to fail open: the hydration type-asserts the id to a string, so it
+// reached the wire as `"id":""` (providers.ToolCall.ID carries `json:"id"`
+// WITHOUT omitempty) — the phantom shape, upstream. It must be rejected
+// locally with the same 400 and the same zero upstream contact.
+func TestRaceCoordinator_NonStringToolCallID_Returns400(t *testing.T) {
+	cases := []struct {
+		name  string
+		rawID string
+	}{
+		{name: "numeric id", rawID: "42"},
+		{name: "null id", rawID: "null"},
+		{name: "object id", rawID: `{"k":"v"}`},
+		{name: "boolean id", rawID: "true"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&hits, 1)
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+			}))
+			t.Cleanup(srv.Close)
+
+			cfg := newTestConfigSnapshot("glm-agentic")
+			cfg.ModelsConfig = &mockModelsConfig{
+				models: []models.ModelConfig{{
+					ID:            "glm-agentic",
+					Name:          "glm-agentic",
+					Enabled:       true,
+					Internal:      true,
+					Credentials:   models.TestRefs("openai-cred"),
+					InternalModel: "glm-5",
+				}},
+				credentials: []models.CredentialConfig{{
+					ID:       "openai-cred",
+					Provider: "openai",
+					APIKey:   "test-key",
+					BaseURL:  srv.URL,
+				}},
+			}
+			cfg.StreamDeadline = 5 * time.Second
+			cfg.MaxGenerationTime = 10 * time.Second
+			cfg.RaceParallelOnIdle = true
+
+			body := fmt.Sprintf(`{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":%s,"type":"function","function":{"name":"f","arguments":"{}"}}]}]}`, tc.rawID)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			t.Cleanup(cancel)
+
+			coord, err := newRaceCoordinatorWithEvents(
+				ctx, cfg, newTestRequest(), []byte(body),
+				[]string{"glm-agentic"},
+				nil,                                  // bus
+				"req-test-toolcall-nonstring", false, // interleaved
+				nil, // engine
+				"conv-key-toolcall-nonstring",
+				true, // liveFirstByteGate
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
+			}
+			coord.Start()
+
+			if winner := coord.WaitForWinner(); winner != nil {
+				t.Fatalf("expected NO winner (a non-string tool id must be rejected locally), got model=%s", winner.modelID)
+			}
+			select {
+			case <-coord.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the race coordinator to finish")
+			}
+
+			errInfo := coord.GetFinalErrorInfo()
+			if errInfo.HTTPStatus != http.StatusBadRequest {
+				t.Errorf("HTTP status = %d, want %d", errInfo.HTTPStatus, http.StatusBadRequest)
+			}
+			if errInfo.ErrorType != models.ErrorTypeInvalidRequest {
+				t.Errorf("error type = %q, want %q", errInfo.ErrorType, models.ErrorTypeInvalidRequest)
+			}
+			if !strings.Contains(errInfo.Message, "tool call id") {
+				t.Errorf("the error message must name the offending field, got: %s", errInfo.Message)
+			}
+			if got := atomic.LoadInt32(&hits); got != 0 {
+				t.Errorf("upstream hit count = %d, want 0", got)
+			}
+		})
 	}
 }
