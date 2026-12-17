@@ -468,6 +468,15 @@ func TestRaceCoordinator_NonStringToolCallID_Returns400(t *testing.T) {
 			// message must describe what was actually sent (42/null/{}/true),
 			// never a generic "empty".
 			t.Logf("CLIENT-VISIBLE 400 MESSAGE (assistant arm, id=%s): %s", tc.rawID, errInfo.Message)
+			// The location pointer is what the sibling ensemble lane
+			// repairs poisoned histories from: it must name the ROLE and
+			// the FIELD. Pin it here so it cannot silently regress.
+			if !strings.Contains(errInfo.Message, "assistant") {
+				t.Errorf("the assistant-arm 400 must name the role, got: %s", errInfo.Message)
+			}
+			if !strings.Contains(errInfo.Message, "tool_calls[") {
+				t.Errorf("the assistant-arm 400 must name the indexed field, got: %s", errInfo.Message)
+			}
 			if got := atomic.LoadInt32(&hits); got != 0 {
 				t.Errorf("upstream hit count = %d, want 0", got)
 			}
