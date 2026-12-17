@@ -889,6 +889,17 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 	// Convert to provider request
 	providerReq, err := convertToProviderRequest(bodyMap, internalModel)
 	if err != nil {
+		// toolcall-buffer-integrity: an unpairable tool-call id is a
+		// CLIENT-ATTRIBUTABLE validation failure. Stamp the 400 on the
+		// attempt so the coordinator surfaces it verbatim (the existing
+		// invalid_request_error envelope) instead of masking it as a
+		// 502 — the same posture the F2 client-attributable 400s take
+		// (race_coordinator.go GetFinalErrorInfo). No upstream is
+		// contacted: the conversion happens BEFORE the provider call.
+		if errors.Is(err, ErrInvalidToolCallID) {
+			req.SetHTTPStatus(http.StatusBadRequest)
+			log.Printf("[WARN] rejecting request with an unpairable tool-call id: %v", err)
+		}
 		return fmt.Errorf("failed to convert request: %w", err)
 	}
 
@@ -1705,6 +1716,17 @@ func convertToProviderRequest(body map[string]interface{}, model string) (*provi
 	req.Model = model
 
 	if messages, ok := body["messages"].([]interface{}); ok {
+		// toolcall-buffer-integrity: HARD validation of the tool-call
+		// ids, on the RAW client bytes, BEFORE any hydration. An
+		// unpairable id (a tool result without the id of the call it
+		// answers, or a declared tool call with an empty id) is a
+		// CLIENT-ATTRIBUTABLE 400 — forwarding it is what produced
+		// MiniMax's `tool call result does not follow tool call (2013)`
+		// and `duplicate tool_call id:  (2013)`. The previous check at
+		// this exact spot only WARNed.
+		if err := validateToolCallIDs(messages); err != nil {
+			return nil, err
+		}
 		for msgIdx, m := range messages {
 			if msg, ok := m.(map[string]interface{}); ok {
 				chatMsg := providers.ChatMessage{}
@@ -1764,9 +1786,21 @@ func convertToProviderRequest(body map[string]interface{}, model string) (*provi
 						}
 					}
 				}
-				// Handle tool_call_id for tool role messages (required by MiniMax and other providers)
-				if toolCallID, ok := msg["tool_call_id"].(string); ok {
-					chatMsg.ToolCallID = toolCallID
+				// Handle tool_call_id for tool role messages.
+				//
+				// The pointer keeps "absent" and "present but empty" apart
+				// on the wire (see providers.ToolCallID / HydrateToolCallID).
+				// A present-but-non-string id is discarded here (hydrates to
+				// nil) — log the discarded shape (role + index + %T, type
+				// name only) so the internal lane is observable; the race
+				// lane's validator (validateToolCallIDs) rejects the same
+				// shape before hydration.
+				if raw, present := msg["tool_call_id"]; present {
+					if ptr := providers.HydrateToolCallID(raw); ptr != nil {
+						chatMsg.ToolCallID = ptr
+					} else if _, ok := raw.(string); !ok {
+						log.Printf("[WARN] [PROXY] discarded present-but-non-string tool_call_id at messages[%d] role=%q (got %T) — discarded; the key is left absent", msgIdx, chatMsg.Role, raw)
+					}
 				}
 				// Handle reasoning_content for DeepSeek R1-style thinking models
 				if reasoningContent, ok := msg["reasoning_content"].(string); ok {
@@ -1785,12 +1819,12 @@ func convertToProviderRequest(body map[string]interface{}, model string) (*provi
 				if name, ok := msg["name"].(string); ok {
 					chatMsg.Name = name
 				}
-				// Debug log for tool role messages to diagnose MiniMax compatibility issues
-				if chatMsg.Role == "tool" {
-					if chatMsg.ToolCallID == "" {
-						log.Printf("[WARN] Message[%d] has role='tool' but missing tool_call_id - this may cause MiniMax API error", msgIdx)
-					}
-				}
+				// toolcall-buffer-integrity: the WARN-only check that used
+				// to sit here is GONE — an unpairable tool id is now a
+				// HARD validation (validateToolCallIDs, called on the raw
+				// message list above), because forwarding the
+				// conversation anyway is what produced MiniMax's
+				// `tool call result does not follow tool call (2013)`.
 				req.Messages = append(req.Messages, chatMsg)
 			}
 		}
