@@ -21,12 +21,10 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/disillusioners/llm-supervisor-proxy/pkg/events"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/models"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/store/database"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/usage"
@@ -42,26 +40,11 @@ import (
 //	(c) the client-facing 400 still surfaces (nothing else about the 400
 //	    path changed).
 func TestLocalValidationFailure_IsNotMeteredAsUpstreamError(t *testing.T) {
-	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
-	}))
-	t.Cleanup(srv.Close)
+	// The incident shape: the assistant declared a tool call and the tool
+	// result carries an EMPTY tool_call_id.
+	body := `{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`
 
-	mock := &mockModelsConfig{}
-	mock.AddCredential(models.CredentialConfig{ID: "cred-tc", Provider: "openai", APIKey: "k", BaseURL: srv.URL})
-	mock.AddModel(models.ModelConfig{
-		ID: "m-tc", Name: "m-tc", Enabled: true, Internal: true,
-		InternalModel: "internal-m-tc",
-		Credentials:   models.TestRefs("cred-tc"),
-	})
-
-	cfg := newTestConfigSnapshot("m-tc")
-	cfg.ModelsConfig = mock
-	cfg.StreamDeadline = 5 * time.Second
-	cfg.MaxGenerationTime = 10 * time.Second
+	coord, hits := newLocalValidationCoordinator(t, body)
 
 	// Real SQLite with the migration-035 table shape — the same harness
 	// the F1 suppression meter test uses.
@@ -79,17 +62,6 @@ func TestLocalValidationFailure_IsNotMeteredAsUpstreamError(t *testing.T) {
 	counter := usage.NewErrorCounterWithInterval(db, database.SQLite, time.Hour)
 	t.Cleanup(counter.Stop)
 
-	// The incident shape: the assistant declared a tool call and the tool
-	// result carries an EMPTY tool_call_id.
-	rawBody := []byte(`{"model":"m-tc","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`)
-
-	coord, err := newRaceCoordinatorWithEvents(
-		context.Background(), cfg, newTestRequest(), rawBody,
-		[]string{"m-tc"}, events.NewBus(), "obs-tc-id", false, nil, "", false, nil,
-	)
-	if err != nil {
-		t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
-	}
 	coord.errorCounter = counter
 	coord.Start()
 
@@ -103,7 +75,7 @@ func TestLocalValidationFailure_IsNotMeteredAsUpstreamError(t *testing.T) {
 	}
 
 	// (a) — no upstream HTTP call at all.
-	if got := atomic.LoadInt32(&hits); got != 0 {
+	if got := atomic.LoadInt32(hits); got != 0 {
 		t.Fatalf("upstream hit count = %d, want 0 (the rejection is decided before the provider call)", got)
 	}
 

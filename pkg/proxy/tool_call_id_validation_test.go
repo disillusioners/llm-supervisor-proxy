@@ -23,6 +23,75 @@ import (
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/models"
 )
 
+// newLocalValidationCoordinator is the shared harness for the tool-call-id
+// validation tests: a single-model race coordinator whose upstream is an
+// httptest server that counts hits and answers 200 with a small content
+// chunk (so a real call would succeed). `upstreamStatus`, when non-zero,
+// overrides the response status (used to script a real upstream failure
+// for the sticky-direction test).
+//
+// The mock is built through the existing mock.AddCredential/AddModel
+// helpers (internal_handler_test.go:92/:139); the three deadline settings
+// and the 12-arg constructor are inlined here once so the per-test
+// differences (body, assertions, counter, sticky engine) are the only
+// thing each test carries. `hits` is the upstream contact counter.
+func newLocalValidationCoordinator(t *testing.T, rawBody string, upstreamStatus ...int) (*raceCoordinator, *int32) {
+	t.Helper()
+
+	status := http.StatusOK
+	if len(upstreamStatus) > 0 && upstreamStatus[0] != 0 {
+		status = upstreamStatus[0]
+	}
+
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			fmt.Fprint(w, `{"choices":[{"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		} else {
+			fmt.Fprint(w, `{"error":{"message":"upstream exploded"}}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mock := &mockModelsConfig{}
+	mock.AddCredential(models.CredentialConfig{ID: "openai-cred", Provider: "openai", APIKey: "test-key", BaseURL: srv.URL})
+	mock.AddModel(models.ModelConfig{
+		ID:            "glm-agentic",
+		Name:          "glm-agentic",
+		Enabled:       true,
+		Internal:      true,
+		Credentials:   models.TestRefs("openai-cred"),
+		InternalModel: "glm-5",
+	})
+
+	cfg := newTestConfigSnapshot("glm-agentic")
+	cfg.ModelsConfig = mock
+	cfg.StreamDeadline = 5 * time.Second
+	cfg.MaxGenerationTime = 10 * time.Second
+	cfg.RaceParallelOnIdle = true
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	coord, err := newRaceCoordinatorWithEvents(
+		ctx, cfg, newTestRequest(), []byte(rawBody),
+		[]string{"glm-agentic"},
+		nil, // bus
+		"req-local-validation",
+		false, // interleaved
+		nil,   // engine
+		"conv-key-local-validation",
+		true, // liveFirstByteGate
+		nil,  // sticky
+	)
+	if err != nil {
+		t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
+	}
+	return coord, &hits
+}
+
 // ── the validator ────────────────────────────────────────────────────────
 
 func TestValidateToolCallIDs(t *testing.T) {
@@ -293,64 +362,17 @@ func TestConvertToProviderRequest_EmptyToolCallIDIsExplicitNotDropped(t *testing
 // existing client-attributable envelope), and NO upstream is contacted
 // (no tokens burned on a request that cannot succeed).
 func TestRaceCoordinator_UnpairableToolCallID_Returns400(t *testing.T) {
-	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	cfg := newTestConfigSnapshot("glm-agentic")
-	cfg.ModelsConfig = &mockModelsConfig{
-		models: []models.ModelConfig{{
-			ID:            "glm-agentic",
-			Name:          "glm-agentic",
-			Enabled:       true,
-			Internal:      true,
-			Credentials:   models.TestRefs("openai-cred"),
-			InternalModel: "glm-5",
-		}},
-		credentials: []models.CredentialConfig{{
-			ID:       "openai-cred",
-			Provider: "openai",
-			APIKey:   "test-key",
-			BaseURL:  srv.URL,
-		}},
-	}
-	cfg.StreamDeadline = 5 * time.Second
-	cfg.MaxGenerationTime = 10 * time.Second
-	cfg.RaceParallelOnIdle = true
-
 	// The incident shape: the assistant declared a tool call and the
 	// tool result carries an EMPTY tool_call_id (the id the proxy used
 	// to drop silently).
-	body := []byte(`{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`)
+	body := `{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
+	coord, hits := newLocalValidationCoordinator(t, body)
 
-	coord, err := newRaceCoordinatorWithEvents(
-		ctx, cfg, newTestRequest(), body,
-		[]string{"glm-agentic"},
-		nil, // bus
-		"req-test-toolcall-id-400",
-		false, // interleaved
-		nil,   // engine
-		"conv-key-toolcall-id-400",
-		true, // liveFirstByteGate
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
-	}
 	coord.Start()
-
 	if winner := coord.WaitForWinner(); winner != nil {
 		t.Fatalf("expected NO winner (the request must be rejected locally), got model=%s", winner.modelID)
 	}
-	// Wait for the all-failed resolution so GetFinalErrorInfo sees the
-	// finished attempt.
 	select {
 	case <-coord.done:
 	case <-time.After(5 * time.Second):
@@ -371,7 +393,7 @@ func TestRaceCoordinator_UnpairableToolCallID_Returns400(t *testing.T) {
 	// repairs poisoned histories from it, so the location must survive
 	// intact (no truncation cuts the messages[N] pointer).
 	t.Logf("CLIENT-VISIBLE 400 MESSAGE (tool-role arm): %s", errInfo.Message)
-	if got := atomic.LoadInt32(&hits); got != 0 {
+	if got := atomic.LoadInt32(hits); got != 0 {
 		t.Errorf("upstream hit count = %d, want 0 (a locally-rejected request must not reach an upstream)", got)
 	}
 }
@@ -396,55 +418,11 @@ func TestRaceCoordinator_NonStringToolCallID_Returns400(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var hits int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				atomic.AddInt32(&hits, 1)
-				w.WriteHeader(http.StatusOK)
-				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
-			}))
-			t.Cleanup(srv.Close)
-
-			cfg := newTestConfigSnapshot("glm-agentic")
-			cfg.ModelsConfig = &mockModelsConfig{
-				models: []models.ModelConfig{{
-					ID:            "glm-agentic",
-					Name:          "glm-agentic",
-					Enabled:       true,
-					Internal:      true,
-					Credentials:   models.TestRefs("openai-cred"),
-					InternalModel: "glm-5",
-				}},
-				credentials: []models.CredentialConfig{{
-					ID:       "openai-cred",
-					Provider: "openai",
-					APIKey:   "test-key",
-					BaseURL:  srv.URL,
-				}},
-			}
-			cfg.StreamDeadline = 5 * time.Second
-			cfg.MaxGenerationTime = 10 * time.Second
-			cfg.RaceParallelOnIdle = true
-
 			body := fmt.Sprintf(`{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":%s,"type":"function","function":{"name":"f","arguments":"{}"}}]}]}`, tc.rawID)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			t.Cleanup(cancel)
+			coord, hits := newLocalValidationCoordinator(t, body)
 
-			coord, err := newRaceCoordinatorWithEvents(
-				ctx, cfg, newTestRequest(), []byte(body),
-				[]string{"glm-agentic"},
-				nil,                                  // bus
-				"req-test-toolcall-nonstring", false, // interleaved
-				nil, // engine
-				"conv-key-toolcall-nonstring",
-				true, // liveFirstByteGate
-				nil,
-			)
-			if err != nil {
-				t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
-			}
 			coord.Start()
-
 			if winner := coord.WaitForWinner(); winner != nil {
 				t.Fatalf("expected NO winner (a non-string tool id must be rejected locally), got model=%s", winner.modelID)
 			}
@@ -477,7 +455,7 @@ func TestRaceCoordinator_NonStringToolCallID_Returns400(t *testing.T) {
 			if !strings.Contains(errInfo.Message, "tool_calls[") {
 				t.Errorf("the assistant-arm 400 must name the indexed field, got: %s", errInfo.Message)
 			}
-			if got := atomic.LoadInt32(&hits); got != 0 {
+			if got := atomic.LoadInt32(hits); got != 0 {
 				t.Errorf("upstream hit count = %d, want 0", got)
 			}
 		})

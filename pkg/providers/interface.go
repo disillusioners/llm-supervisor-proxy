@@ -153,6 +153,32 @@ func ToolCallIDValue(id *string) string {
 	return *id
 }
 
+// HydrateToolCallID converts a RAW tool_call_id value coming from a
+// request body into the typed *string carrier, mirroring what the
+// request-side hydration has always done:
+//
+//	nil                -> nil  (key absent OR present-but-null)
+//	string             -> a non-nil pointer to that string (incl. "")
+//	anything else      -> nil  (present-but-non-string: discarded; the
+//	                           caller is responsible for logging the
+//	                           discarded shape — role + index + %T)
+//
+// The pointer (not the string) is what keeps "absent" and "present but
+// empty" apart on the wire — see the ToolCallID field above. The
+// observability log for a discarded present-but-non-string value lives
+// at the hydration site (the caller has the role and index); this
+// helper stays side-effect-free so both lanes share one definition.
+func HydrateToolCallID(raw interface{}) *string {
+	switch v := raw.(type) {
+	case nil:
+		return nil
+	case string:
+		return ToolCallIDPtr(v)
+	default:
+		return nil
+	}
+}
+
 // Tool represents a tool definition
 type Tool struct {
 	Type     string       `json:"type"` // "function"

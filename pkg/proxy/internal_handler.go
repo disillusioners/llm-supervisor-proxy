@@ -1263,7 +1263,7 @@ func (h *InternalHandler) convertRequest(body map[string]interface{}) (*provider
 
 	// Messages
 	if msgs, ok := body["messages"].([]interface{}); ok {
-		for _, m := range msgs {
+		for msgIdx, m := range msgs {
 			if msgMap, ok := m.(map[string]interface{}); ok {
 				msg := providers.ChatMessage{}
 				if role, ok := msgMap["role"].(string); ok {
@@ -1300,14 +1300,17 @@ func (h *InternalHandler) convertRequest(body map[string]interface{}) (*provider
 				// Handle tool_call_id for tool role messages.
 				//
 				// The pointer keeps "absent" and "present but empty" apart
-				// on the wire: an id the client sent as "" stays an
-				// EXPLICIT empty string instead of being silently dropped
-				// by omitempty (the empty-id seam of the phantom-tool_call
-				// family). An absent key stays absent — byte-identical to
-				// the pre-fix wire for every well-formed request.
+				// on the wire (see providers.ToolCallID / HydrateToolCallID).
+				// A present-but-non-string id is discarded here (hydrates to
+				// nil) — log the discarded shape (role + index + %T, type
+				// name only) so the internal lane is observable; the race
+				// lane's validator (validateToolCallIDs) rejects the same
+				// shape before hydration.
 				if raw, present := msgMap["tool_call_id"]; present {
-					if toolCallID, ok := raw.(string); ok {
-						msg.ToolCallID = providers.ToolCallIDPtr(toolCallID)
+					if ptr := providers.HydrateToolCallID(raw); ptr != nil {
+						msg.ToolCallID = ptr
+					} else if _, ok := raw.(string); !ok {
+						log.Printf("[WARN] [PROXY] discarded present-but-non-string tool_call_id at messages[%d] (got %T) — hydration would yield \"\"", msgIdx, raw)
 					}
 				}
 				// Handle tool_calls in messages

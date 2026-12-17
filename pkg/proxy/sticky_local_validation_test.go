@@ -14,83 +14,17 @@ package proxy
 //       (existing behaviour, byte-for-byte).
 
 import (
-	"context"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/disillusioners/llm-supervisor-proxy/pkg/models"
 	"github.com/disillusioners/llm-supervisor-proxy/pkg/stickyorder"
 )
 
 // stickyTestKey is the conversation key the coordinator is built with —
 // the same key the sticky winner is pre-recorded under.
 const stickyTestKey = "conv-key-sticky-tcid"
-
-// newStickyTestCoordinator builds a single-model coordinator with a REAL
-// stickyorder engine, the sticky feature gate ON, and the last-success
-// winner PRE-RECORDED for the key (so any failure of this attempt's
-// model would unpin it).
-func newStickyTestCoordinator(t *testing.T, rawBody string, upstreamStatus int, hits *int32) (*raceCoordinator, *stickyorder.Engine) {
-	t.Helper()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(hits, 1)
-		w.WriteHeader(upstreamStatus)
-		fmt.Fprint(w, `{"error":{"message":"upstream exploded"}}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	cfg := newTestConfigSnapshot("glm-agentic")
-	cfg.ModelsConfig = &mockModelsConfig{
-		models: []models.ModelConfig{{
-			ID:            "glm-agentic",
-			Name:          "glm-agentic",
-			Enabled:       true,
-			Internal:      true,
-			Credentials:   models.TestRefs("openai-cred"),
-			InternalModel: "glm-5",
-		}},
-		credentials: []models.CredentialConfig{{
-			ID:       "openai-cred",
-			Provider: "openai",
-			APIKey:   "test-key",
-			BaseURL:  srv.URL,
-		}},
-	}
-	cfg.StreamDeadline = 5 * time.Second
-	cfg.MaxGenerationTime = 10 * time.Second
-	cfg.RaceParallelOnIdle = true
-	cfg.StickyLastSuccessEnabled = true
-
-	sticky := stickyorder.NewEngine(time.Minute, time.Hour)
-	t.Cleanup(sticky.Stop)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
-
-	coord, err := newRaceCoordinatorWithEvents(
-		ctx, cfg, newTestRequest(), []byte(rawBody),
-		[]string{"glm-agentic"},
-		nil, // bus
-		"req-sticky-tcid",
-		false, // interleaved
-		nil,   // engine
-		stickyTestKey,
-		true, // liveFirstByteGate
-		sticky,
-	)
-	if err != nil {
-		t.Fatalf("newRaceCoordinatorWithEvents: %v", err)
-	}
-	// The attempt's model IS the recorded winner, so any unfiltered
-	// failure unpins the slot.
-	sticky.RecordSuccess(stickyTestKey, "glm-agentic")
-	return coord, sticky
-}
 
 // waitForStickyOutcome runs the coordinator to its terminal all-failed
 // resolution and asserts no winner was declared.
@@ -110,14 +44,24 @@ func waitForStickyOutcome(t *testing.T, coord *raceCoordinator) {
 // (a) A LOCAL tool-call-id rejection must leave the sticky winner intact
 // (and must not touch the upstream).
 func TestStickyInvalidation_LocalToolCallID400_KeepsWinner(t *testing.T) {
-	var hits int32
 	// The unpairable-id body: the tool result carries an EMPTY tool_call_id.
 	rawBody := `{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`
 
-	coord, sticky := newStickyTestCoordinator(t, rawBody, http.StatusOK, &hits)
+	coord, hits := newLocalValidationCoordinator(t, rawBody)
+	cfg := coord.cfg
+	cfg.StickyLastSuccessEnabled = true
+
+	sticky := stickyorder.NewEngine(time.Minute, time.Hour)
+	t.Cleanup(sticky.Stop)
+	coord.sticky = sticky
+	coord.conversationKey = stickyTestKey
+	// The attempt's model IS the recorded winner, so any unfiltered
+	// failure would unpin the slot.
+	sticky.RecordSuccess(stickyTestKey, "glm-agentic")
+
 	waitForStickyOutcome(t, coord)
 
-	if got := atomic.LoadInt32(&hits); got != 0 {
+	if got := atomic.LoadInt32(hits); got != 0 {
 		t.Errorf("upstream hit count = %d, want 0 (the rejection is local)", got)
 	}
 	if model, ok := sticky.Get(stickyTestKey); !ok || model != "glm-agentic" {
@@ -128,14 +72,22 @@ func TestStickyInvalidation_LocalToolCallID400_KeepsWinner(t *testing.T) {
 // (b) A REAL upstream failure must still invalidate the sticky winner —
 // existing behaviour, unchanged by the #5 skip.
 func TestStickyInvalidation_RealUpstreamFailure_StillInvalidates(t *testing.T) {
-	var hits int32
 	// A well-formed body (no tool ids involved) that fails upstream.
 	rawBody := `{"model":"glm-agentic","stream":false,"messages":[{"role":"user","content":"hi"}]}`
 
-	coord, sticky := newStickyTestCoordinator(t, rawBody, http.StatusInternalServerError, &hits)
+	coord, hits := newLocalValidationCoordinator(t, rawBody, http.StatusInternalServerError)
+	cfg := coord.cfg
+	cfg.StickyLastSuccessEnabled = true
+
+	sticky := stickyorder.NewEngine(time.Minute, time.Hour)
+	t.Cleanup(sticky.Stop)
+	coord.sticky = sticky
+	coord.conversationKey = stickyTestKey
+	sticky.RecordSuccess(stickyTestKey, "glm-agentic")
+
 	waitForStickyOutcome(t, coord)
 
-	if got := atomic.LoadInt32(&hits); got == 0 {
+	if got := atomic.LoadInt32(hits); got == 0 {
 		t.Errorf("upstream hit count = 0, want > 0 (the failure must be REAL, not local)")
 	}
 	if _, ok := sticky.Get(stickyTestKey); ok {
