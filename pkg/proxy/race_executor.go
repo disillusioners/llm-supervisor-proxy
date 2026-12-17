@@ -894,7 +894,7 @@ func executeInternalRequest(ctx context.Context, cfg *ConfigSnapshot, rawBody []
 		// attempt so the coordinator surfaces it verbatim (the existing
 		// invalid_request_error envelope) instead of masking it as a
 		// 502 — the same posture the F2 client-attributable 400s take
-		// (race_coordinator.go buildFinalError). No upstream is
+		// (race_coordinator.go GetFinalErrorInfo). No upstream is
 		// contacted: the conversion happens BEFORE the provider call.
 		if errors.Is(err, ErrInvalidToolCallID) {
 			req.SetHTTPStatus(http.StatusBadRequest)
@@ -1727,7 +1727,7 @@ func convertToProviderRequest(body map[string]interface{}, model string) (*provi
 		if err := validateToolCallIDs(messages); err != nil {
 			return nil, err
 		}
-		for _, m := range messages {
+		for msgIdx, m := range messages {
 			if msg, ok := m.(map[string]interface{}); ok {
 				chatMsg := providers.ChatMessage{}
 				if role, ok := msg["role"].(string); ok {
@@ -1786,17 +1786,20 @@ func convertToProviderRequest(body map[string]interface{}, model string) (*provi
 						}
 					}
 				}
-				// Handle tool_call_id for tool role messages (required by MiniMax and other providers)
+				// Handle tool_call_id for tool role messages.
 				//
 				// The pointer keeps "absent" and "present but empty" apart
-				// on the wire: an id the client sent as "" stays an
-				// EXPLICIT empty string instead of being silently dropped
-				// by omitempty (the empty-id seam of the phantom-tool_call
-				// family). An absent key stays absent — byte-identical to
-				// the pre-fix wire for every well-formed request.
+				// on the wire (see providers.ToolCallID / HydrateToolCallID).
+				// A present-but-non-string id is discarded here (hydrates to
+				// nil) — log the discarded shape (role + index + %T, type
+				// name only) so the internal lane is observable; the race
+				// lane's validator (validateToolCallIDs) rejects the same
+				// shape before hydration.
 				if raw, present := msg["tool_call_id"]; present {
-					if toolCallID, ok := raw.(string); ok {
-						chatMsg.ToolCallID = providers.ToolCallIDPtr(toolCallID)
+					if ptr := providers.HydrateToolCallID(raw); ptr != nil {
+						chatMsg.ToolCallID = ptr
+					} else if _, ok := raw.(string); !ok {
+						log.Printf("[WARN] [PROXY] discarded present-but-non-string tool_call_id at messages[%d] (got %T) — hydration would yield \"\"", msgIdx, raw)
 					}
 				}
 				// Handle reasoning_content for DeepSeek R1-style thinking models

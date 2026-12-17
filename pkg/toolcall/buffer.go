@@ -228,11 +228,11 @@ func (b *ToolCallBuffer) processToolCallChunk(toolCalls []interface{}, hasPrefix
 	// Emit complete tool calls OUTSIDE the mutex lock
 	// This is critical - repair operations can be slow
 	for _, req := range toEmit {
-		chunk := b.emitToolCall(req.idx, req.args, req.builder)
+		chunk, ok := b.emitToolCall(req.idx, req.args, req.builder)
 		b.mu.Lock()
 		req.builder.hasEmitted = true
 		b.mu.Unlock()
-		if chunk == nil {
+		if !ok {
 			// Dropped (empty id) — see emitToolCall. The slot is still
 			// marked emitted so it is never retried.
 			continue
@@ -250,17 +250,16 @@ type emitRequest struct {
 	builder *ToolCallBuilder
 }
 
-// isCompleteLocked checks if tool call arguments form valid JSON.
+// isCompleteLocked reports whether the accumulated arguments for the tool
+// call at idx are COMPLETE and ready to emit.
 //
-// A tool call is COMPLETE only when its arguments are a JSON OBJECT or
-// ARRAY — the two shapes an OpenAI-compatible upstream can bind to a
-// function call. A bare scalar ("475075", "true", "\"x\"", null) IS
-// valid JSON but is NOT a complete argument set: in a delta stream such
-// a value is almost always a FRAGMENT of a longer one (an instance UUID
-// split mid-token, a number split across two chunks) that happens to
-// parse on its own. Declaring it complete emitted a premature,
-// TRUNCATED tool_call — the phantom-tool_call class behind MiniMax's
-// `tool call result does not follow tool call (2013)`.
+// Three preconditions must all hold (all checked under b.mu, which the
+// caller must hold):
+//
+//  1. non-empty arguments (an empty buffer is never complete),
+//  2. a non-empty id (an id-less slot waits for its id — O-1),
+//  3. an object or array JSON root (a bare scalar is a fragment, not a
+//     complete argument set — Guard 1).
 //
 // Must be called with b.mu held.
 func (b *ToolCallBuffer) isCompleteLocked(idx int) bool {
@@ -317,10 +316,10 @@ func (b *ToolCallBuffer) isCompleteLocked(idx int) bool {
 // Returns nil when the slot is dropped; callers MUST skip nil chunks.
 //
 // This is called OUTSIDE the mutex lock to allow slow repair operations.
-func (b *ToolCallBuffer) emitToolCall(idx int, args string, builder *ToolCallBuilder) []byte {
+func (b *ToolCallBuffer) emitToolCall(idx int, args string, builder *ToolCallBuilder) ([]byte, bool) {
 	if builder.ID == "" {
-		log.Printf("[TOOL-BUFFER] dropping tool_call[%d]: empty id (unpairable call) model=%s request=%s", idx, b.modelID, b.requestID)
-		return nil
+		log.Printf("[WARN] [TOOL-BUFFER] dropping tool_call[%d]: empty id (unpairable call) model=%s request=%s", idx, b.modelID, b.requestID)
+		return nil, false
 	}
 
 	// Repair arguments if needed - OUTSIDE mutex lock
@@ -370,7 +369,7 @@ func (b *ToolCallBuffer) emitToolCall(idx int, args string, builder *ToolCallBui
 
 	data, _ := json.Marshal(chunk)
 	// Add trailing newlines for proper SSE format (data: <json>\n\n)
-	return []byte("data: " + string(data) + "\n\n")
+	return []byte("data: " + string(data) + "\n\n"), true
 }
 
 // Flush emits all remaining buffered tool calls (called on stream end).
@@ -400,11 +399,11 @@ func (b *ToolCallBuffer) Flush() [][]byte {
 	// Emit outside mutex lock
 	var chunks [][]byte
 	for _, req := range toEmit {
-		chunk := b.emitToolCall(req.idx, req.args, req.builder)
+		chunk, ok := b.emitToolCall(req.idx, req.args, req.builder)
 		b.mu.Lock()
 		req.builder.hasEmitted = true
 		b.mu.Unlock()
-		if chunk == nil {
+		if !ok {
 			// Dropped (empty id) — see emitToolCall.
 			continue
 		}

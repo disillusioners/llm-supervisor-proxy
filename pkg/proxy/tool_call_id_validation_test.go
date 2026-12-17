@@ -3,7 +3,7 @@ package proxy
 // toolcall-buffer-integrity — the request-side tests.
 //
 // The proxy must not forward a conversation whose tool-call ids cannot
-// paired: the upstream answers `tool call result does not follow tool
+// be paired: the upstream answers `tool call result does not follow tool
 // call (2013)` / `duplicate tool_call id:  (2013)` and the client's turn
 // dies. The proxy knows the conversation is broken BEFORE any upstream is
 // contacted, so it rejects it locally with a 400 (the existing
