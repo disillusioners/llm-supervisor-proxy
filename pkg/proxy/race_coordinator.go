@@ -1343,7 +1343,14 @@ func (c *raceCoordinator) execute(req *upstreamRequest) {
 		// already flowed through here. Mid-attempt cancels surface as
 		// ctx.Err()/context.Canceled through executeRequest and land
 		// here too (accepted transient unpin, design §8.12).
-		if c.cfg.stickyActive(c.conversationKey) {
+		//
+		// #5 (toolcall-buffer-integrity): a LOCAL tool-call-id rejection
+		// is client-attributable — no upstream was contacted, so the
+		// failure says NOTHING about the recorded winner's health.
+		// Unpinning it would discard a healthy binding over a payload no
+		// upstream ever saw (the same mis-attribution class the D-1
+		// meter exclusion closed). Every other failure still invalidates.
+		if c.cfg.stickyActive(c.conversationKey) && !isLocalValidationFailure(req.GetError()) {
 			c.sticky.InvalidateOnFailure(c.conversationKey, req.modelID)
 		}
 		// race-error-reason-classification — the [RACE] log line and the
@@ -1419,6 +1426,20 @@ func (c *raceCoordinator) meterAttemptError(req *upstreamRequest, fr failureReas
 	}
 	// F1: the suppression path fabricates a 429 — never meter it.
 	if isSuppressedAttempt(req.GetError()) {
+		return
+	}
+	// toolcall-buffer-integrity: the LOCAL tool-call-id validation
+	// fabricates a 400 — the rejection is decided BEFORE any upstream is
+	// contacted (race_executor.go convertToProviderRequest →
+	// executeInternalRequest stamps SetHTTPStatus(400)). Recording it
+	// would inflate the model's upstream-error rate/heat for a failure
+	// the upstream never saw. isLocalValidationFailure is the PRECISE
+	// discriminator (errors.Is on that one sentinel — the F1 pattern), so
+	// no real upstream 400 is excluded. OBSERVATION-ONLY: it does not
+	// change the client-facing 400, the common-status agreement, the
+	// rotation gate (401/403/limit classes only) or the fail-fast advance
+	// (clientAttributableStatuses rides the STATUS, not this exclusion).
+	if isLocalValidationFailure(req.GetError()) {
 		return
 	}
 	status := req.GetHTTPStatus()

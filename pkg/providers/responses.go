@@ -310,7 +310,7 @@ func responsesItemsForMessage(msg *ChatMessage) []any {
 	case "tool":
 		return []any{responsesFunctionCallOutput{
 			Type:   "function_call_output",
-			CallID: msg.ToolCallID,
+			CallID: ToolCallIDValue(msg.ToolCallID),
 			Output: responsesMapToolOutput(msg.Content),
 		}}
 	case "assistant":
