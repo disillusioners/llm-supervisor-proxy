@@ -1310,7 +1310,7 @@ func (h *InternalHandler) convertRequest(body map[string]interface{}) (*provider
 					if ptr := providers.HydrateToolCallID(raw); ptr != nil {
 						msg.ToolCallID = ptr
 					} else if _, ok := raw.(string); !ok {
-						log.Printf("[WARN] [PROXY] discarded present-but-non-string tool_call_id at messages[%d] (got %T) — hydration would yield \"\"", msgIdx, raw)
+						log.Printf("[WARN] [PROXY] discarded present-but-non-string tool_call_id at messages[%d] role=%q (got %T) — discarded; the key is left absent", msgIdx, msg.Role, raw)
 					}
 				}
 				// Handle tool_calls in messages

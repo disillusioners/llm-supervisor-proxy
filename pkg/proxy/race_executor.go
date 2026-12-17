@@ -1799,7 +1799,7 @@ func convertToProviderRequest(body map[string]interface{}, model string) (*provi
 					if ptr := providers.HydrateToolCallID(raw); ptr != nil {
 						chatMsg.ToolCallID = ptr
 					} else if _, ok := raw.(string); !ok {
-						log.Printf("[WARN] [PROXY] discarded present-but-non-string tool_call_id at messages[%d] (got %T) — hydration would yield \"\"", msgIdx, raw)
+						log.Printf("[WARN] [PROXY] discarded present-but-non-string tool_call_id at messages[%d] role=%q (got %T) — discarded; the key is left absent", msgIdx, chatMsg.Role, raw)
 					}
 				}
 				// Handle reasoning_content for DeepSeek R1-style thinking models
