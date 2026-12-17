@@ -339,6 +339,110 @@ func TestToolCallBuffer_ScalarArgsFragmentIsNotComplete(t *testing.T) {
 	}
 }
 
+// TestToolCallBuffer_ScalarFragmentWithID_NeverMarkedEmitted — C1
+// (review fix iteration 2): Guard 1 is the ONLY guard that protects a
+// scalar argument fragment CARRYING an id. Every other Guard-1 test
+// asserts on emitted chunks, which Guard 2 also suppresses, so no test
+// could distinguish "not complete" from "complete but dropped" —
+// reverting Guard 1 alone left the package GREEN.
+//
+// This subtest therefore reads the BUFFER STATE (builders[0].hasEmitted
+// under the buffer's lock), so it detects the premature completion even
+// when the emission itself would be suppressed downstream:
+//
+//   - Guard 1 in place: the scalar fragment completes nothing → 0 chunks,
+//     hasEmitted == false; the full accumulated arguments are emitted
+//     exactly once at Flush, under the id.
+//   - Guard 1 reverted: the fragment IS complete → 1 chunk emitted
+//     immediately with the TRUNCATED arguments ("475075") under a VALID
+//     id (call_z) → hasEmitted == true → both assertions go red.
+func TestToolCallBuffer_ScalarFragmentWithID_NeverMarkedEmitted(t *testing.T) {
+	buffer := NewToolCallBuffer(1024*1024, "minimax-m2", "req-scalar-state")
+
+	// A slot WITH an id and a name whose first argument fragment is a
+	// JSON-valid scalar.
+	chunks := buffer.ProcessChunk([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_z","type":"function","function":{"name":"n","arguments":"475075"}}]}}]}`))
+	if calls := collectEmittedToolCalls(t, chunks); len(calls) != 0 {
+		t.Errorf("a JSON-valid scalar fragment must not complete a tool call; got %d emitted call(s) %+v", len(calls), calls)
+	}
+	buffer.mu.Lock()
+	builder, exists := buffer.builders[0]
+	hasEmitted := false
+	if exists {
+		hasEmitted = builder.hasEmitted
+	}
+	buffer.mu.Unlock()
+	if !exists {
+		t.Fatal("the slot must still exist after the scalar fragment")
+	}
+	if hasEmitted {
+		t.Errorf("builders[0].hasEmitted = true — the scalar fragment was treated as COMPLETE (Guard 1 reverted): the truncated arguments would be emitted under a valid id")
+	}
+
+	// The remaining fragment arrives; still nothing to emit.
+	chunks = buffer.ProcessChunk([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"-abc-123"}}]}}]}`))
+	if calls := collectEmittedToolCalls(t, chunks); len(calls) != 0 {
+		t.Errorf("an incomplete argument set must not be emitted; got %d emitted call(s) %+v", len(calls), calls)
+	}
+
+	// Flush: the FULL, un-truncated accumulation is emitted EXACTLY ONCE,
+	// under the id — never the head-only "475075".
+	flushed := buffer.Flush()
+	flushCalls := collectEmittedToolCalls(t, flushed)
+	if len(flushCalls) != 1 {
+		t.Fatalf("expected exactly 1 emitted tool call at flush, got %d: %+v", len(flushCalls), flushCalls)
+	}
+	if flushCalls[0].ID != "call_z" {
+		t.Errorf("expected the emitted call id %q, got %q", "call_z", flushCalls[0].ID)
+	}
+	if flushCalls[0].Arguments != "475075-abc-123" {
+		t.Errorf("expected the FULL accumulated arguments %q (never the head-truncated %q), got %q", "475075-abc-123", "475075", flushCalls[0].Arguments)
+	}
+}
+
+// TestToolCallBuffer_ArgsBeforeID_NotLost — O-1 (review fix iteration 2):
+// an args-before-id stream used to lose a REAL call. The arguments
+// completed first, the emission was dropped by the empty-id guard, and
+// the slot was marked hasEmitted — so when the id arrived later it could
+// never surface anything. The id-less slot must WAIT for its id and emit
+// exactly once AFTER the id arrives.
+//
+// Mutation-proven: removing the `builder.ID == ""` early-return from
+// isCompleteLocked turns the second assertion red (the call is emitted
+// and dropped before its id exists, then never emitted again).
+func TestToolCallBuffer_ArgsBeforeID_NotLost(t *testing.T) {
+	buffer := NewToolCallBuffer(1024*1024, "minimax-m2", "req-args-before-id")
+
+	// Delta 1: COMPLETE arguments, NO id yet.
+	chunks := buffer.ProcessChunk([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"bind","arguments":"{}"}}]}}]}`))
+	if calls := collectEmittedToolCalls(t, chunks); len(calls) != 0 {
+		t.Errorf("an id-less slot must wait for its id, not emit-then-drop; got %d emitted call(s) %+v", len(calls), calls)
+	}
+
+	// Delta 2: the id arrives.
+	chunks = buffer.ProcessChunk([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_z","type":"function"}]}}]}`))
+	calls := collectEmittedToolCalls(t, chunks)
+	if len(calls) != 1 {
+		t.Fatalf("expected the call to be emitted EXACTLY ONCE after its id arrives, got %d emitted call(s): %+v", len(calls), calls)
+	}
+	if calls[0].ID != "call_z" {
+		t.Errorf("expected the emitted call id %q, got %q", "call_z", calls[0].ID)
+	}
+	if calls[0].Name != "bind" {
+		t.Errorf("expected the emitted call name %q, got %q", "bind", calls[0].Name)
+	}
+	if calls[0].Arguments != "{}" {
+		t.Errorf("expected the emitted call arguments %q, got %q", "{}", calls[0].Arguments)
+	}
+
+	// Nothing is left for Flush — the call was already delivered.
+	flushed := buffer.Flush()
+	flushedCalls := collectEmittedToolCalls(t, flushed)
+	if len(flushedCalls) != 0 {
+		t.Errorf("the call was already emitted; Flush must not re-emit it: %+v", flushedCalls)
+	}
+}
+
 // TestToolCallBuffer_NeverEmitsEmptyID asserts the empty-id invariant on
 // BOTH emission paths (the streaming path and the flush path): a tool
 // call whose id is empty is never emitted.
@@ -380,6 +484,34 @@ func TestToolCallBuffer_NeverEmitsEmptyID(t *testing.T) {
 			t.Errorf("expected NO emitted tool call for an explicitly empty id, got %d: %+v", len(calls), calls)
 		}
 		assertNoEmptyID(t, calls, "explicitly empty id")
+	})
+
+	// O-1 keeps an id-less slot from completing during streaming, so the
+	// ONE streaming route that still emits an id-less builder is the
+	// buffer-overflow reset: it emits the accumulated head REGARDLESS of
+	// completeness and then rebuilds the slot (losing the id with it).
+	// This subtest keeps Guard 2 mutation-covered on that route — with
+	// Guard 2 reverted the overflow emission lands on the wire as
+	// "id":"" (and so does the post-reset remainder at Flush).
+	t.Run("overflow path", func(t *testing.T) {
+		buffer := NewToolCallBuffer(15, "minimax-m2", "req-empty-id-overflow")
+
+		// An id-less slot whose accumulated arguments overflow the limit
+		// (9 + 8 = 17 bytes > 15).
+		buffer.ProcessChunk([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\""}}]}}]}`))
+		chunks := buffer.ProcessChunk([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]}}]}`))
+		calls := collectEmittedToolCalls(t, chunks)
+		if len(calls) != 0 {
+			t.Errorf("expected NO emitted tool call for an id-less slot on the overflow path, got %d: %+v", len(calls), calls)
+		}
+		assertNoEmptyID(t, calls, "overflow path")
+
+		flushed := buffer.Flush()
+		flushCalls := collectEmittedToolCalls(t, flushed)
+		if len(flushCalls) != 0 {
+			t.Errorf("expected NO flushed tool call for the id-less overflow remainder, got %d: %+v", len(flushCalls), flushCalls)
+		}
+		assertNoEmptyID(t, flushCalls, "overflow path flush")
 	})
 }
 

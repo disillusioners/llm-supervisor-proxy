@@ -78,11 +78,17 @@ func validateToolCallIDs(messages []interface{}) error {
 		if role == "tool" {
 			raw, present := msg["tool_call_id"]
 			if !present {
-				return fmt.Errorf("%w: messages[%d]: role='tool' message has no tool_call_id — a tool result must carry the id of the tool call it answers", ErrInvalidToolCallID, i)
+				return fmt.Errorf("%w: messages[%d]: role='tool' message has NO tool_call_id — a tool result must carry the id of the tool call it answers", ErrInvalidToolCallID, i)
 			}
+			// Two distinct defects, two distinct messages: the sibling
+			// ensemble lane repairs poisoned histories from this string,
+			// so "empty" must never stand in for a non-string value.
 			id, ok := raw.(string)
-			if !ok || id == "" {
-				return fmt.Errorf("%w: messages[%d]: role='tool' message has an empty tool_call_id — a tool result must carry the id of the tool call it answers", ErrInvalidToolCallID, i)
+			if !ok {
+				return fmt.Errorf("%w: messages[%d]: role='tool' message has a NON-STRING tool_call_id (got %T) — a tool result must carry the id of the tool call it answers", ErrInvalidToolCallID, i, raw)
+			}
+			if id == "" {
+				return fmt.Errorf("%w: messages[%d]: role='tool' message has an EMPTY tool_call_id — a tool result must carry the id of the tool call it answers", ErrInvalidToolCallID, i)
 			}
 		}
 
@@ -108,7 +114,7 @@ func validateToolCallIDs(messages []interface{}) error {
 			// phantom shape this validation exists to stop. An id that is
 			// merely ABSENT stays untouched (see the doc comment above).
 			if id, ok := raw.(string); !ok || id == "" {
-				return fmt.Errorf("%w: messages[%d].tool_calls[%d]: tool call id must be a non-empty string (got %T) — a non-string or empty id hydrates to \"\" and reaches the upstream as an unpairable tool call", ErrInvalidToolCallID, i, j, raw)
+				return fmt.Errorf("%w: messages[%d].tool_calls[%d]: assistant tool call id must be a non-empty string (got %T) — a non-string or empty id hydrates to \"\" and reaches the upstream as an unpairable tool call", ErrInvalidToolCallID, i, j, raw)
 			}
 		}
 	}

@@ -1343,7 +1343,14 @@ func (c *raceCoordinator) execute(req *upstreamRequest) {
 		// already flowed through here. Mid-attempt cancels surface as
 		// ctx.Err()/context.Canceled through executeRequest and land
 		// here too (accepted transient unpin, design §8.12).
-		if c.cfg.stickyActive(c.conversationKey) {
+		//
+		// #5 (toolcall-buffer-integrity): a LOCAL tool-call-id rejection
+		// is client-attributable — no upstream was contacted, so the
+		// failure says NOTHING about the recorded winner's health.
+		// Unpinning it would discard a healthy binding over a payload no
+		// upstream ever saw (the same mis-attribution class the D-1
+		// meter exclusion closed). Every other failure still invalidates.
+		if c.cfg.stickyActive(c.conversationKey) && !isLocalValidationFailure(req.GetError()) {
 			c.sticky.InvalidateOnFailure(c.conversationKey, req.modelID)
 		}
 		// race-error-reason-classification — the [RACE] log line and the

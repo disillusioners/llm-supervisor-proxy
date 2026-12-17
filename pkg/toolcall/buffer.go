@@ -274,6 +274,19 @@ func (b *ToolCallBuffer) isCompleteLocked(idx int) bool {
 		return false
 	}
 
+	// O-1 (toolcall-buffer-integrity): an ID-LESS slot is never complete
+	// during streaming. The args-before-id delta ordering otherwise
+	// completes the call, emits it through emitToolCall, is DROPPED by
+	// the empty-id guard and is marked hasEmitted — a REAL call lost with
+	// nothing on the wire and nothing emitted, ever. Waiting for the id
+	// keeps the call alive until its identity arrives; an id-less slot is
+	// dropped only at Flush/overflow (the Guard-2 paths). Wire-identical
+	// for every id-first stream (the id always precedes the arguments on
+	// the OpenAI/MiniMax wire).
+	if builder.ID == "" {
+		return false
+	}
+
 	var js interface{}
 	if err := json.Unmarshal([]byte(args), &js); err != nil {
 		return false

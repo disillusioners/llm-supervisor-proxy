@@ -149,6 +149,42 @@ func TestValidateToolCallIDs(t *testing.T) {
 	}
 }
 
+// TestValidateToolCallIDs_MessageWording pins the DEFECT DESCRIPTION: the
+// client-visible message is what the sibling ensemble lane repairs
+// poisoned histories from, so a NON-STRING id must never be reported as
+// "empty" (and the location must name the role/index/field).
+func TestValidateToolCallIDs_MessageWording(t *testing.T) {
+	t.Run("tool role, non-string id", func(t *testing.T) {
+		err := validateToolCallIDs([]interface{}{map[string]interface{}{"role": "tool", "tool_call_id": 42}})
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if strings.Contains(err.Error(), "EMPTY tool_call_id") {
+			t.Errorf("a NON-STRING tool_call_id must not be reported as EMPTY: %s", err)
+		}
+		// The type is named as the CALLER'S value type — the wire path
+		// (JSON) yields float64, a Go-built map yields int; the
+		// coordinator-level test pins the wire types.
+		if want := fmt.Sprintf("got %T", 42); !strings.Contains(err.Error(), want) {
+			t.Errorf("the message must name the actual value type (%q), got: %s", want, err)
+		}
+		if !strings.Contains(err.Error(), "messages[0]") || !strings.Contains(err.Error(), "role='tool'") {
+			t.Errorf("the message must pinpoint the role and the message index, got: %s", err)
+		}
+		t.Logf("CLIENT-VISIBLE 400 MESSAGE (tool-role arm, non-string id): %s", err)
+	})
+
+	t.Run("tool role, missing id", func(t *testing.T) {
+		err := validateToolCallIDs([]interface{}{map[string]interface{}{"role": "tool", "content": "ok"}})
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if !strings.Contains(err.Error(), "NO tool_call_id") || !strings.Contains(err.Error(), "messages[0]") {
+			t.Errorf("the message must distinguish a MISSING id and pinpoint the index, got: %s", err)
+		}
+	})
+}
+
 // ── the converter (the detection point) ──────────────────────────────────
 
 func TestConvertToProviderRequest_RejectsUnpairableToolCallID(t *testing.T) {
@@ -331,6 +367,10 @@ func TestRaceCoordinator_UnpairableToolCallID_Returns400(t *testing.T) {
 	if !strings.Contains(errInfo.Message, "tool_call_id") {
 		t.Errorf("the error message must name the offending field, got: %s", errInfo.Message)
 	}
+	// The client-visible string verbatim — the sibling ensemble lane
+	// repairs poisoned histories from it, so the location must survive
+	// intact (no truncation cuts the messages[N] pointer).
+	t.Logf("CLIENT-VISIBLE 400 MESSAGE (tool-role arm): %s", errInfo.Message)
 	if got := atomic.LoadInt32(&hits); got != 0 {
 		t.Errorf("upstream hit count = %d, want 0 (a locally-rejected request must not reach an upstream)", got)
 	}
@@ -424,6 +464,10 @@ func TestRaceCoordinator_NonStringToolCallID_Returns400(t *testing.T) {
 			if !strings.Contains(errInfo.Message, "tool call id") {
 				t.Errorf("the error message must name the offending field, got: %s", errInfo.Message)
 			}
+			// The client-visible string verbatim for THIS id shape — the
+			// message must describe what was actually sent (42/null/{}/true),
+			// never a generic "empty".
+			t.Logf("CLIENT-VISIBLE 400 MESSAGE (assistant arm, id=%s): %s", tc.rawID, errInfo.Message)
 			if got := atomic.LoadInt32(&hits); got != 0 {
 				t.Errorf("upstream hit count = %d, want 0", got)
 			}
