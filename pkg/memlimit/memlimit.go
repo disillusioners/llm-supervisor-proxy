@@ -192,6 +192,7 @@ func parseByteCount(s string) (int64, bool) {
 // formatBytes renders a byte count with the largest exact binary
 // suffix (TiB/GiB/MiB/KiB), falling back to a raw "B" count — e.g.
 // 1073741824 → "1GiB", 268435456 → "256MiB", 12345 → "12345B".
+// Purely presentational — no I/O and no state; the caller owns the value.
 func formatBytes(n int64) string {
 	for _, u := range []struct {
 		div  int64
