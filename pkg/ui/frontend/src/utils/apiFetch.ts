@@ -27,8 +27,21 @@
 // cooldown, the probe exemption, the one-shot reload and the SSE loop
 // break are untouched; dormant mode never touches the counter (it
 // never redirects).
+//
+// AR-44 (this commission): the EDGE world (the ingress oauth2-proxy in
+// front of the primary host) cannot use the 401 path at all — it
+// answers every /fe/api/* request with a 302 to the IdP, which the
+// browser follows cross-origin, so the fetch REJECTS with a TypeError
+// instead of answering 401. The FE would therefore sit there silently
+// stale. The edge recovery below turns that rejection into ONE
+// full-page reload (the browser re-navigates, the ingress re-runs its
+// sign-in and returns the user to the same URL through its own `rd`),
+// bounded by the SAME storm breaker and single-flighted so a burst of
+// concurrent failures produces exactly ONE reload.
 import { authState } from '../hooks/useAuth';
 import { AUTH_ME_PATH } from './authProbe';
+import { detectEdgeAuthWall } from './edgeWall';
+import type { EdgeWallVerdict } from './edgeWall';
 import {
   isRedirectStormTripped,
   showRedirectStormError,
@@ -39,6 +52,16 @@ const LOGIN_PATH = '/oauth2/start';
 const LATCH_COOLDOWN_MS = 8000; // AR-42: the latch re-arms after a cooldown
 let redirectInitiated = false;
 let redirectAt = 0;
+
+/**
+ * The FE API surface — the only paths the edge recovery may act on.
+ *
+ * The SPA talks to the backend exclusively under /fe/api (hooks/useApi
+ * `API_BASE`, the identity probe utils/authProbe, the event stream
+ * hooks/useEvents), so a rejection on any other path is NOT the edge
+ * auth wall and must never trigger a page reload.
+ */
+const FE_API_PREFIX = '/fe/api/';
 
 export function authRedirectTarget(): string {
   const rd = `${window.location.pathname}${window.location.search}`;
@@ -87,6 +110,28 @@ function probeUrlCandidate(input: RequestInfo | URL): string | null {
 }
 
 /**
+ * Is this request one the edge recovery may act on — a SAME-ORIGIN
+ * /fe/api/* path?
+ *
+ * A cross-origin failure (an upstream the SPA calls directly) is NOT
+ * the edge auth wall and must never trigger a page reload; a path
+ * outside the FE API surface is likewise not ours.
+ */
+export function isFeApiRequest(input: RequestInfo | URL): boolean {
+  const raw = probeUrlCandidate(input);
+  if (raw === null) return false;
+  const origin = currentOrigin();
+  let parsed: URL;
+  try {
+    parsed = origin ? new URL(raw, origin) : new URL(raw);
+  } catch {
+    return false; // unparseable -> not ours
+  }
+  if (origin !== '' && parsed.origin !== origin) return false; // cross-origin
+  return parsed.pathname.startsWith(FE_API_PREFIX);
+}
+
+/**
  * The probe exemption predicate — is this request the identity probe?
  *
  * Matched by the PARSED PATHNAME against the SHARED AUTH_ME_PATH
@@ -121,7 +166,12 @@ export function isAuthProbe(input: RequestInfo | URL): boolean {
   return parsed.pathname === AUTH_ME_PATH && parsed.origin === origin;
 }
 
-/** AR-43: the shared one-shot reload primitive (at most once per page load). */
+/**
+ * AR-43: the shared one-shot reload primitive (at most once per page
+ * load). The navigation-aware entry point is performReload() — it adds
+ * the AR-42 latch and the S10 hop counter (AR-44) on top of this
+ * one-shot.
+ */
 let reloadIssued = false;
 export function reloadOnce(): void {
   if (reloadIssued) return;
@@ -136,6 +186,87 @@ export function resetReloadOnce(): void {
 
 export function looksLikeCrossOriginRejection(err: unknown): boolean {
   return err instanceof TypeError;
+}
+
+// ---------------------------------------------------------------------------
+// AR-44 — the edge-mode recovery (the ingress oauth2-proxy world).
+//
+// The internal world answers an expired session with a 401 JSON body,
+// so the 401 -> login redirect above IS the recovery. The EDGE world
+// cannot use it: the ingress answers EVERY /fe/api/* request with a
+// 302 to the IdP. The browser follows it cross-origin, the IdP answers
+// without a CORS grant for this origin, and the fetch REJECTS with a
+// TypeError — the FE never sees a 401, so the redirect path cannot fire
+// and the UI silently goes stale.
+//
+// The recovery is ONE full-page reload: the browser re-navigates to the
+// same URL, the ingress sees the expired session and sends the user
+// through its own sign-in (its `rd` parameter returns them to the same
+// URL), and the SPA boots with a fresh session.
+//
+// Three properties keep it safe:
+//
+//   1. SINGLE-FLIGHT — the verdict is probed once per page load and a
+//      burst of N concurrent failures shares it; the AR-43 one-shot
+//      reload allows exactly ONE reload per page load.
+//   2. BOUNDED — the reload is a hop in the SHARED redirect-storm
+//      breaker (utils/redirectStorm): after 3 hops the cycle is ABORTED
+//      and the visible banner is surfaced instead of another reload.
+//   3. DISCRIMINATED — a plain network outage must NOT reload. The
+//      verdict comes from a manual-redirect re-request of the SAME url:
+//      the server's answer is observable WITHOUT following it to the
+//      IdP. A redirect answer ('opaqueredirect') means the edge walled
+//      us; a normal answer (the internal 401, a 200, ...) means the
+//      server answered and the failure was something else; a rejected
+//      request means the server never answered at all — a network
+//      outage. `navigator.onLine === false` short-circuits the probe
+//      entirely (no request at all while the browser knows it is
+//      offline).
+// ---------------------------------------------------------------------------
+
+// The in-flight recovery decision (single-flighted per page load).
+let edgeRecoveryInFlight: Promise<EdgeWallVerdict> | null = null;
+
+/**
+ * The edge-mode recovery decision — ONE verdict and, when the edge
+ * really walled us, ONE full-page reload.
+ *
+ * The decision is single-flighted per page load: a burst of N
+ * concurrent failures shares it, and the AR-43 one-shot reload allows
+ * exactly ONE reload per page load. The reload is a hop in the SHARED
+ * storm breaker: after 3 hops the cycle is ABORTED and the visible
+ * banner is surfaced instead.
+ *
+ * Resolves with the verdict so the SSE path can decide whether to stop
+ * its reconnect loop (a wall means the stream will not come back
+ * without a re-authentication).
+ */
+export function requestEdgeRecovery(url: string): Promise<EdgeWallVerdict> {
+  if (edgeRecoveryInFlight === null) {
+    edgeRecoveryInFlight = detectEdgeAuthWall(url)
+      .then((verdict) => {
+        edgeRecoveryInFlight = null;
+        if (verdict !== 'wall') return verdict;
+        // A walled edge: reload so the ingress can re-authenticate the
+        // tab. performReload applies the one-shot + the shared hop
+        // bookkeeping (the breaker aborts the cycle after 3 hops).
+        performReload();
+        return verdict;
+      })
+      .catch(() => {
+        // The decision never rejects by construction — but a throw in
+        // the reload path must never become an unhandled rejection
+        // (the REST caller fires and forgets).
+        edgeRecoveryInFlight = null;
+        return 'offline' as EdgeWallVerdict;
+      });
+  }
+  return edgeRecoveryInFlight;
+}
+
+/** Test hook — resets the in-flight recovery decision. */
+export function resetEdgeWallRecovery(): void {
+  edgeRecoveryInFlight = null;
 }
 
 /**
@@ -163,17 +294,58 @@ async function resolveEnabled(): Promise<boolean> {
  * counter has already burned the threshold hops, the redirect cycle is
  * ABORTED (no navigation, no counter increment) and the visible,
  * dismissible error banner is surfaced instead.
+ *
+ * AR-44: the edge-mode recovery reload is a navigation too, so it goes
+ * through the SAME bookkeeping (beginAuthNavigation) — one latch, one
+ * hop counter, one breaker, for every navigation the auth machinery
+ * initiates.
  */
 export function redirectToLogin(): void {
+  if (!beginAuthNavigation()) return;
+  window.location.assign(authRedirectTarget());
+}
+
+/**
+ * The shared navigation bookkeeping — the AR-42 latch and the S10 hop
+ * counter, in one place.
+ *
+ * Returns false when the navigation is NOT allowed:
+ *   - the per-tab breaker has already burned its hops (the visible,
+ *     dismissible banner is surfaced instead — S10); or
+ *   - a navigation was already initiated inside the cooldown window
+ *     (AR-42: at most ONE navigation per 8 s).
+ *
+ * On success the caller owns the navigation; the hop counter has
+ * already been advanced so a cycle that spans page loads is bounded.
+ */
+function beginAuthNavigation(): boolean {
   if (isRedirectStormTripped()) {
     showRedirectStormError();
-    return;
+    return false;
   }
-  if (latchArmed()) return;
+  if (latchArmed()) return false;
   redirectInitiated = true;
   redirectAt = Date.now();
   incrementRedirectHopCount();
-  window.location.assign(authRedirectTarget());
+  return true;
+}
+
+/**
+ * The ONE reload primitive — the AR-43 one-shot (at most once per page
+ * load) plus the shared navigation bookkeeping, so a recovery reload is
+ * a hop in the SAME storm breaker as the internal login redirect and is
+ * bounded by it (AR-44: after 3 hops the cycle is ABORTED and the
+ * visible banner is surfaced instead of another reload).
+ *
+ * Returns true when a reload was actually issued.
+ */
+export function performReload(): boolean {
+  // The AR-43 one-shot already fired in this page load — do not spend a
+  // hop on a reload that will never happen.
+  if (reloadIssued) return false;
+  if (!beginAuthNavigation()) return false;
+  reloadOnce();
+  return true;
 }
 
 export async function guardedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -190,7 +362,27 @@ export async function guardedFetch(input: RequestInfo | URL, init?: RequestInit)
     // TypeError path stays non-reloading even under a persistent backend
     // outage (no reload loop). See plan §9.5 criterion 1.
     const isGet = !init?.method || init.method.toUpperCase() === 'GET';
-    if (authState.isEnabledResolved() && isGet && looksLikeCrossOriginRejection(err)) reloadOnce();
+    if (isGet && looksLikeCrossOriginRejection(err)) {
+      if (authState.isEnabledResolved()) {
+        // The internal mode is in charge: the EXISTING AR-43/B2 one-shot
+        // reload (now sharing the navigation bookkeeping — the storm
+        // breaker bounds a reload cycle exactly like a redirect cycle).
+        performReload();
+      } else if (!authState.isEnabledKnown()) {
+        // AR-44: the mode is UNKNOWN — the probe never answered. In the
+        // edge world that means the ingress walled the probe as well: ask
+        // the wall detector whether the server answered with a redirect
+        // and, if it did, reload ONCE so the edge can re-authenticate
+        // the tab. A plain network outage keeps the ordinary error
+        // handling (the detector answers 'offline').
+        if (isFeApiRequest(input)) {
+          const url = probeUrlCandidate(input);
+          if (url !== null) void requestEdgeRecovery(url);
+        }
+      }
+      // A KNOWN dormant mode (enabled:false) never reloads and never
+      // redirects — the shipped default stays provably inert.
+    }
     throw err;
   }
   if (res.status === 401 && !isAuthProbe(input)) {

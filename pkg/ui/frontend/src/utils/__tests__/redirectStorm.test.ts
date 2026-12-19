@@ -33,9 +33,19 @@ import {
   dormantProbeResponse,
   installAuthWire,
   jsonResponse,
+  manualRedirectResponse,
 } from './authProbeMocks';
 
 const realFetch = globalThis.fetch;
+
+/**
+ * Drain the microtask queue — the edge recovery is asynchronous (it
+ * re-requests the failing path to find out whether the ingress walled
+ * it), so the reload lands a few promise hops after the rejection.
+ */
+async function drain(): Promise<void> {
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+}
 
 /**
  * Simulate a PAGE LOAD: a fresh module state (the AR-42 redirect latch,
@@ -277,5 +287,58 @@ describe('S10 — the redirect-storm breaker', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  // ---- AR-44: the edge-mode RECOVERY RELOAD is a hop in this breaker ----
+  //
+  // The edge (oauth2-proxy) world cannot use the 401 -> login redirect:
+  // the ingress answers with a 302 to the IdP, so the fetch rejects and
+  // the recovery is a full-page reload. The reload navigates exactly
+  // like the redirect does, so it MUST be bounded by the SAME per-tab
+  // counter — otherwise a session that never recovers would reload the
+  // tab forever.
+  it('the edge-mode recovery RELOAD is a hop in the SAME breaker — 3 reloads, then the cycle is aborted', async () => {
+    // The edge wire: every request is walled by the ingress and the
+    // manual-redirect re-request is answered with the ingress redirect.
+    installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      throwing: () => {
+        throw new TypeError('Failed to fetch');
+      },
+      wall: () => manualRedirectResponse(),
+    });
+    const reloadSpy = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+
+    let page = await loadPage();
+    const STORAGE_KEY = page.redirectStorm.REDIRECT_STORM_STORAGE_KEY;
+    const THRESHOLD = page.redirectStorm.REDIRECT_STORM_THRESHOLD;
+
+    for (let hop = 0; hop < THRESHOLD; hop++) {
+      // A fresh page load: the module state is NEW (the one-shot reload
+      // latch is re-armed), the TAB storage is NOT.
+      page = await loadPage();
+      // The request is walled: it rejects (the guard re-throws it) and
+      // the recovery reload fires in the background.
+      await expect(page.apiFetch.guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+      expect(reloadSpy).toHaveBeenCalledTimes(hop + 1);
+      // The reload is a HOP: the counter advances exactly like the
+      // login redirect does.
+      expect(page.redirectStorm.getRedirectHopCount()).toBe(hop + 1);
+      expect(sessionStorage.getItem(STORAGE_KEY)).toBe(String(hop + 1));
+    }
+
+    expect(page.redirectStorm.isRedirectStormTripped()).toBe(true);
+
+    // The 4th page load: the breaker ABORTS the cycle — no reload.
+    page = await loadPage();
+    await expect(page.apiFetch.guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+    await drain();
+    expect(reloadSpy).toHaveBeenCalledTimes(THRESHOLD); // NOT incremented
+    expect(page.redirectStorm.getRedirectHopCount()).toBe(THRESHOLD);
+    expect(sessionStorage.getItem(STORAGE_KEY)).toBe(String(THRESHOLD)); // untouched
+    // ...and the operator sees the visible error state.
+    expect(page.redirectStorm.redirectStormErrorVisible()).toBe(true);
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
   });
 });

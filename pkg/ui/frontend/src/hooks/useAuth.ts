@@ -125,6 +125,24 @@ export const authState = {
   isEnabledResolved(): boolean {
     return resolvedEnabled === true;
   },
+  /**
+   * The TRI-STATE, read by the edge recovery (utils/apiFetch).
+   *
+   *   isEnabledResolved() -> true  : internal mode is in charge.
+   *   isEnabledResolved() -> false : the probe answered EXPLICITLY —
+   *                               enabled:false, i.e. DORMANT mode.
+   *   isEnabledKnown()    -> false : UNKNOWN — never probed, timed out
+   *                               (AR-16), or walled by the edge.
+   *
+   * `isEnabledResolved()` alone cannot tell "dormant" from "unknown",
+   * and the two need OPPOSITE answers: a dormant deployment must never
+   * reload (it is the shipped default and has no auth at all), while an
+   * unknown one may be the edge auth wall — the case the recovery
+   * reload exists for.
+   */
+  isEnabledKnown(): boolean {
+    return resolvedEnabled !== null;
+  },
   /** Publish an explicit mode answer (called by the hook once the probe resolves). */
   setEnabled(enabled: boolean): void {
     resolvedEnabled = enabled;

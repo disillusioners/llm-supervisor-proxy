@@ -19,6 +19,7 @@ import { useAuth, authState } from '../useAuth';
 import {
   anonymousProbeResponse,
   authenticatedProbeResponse,
+  dormantProbeResponse,
   hangingProbeResponse,
   installAuthWire,
   probeCallCount,
@@ -179,5 +180,55 @@ describe('useAuth — the one-shot identity probe', () => {
     } finally {
       window.removeEventListener('unhandledrejection', onUnhandled);
     }
+  });
+
+  // ---- the tri-state the edge recovery reads (AR-44) ----
+  //
+  // `isEnabledResolved()` cannot tell DORMANT (an explicit enabled:false
+  // — the shipped default, which must never reload) from UNKNOWN (never
+  // probed / timed out / walled by the edge — the case the recovery
+  // reload exists for). `isEnabledKnown()` is the discriminator.
+  it('the tri-state: an explicit DORMANT answer is KNOWN (and never "enabled")', async () => {
+    installAuthWire({ probe: () => dormantProbeResponse() });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.enabled).toBe(false);
+    expect(authState.isEnabledResolved()).toBe(false);
+    expect(authState.isEnabledKnown()).toBe(true); // KNOWN, dormant
+  });
+
+  it('the tri-state: an UNKNOWN probe is NOT known — the recovery may act on it', async () => {
+    installAuthWire({ probe: () => unparseableProbeResponse() });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.enabled).toBe(false);
+    expect(authState.isEnabledResolved()).toBe(false);
+    expect(authState.isEnabledKnown()).toBe(false); // UNKNOWN
+  });
+
+  it('the tri-state: a rejected probe (the edge walled it) stays UNKNOWN', async () => {
+    installAuthWire({ probe: () => Promise.reject(new TypeError('Failed to fetch')) });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.loading).toBe(false);
+    expect(authState.isEnabledResolved()).toBe(false);
+    expect(authState.isEnabledKnown()).toBe(false); // UNKNOWN — the walled case
+  });
+
+  it('the tri-state: an explicit ENABLED answer is known and enabled', async () => {
+    installAuthWire({ probe: () => authenticatedProbeResponse() });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.enabled).toBe(true);
+    expect(authState.isEnabledResolved()).toBe(true);
+    expect(authState.isEnabledKnown()).toBe(true);
   });
 });

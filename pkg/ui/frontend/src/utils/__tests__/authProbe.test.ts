@@ -22,6 +22,7 @@ import {
   authenticatedProbeResponse,
   dormantProbeResponse,
   jsonResponse,
+  manualRedirectResponse,
   textResponse,
   unparseableProbeResponse,
 } from './authProbeMocks';
@@ -95,5 +96,45 @@ describe('authProbe — the shared identity-probe contract', () => {
   it('a status that is neither 200 nor 401 is `not-in-charge` (the internal mode is not in charge)', async () => {
     expect((await parseAuthProbeResponse(jsonResponse({}, 404))).kind).toBe('not-in-charge');
     expect((await parseAuthProbeResponse(jsonResponse({}, 500))).kind).toBe('not-in-charge');
+  });
+
+  // ---- AR-44: the edge recovery adds NO new endpoint ----
+  //
+  // The fence of this commission: no new backend route, no change to the
+  // session contract. The edge-wall probe re-requests the very path that
+  // failed (with `redirect: 'manual'`), so the endpoint inventory of the
+  // FE is unchanged — the ONE shared probe path is still the only
+  // identity endpoint the SPA knows about.
+  it('AR-44: the edge recovery introduces NO new endpoint — it re-requests the FAILING path', async () => {
+    const apiFetch = await import('../apiFetch');
+    const edgeWall = await import('../edgeWall');
+    const seen: string[] = [];
+    const realFetch = globalThis.fetch;
+    (globalThis as { fetch: typeof fetch }).fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      seen.push(typeof input === 'string' ? input : String(input));
+      // The manual-redirect re-request is answered with the ingress
+      // redirect (the edge wall).
+      if (init?.redirect === 'manual') return manualRedirectResponse();
+      throw new TypeError('Failed to fetch');
+    }) as unknown as typeof fetch;
+    edgeWall.resetEdgeWallDetector();
+    apiFetch.resetEdgeWallRecovery();
+    try {
+      await apiFetch.guardedFetch('/fe/api/models').catch(() => undefined);
+      for (let i = 0; i < 40; i++) await Promise.resolve();
+
+      // The re-request hit the SAME path — no new route was invented.
+      expect(seen).toContain('/fe/api/models');
+      expect(seen.every((u) => u.startsWith('/fe/api/'))).toBe(true);
+      // ...and the ONE identity endpoint is still the shared constant.
+      expect(AUTH_ME_PATH).toBe('/fe/api/auth/me');
+    } finally {
+      edgeWall.resetEdgeWallDetector();
+      apiFetch.resetEdgeWallRecovery();
+      (globalThis as { fetch: typeof fetch }).fetch = realFetch;
+    }
   });
 });

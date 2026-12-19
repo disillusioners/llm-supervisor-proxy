@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import type { Event, EventType } from '../types';
-import { redirectToLogin } from '../utils/apiFetch';
+import { redirectToLogin, requestEdgeRecovery } from '../utils/apiFetch';
 // AR-15: the bounded auth probe inside the onerror arm uses the SAME
 // budget as the one-shot probe — ONE shared constant (utils/authProbe),
 // so the two probes cannot drift apart (tidier item #6).
@@ -11,6 +11,11 @@ const MAX_EVENTS_PER_REQUEST = 500;
 const MAX_REQUESTS_IN_MAP = 100;
 const RECONNECT_BASE_DELAY = 1000; // 1 second
 const RECONNECT_MAX_DELAY = 30000; // 30 seconds
+
+// The event-stream path — also the URL the edge-wall probe re-requests
+// when the stream dies (AR-44): it is a /fe/api/* path like every other
+// SPA request, so the ingress answers it exactly the same way.
+const SSE_PATH = '/fe/api/events';
 
 // Connection state type
 export type ConnectionState = 'connecting' | 'connected' | 'disconnected';
@@ -116,7 +121,7 @@ function createEventSource() {
   isConnecting = true;
   notifyStateListeners('connecting');
 
-  const es = new EventSource('/fe/api/events');
+  const es = new EventSource(SSE_PATH);
 
   es.onopen = () => {
     reconnectAttempts = 0;
@@ -158,9 +163,33 @@ function createEventSource() {
         .catch(() => {
           // AR-15: a FAILED/TIMED-OUT probe must still reconnect.
           clearTimeout(timer);
-          // #39: the probe path is chatter, not an error — the reconnect
-          // stays on the existing backoff, but WITHOUT the warning.
-          scheduleReconnect({ quiet: true });
+          // AR-44: the probe could not confirm anything — the identity
+          // probe is walled by the edge (the ingress redirected it to the
+          // IdP, so it never answered) or the network is down. The
+          // SHARED recovery decision tells the two apart: a walled probe
+          // stops the reconnect loop and lets the edge re-authenticate
+          // the tab (ONE reload, bounded by the storm breaker); a network
+          // outage keeps the ordinary backoff.
+          requestEdgeRecovery(SSE_PATH)
+            .then((verdict) => {
+              if (verdict === 'wall') {
+                // The stream will not come back without a
+                // re-authentication: the reload is on its way (or the
+                // storm breaker aborted the cycle and surfaced the
+                // banner). Stop the loop — a reconnect would only spin.
+                stopReconnectLoop();
+                return;
+              }
+              // #39: the probe path is chatter, not an error — the
+              // reconnect stays on the existing backoff, but WITHOUT the
+              // warning.
+              scheduleReconnect({ quiet: true });
+            })
+            .catch(() => {
+              // The recovery decision itself failed (it never rejects by
+              // construction) — fall back to the ordinary backoff.
+              scheduleReconnect({ quiet: true });
+            });
         });
     }
   };
