@@ -15,9 +15,11 @@
 // rejection that surfaces after the probe resolved enabled:true triggers
 // the existing one-shot page reload (now sharing the navigation
 // bookkeeping — the storm breaker bounds a reload cycle exactly like a
-// redirect cycle). Before/without that resolution a rejection surfaces
-// as a plain error (no reload). The edge counterpart of this recovery
-// is AR-44 below.
+// redirect cycle). When the probe has NOT resolved enabled:true, a
+// /fe/api GET rejection is not a plain error any more (C1): it asks the
+// edge-wall detector whether the ingress answered with a redirect and
+// reloads only on a POSITIVE wall verdict (the AR-44 counterpart below);
+// a normal probe answer or a network outage keeps the plain-error path.
 //
 // S10 (review item): even the per-page-load latch above cannot stop a
 // loop that spans page loads (401 -> /oauth2/start -> callback -> SPA
@@ -277,9 +279,10 @@ async function resolveEnabled(): Promise<boolean> {
  * allow a double navigation (AR-15).
  *
  * S10: this is the hop counter's single choke point. When the per-tab
- * record has already burned the threshold hops, the redirect cycle is
- * ABORTED (no navigation, no counter increment) and the visible,
- * dismissible error banner is surfaced instead.
+ * record has already burned the threshold hops, auth navigations are
+ * PAUSED (a rate limiter: at most REDIRECT_STORM_THRESHOLD per window,
+ * no navigation, no counter increment) and the visible, dismissible
+ * error banner is surfaced meanwhile.
  *
  * AR-44: the edge-mode recovery reload is a navigation too, so it goes
  * through the SAME bookkeeping (beginAuthNavigation) — one latch, one
@@ -318,8 +321,9 @@ function beginAuthNavigation(): boolean {
  * The ONE reload primitive — the AR-43 one-shot (at most once per page
  * load) plus the shared navigation bookkeeping, so a recovery reload is
  * a hop in the SAME storm breaker as the internal login redirect and is
- * bounded by it (AR-44: after 3 hops the cycle is ABORTED and the
- * visible banner is surfaced instead of another reload).
+ * bounded by it (AR-44: once the window is full the navigation is
+ * PAUSED and the visible banner is surfaced instead of another reload;
+ * the budget re-opens as the oldest hop ages out).
  *
  * Returns true when a reload was actually issued.
  */
@@ -339,13 +343,14 @@ export async function guardedFetch(input: RequestInfo | URL, init?: RequestInit)
     res = await fetch(input, init);
   } catch (err) {
     // AR-43/B2: the reload fires ONLY when the auth probe has RESOLVED
-    // to enabled:true AND the failing request is a GET (the reload path
-    // is GET-only — a POST/PUT/DELETE rejection must surface as a normal
-    // error, never a page reload). Before/without that resolution a
-    // rejection surfaces as a plain error (no reload) — dormant mode is
-    // provably inert: the dormant probe answers enabled:false, so the
-    // TypeError path stays non-reloading even under a persistent backend
-    // outage (no reload loop). See plan §9.5 criterion 1.
+    // to enabled:true (the internal mode is in charge) AND the failing
+    // request is a GET (the reload path is GET-only — a POST/PUT/DELETE
+    // rejection must surface as a normal error, never a page reload).
+    // Without that resolution a /fe/api GET rejection goes to the
+    // edge-wall detector instead (C1 below): dormant mode is provably
+    // inert for a plain outage — a dormant probe answered normally, so
+    // the detector answers 'reachable'/'offline' and nothing reloads.
+    // See plan §9.5 criterion 1.
     if (isGet && looksLikeCrossOriginRejection(err)) {
       if (authState.isEnabledResolved()) {
         // The internal mode is in charge: the EXISTING AR-43/B2 one-shot

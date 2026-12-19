@@ -88,15 +88,12 @@ function startProbe(): Promise<AuthMeResponse | null> {
     .then((res) => {
       if (res !== null) {
         resolvedEnabled = res.enabled;
-        // S10: a legitimately completed redirect cycle clears the storm
-        // breaker — an authenticated probe means the login flow SUCCEEDED,
-        // so the per-tab hop counter starts fresh for any future session
-        // expiry. Dormant / anonymous / UNKNOWN answers never touch it.
-        // S1: do NOT clear the breaker on a healthy boot. The window
-      // (REDIRECT_STORM_WINDOW_MS) is what restores the budget; clearing
-      // here re-armed the internal cross-load loop (a persistent TypeError
-      // -> reload cycle whose boot probe always answers authenticated:true
-      // was unbounded across page loads).
+        // S1: the storm breaker is deliberately NOT cleared on a healthy
+        // boot. The sliding window (REDIRECT_STORM_WINDOW_MS) is what
+        // restores the budget; clearing here re-armed the internal
+        // cross-load loop (a persistent TypeError -> reload cycle whose
+        // boot probe always answers authenticated:true was unbounded
+        // across page loads).
       } else {
         // AR-16: a timeout/failure is never cached — the next probe
         // (e.g. the next 401-driven isEnabled()) re-fetches.

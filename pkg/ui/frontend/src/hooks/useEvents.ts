@@ -199,7 +199,7 @@ function createEventSource() {
               if (isTerminalRecoveryVerdict(verdict)) {
                 // The stream will not come back without a
                 // re-authentication: the reload is on its way (or the
-                // storm breaker aborted the cycle and surfaced the
+                // storm breaker paused the cycle and surfaced the
                 // banner). Stop the loop — a reconnect would only spin.
                 notifyStateListeners('disconnected');
                 stopReconnectLoop(es);

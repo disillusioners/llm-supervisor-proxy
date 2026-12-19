@@ -9,10 +9,12 @@
 // sessionStorage that survives page loads within the tab: every
 // auth-navigation initiation (the internal login redirect AND the AR-44
 // edge recovery reload) records a hop, and once hops fill up inside the
-// window the cycle is ABORTED — no further navigation, and a visible,
-// dismissible error banner is surfaced instead (a plain message the
-// operator can read; no new dependency, no component library — the
-// Toast idiom is a Preact component wired through SettingsPage, which
+// window further navigations are PAUSED until the oldest hop ages out
+// (a RATE LIMITER, not a stop: at most REDIRECT_STORM_THRESHOLD
+// navigations per window per tab), with a visible, dismissible error
+// banner surfaced meanwhile (a plain message the operator can read; no
+// new dependency, no component library — the Toast idiom is a Preact
+// component wired through SettingsPage, which
 // non-component code like the redirect choke point cannot reach, so this
 // is a minimal inline element).
 //
@@ -204,9 +206,11 @@ export function getRedirectHopCount(): number {
 
 /**
  * True once the tab has burned the threshold hops INSIDE the window.
- * The trip is not sticky: once the oldest counted hop ages out of the
- * window the breaker re-arms on its own (that is the S1 fix — a
- * legitimate recovery days apart must never accumulate).
+ * While tripped, auth navigations are PAUSED — a rate limiter, not a
+ * permanent stop: at most REDIRECT_STORM_THRESHOLD per window. The trip
+ * is not sticky: once the oldest counted hop ages out of the window the
+ * breaker re-arms on its own (that is the S1 fix — a legitimate recovery
+ * days apart must never accumulate).
  */
 export function isRedirectStormTripped(): boolean {
   return getRedirectHopCount() >= REDIRECT_STORM_THRESHOLD;
@@ -258,9 +262,10 @@ function loadIsReload(): boolean {
  * The breaker decision for ONE auth navigation (S1).
  *
  * Storage available: allow until REDIRECT_STORM_THRESHOLD hops are inside
- * the window; then ABORT and surface the banner (the window itself
- * restores the budget later — nothing clears the record on a healthy
- * boot).
+ * the window; then PAUSE the cycle (no navigation) and surface the banner
+ * (the window itself restores the budget later — nothing clears the
+ * record on a healthy boot). A rate limiter, not a stop: the navigation
+ * path re-opens as the oldest hop ages out.
  *
  * Storage unavailable: the Navigation Timing bound — if this load is
  * itself a reload, refuse (a real expiry was already recovered by that
@@ -311,12 +316,12 @@ export function showRedirectStormError(reason: 'loop' | 'storage' = 'loop'): voi
   msg.setAttribute('data-testid', 'redirect-storm-breaker-message');
   msg.textContent =
     reason === 'loop'
-      ? 'Login redirect loop detected: the sign-in flow was aborted after ' +
-        `${REDIRECT_STORM_THRESHOLD} attempts to protect this tab. ` +
-        'Check the OAuth2 / identity-provider configuration, then dismiss this message and retry.'
-      : 'Login recovery aborted: this tab keeps reloading and browser storage is unavailable, ' +
-        'so the automatic retry is limited to one per page load. ' +
-        'Sign in again, then reload this page manually.';
+      ? 'Login redirect loop detected: automatic sign-in retries are paused — ' +
+        `${REDIRECT_STORM_THRESHOLD} per 2 minutes to protect this tab. ` +
+        'Check the OAuth2 / identity-provider configuration, then dismiss this message.'
+      : 'Login recovery paused: this tab keeps reloading and browser storage is unavailable, ' +
+        'so automatic retries are limited to one per page load. ' +
+        'Sign in again in this tab (a normal navigation, not a reload) to continue.';
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.textContent = 'Dismiss';

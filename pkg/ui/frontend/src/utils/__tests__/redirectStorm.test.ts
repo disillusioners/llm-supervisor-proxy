@@ -5,10 +5,10 @@
 //   - 3 consecutive redirect initiations across SIMULATED PAGE LOADS
 //     (the module latch is re-armed between hops — a fresh page load
 //     creates a new module state — while the sessionStorage counter
-//     persists) => the 4th initiation is ABORTED and the visible,
-//     dismissible error state is on screen;
-//   - a successful auth probe resolving authenticated:true clears the
-//     counter (a later 401 redirects again normally);
+//     persists) => the 4th initiation is PAUSED (a rate limiter, not a
+//     stop) and the visible, dismissible error state is on screen;
+//   - the sliding window restores the budget: once the hops age out a
+//     later 401 redirects again normally;
 //   - dormant mode never arms the breaker (the counter stays untouched
 //     and no banner appears even when the tab carries a stale count).
 //
@@ -138,7 +138,8 @@ describe('S10 — the redirect-storm breaker', () => {
     expect(page.redirectStorm.isRedirectStormTripped()).toBe(true);
     expect(storedHopCount(STORAGE_KEY)).toBe(THRESHOLD);
 
-    // The 4th page load: the breaker ABORTS the cycle.
+    // The 4th page load: the breaker PAUSES the cycle (a rate limiter
+    // — the navigation re-opens as the oldest hop ages out).
     page = await loadPage();
     await page.apiFetch.guardedFetch('/fe/api/models');
     expect(assignSpy).toHaveBeenCalledTimes(THRESHOLD); // NOT incremented
@@ -172,13 +173,13 @@ describe('S10 — the redirect-storm breaker', () => {
     expect(dismiss).not.toBeNull();
     (dismiss as HTMLButtonElement).click();
     expect(page.redirectStorm.redirectStormErrorVisible()).toBe(false);
-    // The breaker itself stays tripped: the next attempt is still aborted.
+    // The breaker itself stays tripped: the next attempt is still paused.
     page = await loadPage();
     await page.apiFetch.guardedFetch('/fe/api/models');
     expect(assignSpy).toHaveBeenCalledTimes(THRESHOLD);
   });
 
-  it('a successful authenticated probe clears the counter — a later 401 redirects again normally', async () => {
+  it('the sliding window restores the budget — a later 401 redirects again normally', async () => {
     installAuthWire({
       probe: () => anonymousProbeResponse(),
       target: () => jsonResponse({ error: 'unauthenticated' }, 401),
@@ -291,6 +292,65 @@ describe('S10 — the redirect-storm breaker', () => {
     }
   });
 
+  // SF-1 / N-3: the STORAGE-DISABLED REFUSE branch. With storage dead the
+  // hop record cannot survive a page load, so the only cross-load bound is
+  // Navigation Timing: a load that is ITSELF a reload has already spent
+  // its one recovery reload, so a further navigation is REFUSED (with the
+  // 'storage' banner). A navigate / back_forward load is not a reload and
+  // is allowed one.
+  it('SF-1: storage disabled + this load IS a reload => navigation refused, storage banner, second attempt suppressed', async () => {
+    installAuthWire({
+      probe: () => anonymousProbeResponse(),
+      target: () => jsonResponse({ error: 'unauthenticated' }, 401),
+    });
+    const navSpy = vi
+      .spyOn(performance, 'getEntriesByType')
+      .mockReturnValue([{ type: 'reload' }] as unknown as PerformanceEntryList);
+    vi.stubGlobal('sessionStorage', disabledStorage());
+    try {
+      const page = await loadPage();
+
+      await page.apiFetch.guardedFetch('/fe/api/models'); // 401 -> enabled probe -> navigation bookkeeping
+      expect(navSpy).toHaveBeenCalledWith('navigation');
+      expect(assignSpy).not.toHaveBeenCalled(); // REFUSED
+      const banner = document.querySelector('[data-testid="redirect-storm-breaker"]');
+      expect(banner).not.toBeNull();
+      expect(banner!.getAttribute('data-reason')).toBe('storage');
+      expect(page.redirectStorm.redirectStormErrorVisible()).toBe(true);
+
+      // A SECOND navigation attempt in the same load is suppressed too:
+      // the first was refused BEFORE the AR-42 latch was armed, so the
+      // refusal comes from the storage-disabled bound, not the cooldown.
+      await page.apiFetch.guardedFetch('/fe/api/models');
+      expect(assignSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SF-1: storage disabled + a navigate / back_forward load => navigation allowed', async () => {
+    for (const type of ['navigate', 'back_forward']) {
+      vi.spyOn(performance, 'getEntriesByType').mockReturnValue([
+        { type },
+      ] as unknown as PerformanceEntryList);
+      vi.stubGlobal('sessionStorage', disabledStorage());
+      try {
+        const page = await loadPage();
+        installAuthWire({
+          probe: () => anonymousProbeResponse(),
+          target: () => jsonResponse({ error: 'unauthenticated' }, 401),
+        });
+        await page.apiFetch.guardedFetch('/fe/api/models');
+        expect(assignSpy).toHaveBeenCalledTimes(1); // allowed
+        expect(page.redirectStorm.redirectStormErrorVisible()).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+      }
+    }
+  });
+
   // ---- AR-44: the edge-mode RECOVERY RELOAD is a hop in this breaker ----
   //
   // The edge (oauth2-proxy) world cannot use the 401 -> login redirect:
@@ -299,7 +359,7 @@ describe('S10 — the redirect-storm breaker', () => {
   // like the redirect does, so it MUST be bounded by the SAME per-tab
   // counter — otherwise a session that never recovers would reload the
   // tab forever.
-  it('the edge-mode recovery RELOAD is a hop in the SAME breaker — 3 reloads, then the cycle is aborted', async () => {
+  it('the edge-mode recovery RELOAD is a hop in the SAME breaker — 3 reloads, then the cycle is paused', async () => {
     // The edge wire: every request is walled by the ingress and the
     // manual-redirect re-request is answered with the ingress redirect.
     installAuthWire({
@@ -332,7 +392,7 @@ describe('S10 — the redirect-storm breaker', () => {
 
     expect(page.redirectStorm.isRedirectStormTripped()).toBe(true);
 
-    // The 4th page load: the breaker ABORTS the cycle — no reload.
+    // The 4th page load: the breaker PAUSES the cycle — no reload.
     page = await loadPage();
     await expect(page.apiFetch.guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
     await drain();

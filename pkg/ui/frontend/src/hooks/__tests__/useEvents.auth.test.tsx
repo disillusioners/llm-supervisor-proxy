@@ -47,6 +47,7 @@ import {
   jsonResponse,
   manualRedirectResponse,
   unparseableProbeResponse,
+  wallProbeCallCount,
 } from '../../utils/__tests__/authProbeMocks';
 
 const realFetch = globalThis.fetch;
@@ -494,6 +495,80 @@ describe('useEvents — the SSE auth break (D13/AR-15)', () => {
     // the reconnect. Our job here is only to NOT reload and NOT stop the
     // loop on a transient verdict.
   });
+
+  // SF-3: the browser's native ~3 s CONNECTING retry must not turn into one
+  // wall probe per retry. The verdict cache (non-wall TTL = the shared 8 s
+  // window) throttles it; a wall verdict is sticky, closes the stream and
+  // ends the probing.
+  it('SF-3: the native ~3 s retry cadence is throttled to ONE wall probe per verdict TTL', async () => {
+    const wall = vi.fn(() => new Response('{}', { status: 200 }));
+    const wire = installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall,
+    });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+    expect(instances.length).toBe(1);
+
+    await act(async () => {
+      dropStreamConnecting(); // t = 0
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000); // the native retry
+      dropStreamConnecting(); // t = 3 s
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1); // cached verdict, no new probe
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+      dropStreamConnecting(); // t = 6 s
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1);
+
+    // Past the TTL the cache expires and one fresh probe is allowed.
+    await act(async () => {
+      vi.advanceTimersByTime(3000); // t = 9 s > 8 s
+      dropStreamConnecting();
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(2);
+    expect(reloadSpy).not.toHaveBeenCalled();
+  });
+
+  it('SF-3: a WALL verdict closes the stream and no further probes happen', async () => {
+    const wall = vi.fn(() => manualRedirectResponse());
+    const wire = installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall,
+    });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+    const es = instances[instances.length - 1];
+
+    await act(async () => {
+      dropStreamConnecting();
+      await drain();
+    });
+
+    expect(wallProbeCallCount(wire)).toBe(1);
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(es.readyState).toBe(FakeSSE.CLOSED); // es.close() ran
+
+    await act(async () => {
+      vi.advanceTimersByTime(60000);
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1); // no further probes
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+  });
+
 
   it('SSE-only-wall: events walled, REST healthy => one reload', async () => {
     const wall = vi.fn(() => manualRedirectResponse());
