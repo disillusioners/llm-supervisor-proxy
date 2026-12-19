@@ -18,8 +18,8 @@
 // `user.preferred_username` DOES NOT EXIST — the FE renders
 // `user.name || user.email || user.sub` (AR-33/AR-62).
 import { useEffect, useState } from 'preact/hooks';
-import { resetRedirectStormBreaker } from '../utils/redirectStorm';
 import { AUTH_ME_PATH, AUTH_PROBE_TIMEOUT_MS, parseAuthProbeResponse } from '../utils/authProbe';
+import { resetRedirectStormBreaker } from '../utils/redirectStorm';
 import type { AuthProbeBody as AuthMeResponse, AuthProbeUser as AuthUser } from '../utils/authProbe';
 
 // The canonical shapes live in utils/authProbe; they are re-published
@@ -65,7 +65,12 @@ async function probeAuthMe(): Promise<AuthMeResponse | null> {
     const outcome = await parseAuthProbeResponse(res);
     if (outcome.kind === 'answer') return outcome.body;
     if (outcome.kind === 'not-in-charge') {
-      return { enabled: false, authenticated: false, state_store_count: 0 };
+      // C1 (fix cycle 1): a 404/5xx boot probe is NOT an explicit
+      // `enabled:false` answer. The internal mode is demonstrably not
+      // in charge, but the auth state stays UNKNOWN so the recovery path
+      // (a positive wall verdict) can still act. Treating it as explicit
+      // dormant armed the REST recovery as dead on the production primary.
+      return null;
     }
     return null;
   } catch {
@@ -87,7 +92,11 @@ function startProbe(): Promise<AuthMeResponse | null> {
         // breaker — an authenticated probe means the login flow SUCCEEDED,
         // so the per-tab hop counter starts fresh for any future session
         // expiry. Dormant / anonymous / UNKNOWN answers never touch it.
-        if (res.authenticated === true) resetRedirectStormBreaker();
+        // S1: do NOT clear the breaker on a healthy boot. The window
+      // (REDIRECT_STORM_WINDOW_MS) is what restores the budget; clearing
+      // here re-armed the internal cross-load loop (a persistent TypeError
+      // -> reload cycle whose boot probe always answers authenticated:true
+      // was unbounded across page loads).
       } else {
         // AR-16: a timeout/failure is never cached — the next probe
         // (e.g. the next 401-driven isEnabled()) re-fetches.
@@ -152,9 +161,8 @@ export const authState = {
     authMePromise = null;
     resolvedEnabled = null;
     // S10: test isolation — a fresh module store must not inherit the
-    // previous case's hop count (sessionStorage outlives the module
-    // state inside one test run, which is exactly the cross-page-load
-    // property the breaker relies on).
+    // previous case's hop record (sessionStorage outlives the module
+    // state inside one test run).
     resetRedirectStormBreaker();
   },
 };

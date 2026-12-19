@@ -183,3 +183,9 @@ export function installAuthWire(handlers: AuthWireHandlers) {
 export function probeCallCount(wire: { mock: { calls: unknown[][] } }): number {
   return wire.mock.calls.filter(([u]) => isProbeRequest(String(u))).length;
 }
+
+
+/** Count the edge-wall (manual-redirect) probe requests on a wire mock. */
+export function wallProbeCallCount(wire: { mock: { calls: unknown[][] } }): number {
+  return wire.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.redirect === 'manual').length;
+}

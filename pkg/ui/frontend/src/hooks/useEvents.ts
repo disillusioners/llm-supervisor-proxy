@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import type { Event, EventType } from '../types';
 import { redirectToLogin, requestEdgeRecovery } from '../utils/apiFetch';
+import type { EdgeRecoveryVerdict } from '../utils/apiFetch';
 // AR-15: the bounded auth probe inside the onerror arm uses the SAME
 // budget as the one-shot probe — ONE shared constant (utils/authProbe),
 // so the two probes cannot drift apart (tidier item #6).
@@ -67,12 +68,22 @@ function probeAuth(signal: AbortSignal): Promise<{ enabled: boolean; authenticat
 }
 
 /** D13/AR-15: clear the pending reconnect and stop the loop for this page load. */
-function stopReconnectLoop(): void {
+function stopReconnectLoop(source?: EventSource | null): void {
   if (reconnectTimeout) {
     clearTimeout(reconnectTimeout);
     reconnectTimeout = null;
   }
   authExpired = true;
+  // Close the live stream so the native auto-retry cannot keep hammering
+  // a walled endpoint (the edge real shape retries every ~3 s).
+  if (source && sharedEventSource === source) {
+    try {
+      source.close();
+    } catch {
+      // Closing is best-effort.
+    }
+    sharedEventSource = null;
+  }
 }
 
 /**
@@ -112,6 +123,16 @@ function scheduleReconnect(options?: { quiet?: boolean }): void {
   }, delay);
 }
 
+/**
+ * A recovery verdict that means the stream will NOT come back without a
+ * re-authentication: stop the reconnect loop (and let the reload, if any,
+ * happen). A 'wall' verdict is terminal whether or not the reload was
+ * actually issued (the storm breaker may have suppressed it — S3).
+ */
+function isTerminalRecoveryVerdict(verdict: EdgeRecoveryVerdict): boolean {
+  return verdict === 'wall' || verdict === 'reload-failed';
+}
+
 function createEventSource() {
   if (sharedEventSource) {
     sharedEventSource.close();
@@ -141,6 +162,9 @@ function createEventSource() {
   es.onerror = () => {
     isConnecting = false;
 
+    // The INTERNAL path (probe resolves enabled+anonymous): the stream
+    // died CLOSED, which is what a 401 from the internal gate looks like.
+    // Kept unchanged: bounded probe -> loop break + redirect.
     if (es.readyState === EventSource.CLOSED) {
       notifyStateListeners('disconnected');
 
@@ -154,7 +178,7 @@ function createEventSource() {
             // reconnect loop and redirect through the SHARED one-shot
             // latch with guardedFetch (a separate latch would allow a
             // double navigation — AR-15).
-            stopReconnectLoop();
+            stopReconnectLoop(es);
             redirectToLogin();
             return;
           }
@@ -172,26 +196,50 @@ function createEventSource() {
           // outage keeps the ordinary backoff.
           requestEdgeRecovery(SSE_PATH)
             .then((verdict) => {
-              if (verdict === 'wall') {
+              if (isTerminalRecoveryVerdict(verdict)) {
                 // The stream will not come back without a
                 // re-authentication: the reload is on its way (or the
                 // storm breaker aborted the cycle and surfaced the
                 // banner). Stop the loop — a reconnect would only spin.
-                stopReconnectLoop();
+                notifyStateListeners('disconnected');
+                stopReconnectLoop(es);
                 return;
               }
               // #39: the probe path is chatter, not an error — the
               // reconnect stays on the existing backoff, but WITHOUT the
               // warning.
+              notifyStateListeners('connecting');
               scheduleReconnect({ quiet: true });
             })
             .catch(() => {
               // The recovery decision itself failed (it never rejects by
               // construction) — fall back to the ordinary backoff.
+              notifyStateListeners('connecting');
               scheduleReconnect({ quiet: true });
             });
         });
+      return;
     }
+
+    // SSE REAL-SHAPE (tester, Chromium 148): a 302 to a cross-origin IdP
+    // yields `error` with readyState === CONNECTING (native ~3 s retry),
+    // NEVER CLOSED. The CLOSED-gated branch above is therefore dormant
+    // for the edge wall, and an idle page with no REST calls would stay
+    // silently stale forever. Run the throttled single-flight probe on
+    // `error` REGARDLESS of readyState; the verdict cache throttles it
+    // (wall sticky, non-wall 8 s TTL).
+    requestEdgeRecovery(SSE_PATH)
+      .then((verdict) => {
+        if (isTerminalRecoveryVerdict(verdict)) {
+          notifyStateListeners('disconnected');
+          stopReconnectLoop(es);
+          return;
+        }
+        notifyStateListeners('connecting');
+      })
+      .catch(() => {
+        notifyStateListeners('connecting');
+      });
   };
 
   sharedEventSource = es;

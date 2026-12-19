@@ -33,6 +33,7 @@ import {
   jsonResponse,
   manualRedirectResponse,
   probeCallCount,
+  wallProbeCallCount,
 } from './authProbeMocks';
 
 const realFetch = globalThis.fetch;
@@ -413,8 +414,7 @@ describe('apiFetch — the guarded 401 choke point', () => {
       // ONE reload for the whole burst...
       expect(reloadSpy).toHaveBeenCalledTimes(1);
       // ...and ONE wall probe: the verdict is single-flighted.
-      const wallCalls = wire.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.redirect === 'manual');
-      expect(wallCalls.length).toBe(1);
+      expect(wallProbeCallCount(wire)).toBe(1);
       // The recovery never navigates to the internal login path.
       expect(assignSpy).not.toHaveBeenCalled();
     });
@@ -430,8 +430,7 @@ describe('apiFetch — the guarded 401 choke point', () => {
       await drain();
 
       // The discriminator RAN (it could tell the two apart)...
-      const wallCalls = wire.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.redirect === 'manual');
-      expect(wallCalls.length).toBe(1);
+      expect(wallProbeCallCount(wire)).toBe(1);
       // ...and the answer was "offline": no reload, no redirect.
       expect(reloadSpy).not.toHaveBeenCalled();
       expect(assignSpy).not.toHaveBeenCalled();
@@ -445,8 +444,7 @@ describe('apiFetch — the guarded 401 choke point', () => {
       await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
       await drain();
 
-      const wallCalls = wire.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.redirect === 'manual');
-      expect(wallCalls.length).toBe(0); // no request while the browser knows it is offline
+      expect(wallProbeCallCount(wire)).toBe(0); // no request while the browser knows it is offline
       expect(reloadSpy).not.toHaveBeenCalled();
       expect(assignSpy).not.toHaveBeenCalled();
     });
@@ -464,9 +462,11 @@ describe('apiFetch — the guarded 401 choke point', () => {
       expect(assignSpy).not.toHaveBeenCalled();
     });
 
-    it('dormant mode never probes the edge and never reloads', async () => {
-      const wire = installEdgeWire({ probe: () => dormantProbeResponse() });
-      // The dormant probe answers explicitly: enabled:false.
+    it('dormant + probe answered normally => no reload (C1)', async () => {
+      const wire = installEdgeWire({
+        probe: () => dormantProbeResponse(),
+        wall: () => jsonResponse({ error: 'unauthenticated' }, 401),
+      });
       await authState.isEnabled();
       expect(authState.isEnabledResolved()).toBe(false);
       expect(authState.isEnabledKnown()).toBe(true);
@@ -474,9 +474,44 @@ describe('apiFetch — the guarded 401 choke point', () => {
       await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
       await drain();
 
-      const wallCalls = wire.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.redirect === 'manual');
-      expect(wallCalls.length).toBe(0); // the dormant path never touches the edge
+      expect(wallProbeCallCount(wire)).toBe(1); // dormant mode now probes the edge
       expect(reloadSpy).not.toHaveBeenCalled();
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('dormant + opaqueredirect wall => ONE reload (C1)', async () => {
+      installEdgeWire({ probe: () => dormantProbeResponse() }); // default wall = manualRedirectResponse
+      await authState.isEnabled();
+      expect(authState.isEnabledKnown()).toBe(true);
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('primary topology: dormant boot probe, then walled GETs => ONE reload (C1)', async () => {
+      installEdgeWire({ probe: () => dormantProbeResponse() });
+      await authState.isEnabled();
+      expect(authState.isEnabledKnown()).toBe(true);
+
+      const failures = [guardedFetch('/fe/api/models'), guardedFetch('/fe/api/requests')];
+      const settled = await Promise.allSettled(failures);
+      expect(settled.every((r) => r.status === 'rejected')).toBe(true);
+      await drain();
+
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('realistic expiry: dormant boot, then first walled GET => one reload (C1)', async () => {
+      installEdgeWire({ probe: () => dormantProbeResponse() });
+      await authState.isEnabled();
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
       expect(assignSpy).not.toHaveBeenCalled();
     });
 
@@ -487,8 +522,7 @@ describe('apiFetch — the guarded 401 choke point', () => {
       await expect(guardedFetch('/v1/chat/completions')).rejects.toBeInstanceOf(TypeError);
       await drain();
 
-      const wallCalls = wire.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.redirect === 'manual');
-      expect(wallCalls.length).toBe(0);
+      expect(wallProbeCallCount(wire)).toBe(0);
       expect(reloadSpy).not.toHaveBeenCalled();
     });
 
@@ -537,6 +571,33 @@ describe('apiFetch — the guarded 401 choke point', () => {
       // behind — the redirect TARGET is what matters here).
       expect(String(assignSpy.mock.calls[0][0])).toMatch(/^\/oauth2\/start\?rd=%2F/);
       expect(reloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('cross-origin URL exclusion: a cross-origin rejection never triggers the edge recovery', async () => {
+      const wire = installEdgeWire();
+      await authState.probe();
+
+      await expect(guardedFetch('https://evil.example.com/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(wallProbeCallCount(wire)).toBe(0);
+      expect(reloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('Request-object inputs: a POST Request never reloads; a GET Request recovers', async () => {
+      installEdgeWire();
+      await authState.probe();
+
+      const postReq = new Request('/fe/api/models', { method: 'POST' });
+      await expect(guardedFetch(postReq)).rejects.toBeInstanceOf(TypeError);
+      await drain();
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      resetReloadOnce();
+      const getReq = new Request('/fe/api/models');
+      await expect(guardedFetch(getReq)).rejects.toBeInstanceOf(TypeError);
+      await drain();
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

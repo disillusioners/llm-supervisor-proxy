@@ -43,6 +43,7 @@
 // NOTE: this module deliberately avoids raw channel spellings — the
 // AR-60 census must stay clean outside the guarded production modules.
 import { AUTH_PROBE_TIMEOUT_MS } from './authProbe';
+import { AUTH_NAVIGATION_COOLDOWN_MS } from './redirectStorm';
 
 /**
  * The verdict of the edge-wall probe.
@@ -61,13 +62,32 @@ import { AUTH_PROBE_TIMEOUT_MS } from './authProbe';
  */
 export type EdgeWallVerdict = 'wall' | 'reachable' | 'offline';
 
-/** How long a NON-wall verdict stays cached (the AR-42 cooldown window). */
-const WALL_VERDICT_TTL_MS = 8000;
+/**
+ * How long a NON-wall verdict stays cached (the AR-42 cooldown window).
+ * Single home with the auth-navigation cooldown (M9): the same 8 s
+ * window the per-page-load latch uses.
+ */
+export const NON_WALL_VERDICT_TTL_MS = AUTH_NAVIGATION_COOLDOWN_MS;
 
 // The cached verdict + the in-flight probe (both per page load).
 let wallVerdict: EdgeWallVerdict | null = null;
 let wallVerdictAt = 0;
 let wallProbeInFlight: Promise<EdgeWallVerdict> | null = null;
+
+/** Dev-only diagnostic: the probe's catch arg is logged only in dev, and
+ *  only as its error name — never any URL, body, header or cookie value. */
+function debugProbeFailure(err: unknown): void {
+  try {
+    const dev = Boolean(
+      (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV,
+    );
+    if (!dev) return;
+    const name = err instanceof Error ? err.name : typeof err;
+    console.debug('[edgeWall] wall probe did not complete:', name);
+  } catch {
+    // Logging must never break the probe.
+  }
+}
 
 /**
  * The wall probe — one request, one answer.
@@ -90,13 +110,24 @@ async function probeEdgeWall(url: string): Promise<EdgeWallVerdict> {
     const res = await fetch(url, {
       method: 'GET',
       redirect: 'manual',
+      cache: 'no-store',
       credentials: 'same-origin',
       signal: controller.signal,
     });
-    return res.type === 'opaqueredirect' ? 'wall' : 'reachable';
-  } catch {
+    const verdict: EdgeWallVerdict = res.type === 'opaqueredirect' ? 'wall' : 'reachable';
+    // Cancel the response body (guarded): an SSE URL probed non-walled
+    // must not leave an abandoned subscriber behind, and a cached response
+    // must never mask a wall (cache: 'no-store' above).
+    try {
+      void res.body?.cancel?.().catch(() => undefined);
+    } catch {
+      // Body cancellation is best-effort; never break the verdict.
+    }
+    return verdict;
+  } catch (err) {
     // No answer at all — the request never reached the server: a
     // network failure, NOT an auth wall.
+    debugProbeFailure(err);
     return 'offline';
   } finally {
     clearTimeout(timer);
@@ -113,7 +144,7 @@ async function probeEdgeWall(url: string): Promise<EdgeWallVerdict> {
  */
 export function detectEdgeAuthWall(url: string): Promise<EdgeWallVerdict> {
   if (wallVerdict === 'wall') return Promise.resolve('wall');
-  if (wallVerdict !== null && Date.now() - wallVerdictAt < WALL_VERDICT_TTL_MS) {
+  if (wallVerdict !== null && Date.now() - wallVerdictAt < NON_WALL_VERDICT_TTL_MS) {
     return Promise.resolve(wallVerdict);
   }
   if (wallProbeInFlight === null) {

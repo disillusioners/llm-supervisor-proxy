@@ -10,7 +10,7 @@
 // NOTE: channel-name spellings are deliberately avoided in this file —
 // the AR-60 census must stay clean outside the guarded production
 // modules.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   AUTH_ME_PATH,
   AUTH_PROBE_TIMEOUT_MS,
@@ -110,6 +110,8 @@ describe('authProbe — the shared identity-probe contract', () => {
     const edgeWall = await import('../edgeWall');
     const seen: string[] = [];
     const realFetch = globalThis.fetch;
+    const reloadSpy = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     (globalThis as { fetch: typeof fetch }).fetch = (async (
       input: RequestInfo | URL,
       init?: RequestInit,
@@ -122,6 +124,8 @@ describe('authProbe — the shared identity-probe contract', () => {
     }) as unknown as typeof fetch;
     edgeWall.resetEdgeWallDetector();
     apiFetch.resetEdgeWallRecovery();
+    apiFetch.resetReloadOnce();
+    apiFetch.resetAuthRedirectLatch();
     try {
       await apiFetch.guardedFetch('/fe/api/models').catch(() => undefined);
       for (let i = 0; i < 40; i++) await Promise.resolve();
@@ -131,9 +135,16 @@ describe('authProbe — the shared identity-probe contract', () => {
       expect(seen.every((u) => u.startsWith('/fe/api/'))).toBe(true);
       // ...and the ONE identity endpoint is still the shared constant.
       expect(AUTH_ME_PATH).toBe('/fe/api/auth/me');
+      // The recovery issued exactly ONE reload (the edge re-authenticates
+      // the tab), and never the internal login redirect.
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      expect(assignSpy).not.toHaveBeenCalled();
     } finally {
       edgeWall.resetEdgeWallDetector();
       apiFetch.resetEdgeWallRecovery();
+      apiFetch.resetReloadOnce();
+      apiFetch.resetAuthRedirectLatch();
+      vi.restoreAllMocks();
       (globalThis as { fetch: typeof fetch }).fetch = realFetch;
     }
   });
