@@ -85,6 +85,45 @@ export function unparseableProbeResponse(): Response {
   return textResponse('not json', 401);
 }
 
+/**
+ * A MANUAL-REDIRECT response — what a browser hands back for a request
+ * made with `redirect: 'manual'` when the server answered with a
+ * redirect.
+ *
+ * Such a response is OPAQUE: no status, no body, no readable headers —
+ * the only observable fact is the TYPE ('opaqueredirect'), which is
+ * exactly the discriminator the edge-wall probe uses (the server
+ * answered with a redirect — the ingress sent us to the IdP — without
+ * the request ever reaching the IdP).
+ *
+ * A real Response cannot express an opaque/opaqueredirect type (the
+ * constructor only accepts 200-599), so this is a faithful stand-in
+ * with the same observable surface.
+ */
+export function manualRedirectResponse(): Response {
+  return {
+    type: 'opaqueredirect',
+    url: '',
+    status: 0,
+    statusText: '',
+    ok: false,
+    redirected: false,
+    headers: new Headers(),
+    body: null,
+    bodyUsed: false,
+    clone() {
+      return manualRedirectResponse();
+    },
+    arrayBuffer: async () => new ArrayBuffer(0),
+    blob: async () => new Blob([]),
+    formData: async () => new FormData(),
+    json: async () => {
+      throw new Error('an opaque response has no readable body');
+    },
+    text: async () => '',
+  } as unknown as Response;
+}
+
 /** A probe that never resolves on its own but rejects when aborted. */
 export function hangingProbeResponse(init?: RequestInit): Promise<Response> {
   return new Promise<Response>((_resolve, reject) => {
@@ -104,6 +143,14 @@ export interface AuthWireHandlers {
   target?: (init?: RequestInit) => Response | Promise<Response>;
   /** A request that throws (the cross-origin-rejection case). */
   throwing?: (input: RequestInfo | URL, init?: RequestInit) => never;
+  /**
+   * The EDGE-WALL probe: the manual-redirect re-request the recovery
+   * issues to find out whether the server answered with a redirect.
+   *
+   * It is distinguishable by its init — `redirect: 'manual'` — exactly
+   * as it is in a real browser.
+   */
+  wall?: (init?: RequestInit) => Response | Promise<Response>;
 }
 
 /**
@@ -113,6 +160,13 @@ export interface AuthWireHandlers {
 export function installAuthWire(handlers: AuthWireHandlers) {
   const wire = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input.toString();
+    // The edge-wall probe is a MANUAL-redirect request: the browser
+    // never follows the redirect, so this is decided by the init, not by
+    // the URL (the probe re-requests the very path that failed).
+    if (init?.redirect === 'manual') {
+      if (!handlers.wall) throw new Error('unexpected edge-wall probe');
+      return handlers.wall(init);
+    }
     if (isProbeRequest(url)) {
       if (!handlers.probe) throw new Error('unexpected probe request');
       return handlers.probe(init);
@@ -128,4 +182,10 @@ export function installAuthWire(handlers: AuthWireHandlers) {
 /** Count the probe requests on a wire mock (the AR-16 re-probe pins). */
 export function probeCallCount(wire: { mock: { calls: unknown[][] } }): number {
   return wire.mock.calls.filter(([u]) => isProbeRequest(String(u))).length;
+}
+
+
+/** Count the edge-wall (manual-redirect) probe requests on a wire mock. */
+export function wallProbeCallCount(wire: { mock: { calls: unknown[][] } }): number {
+  return wire.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.redirect === 'manual').length;
 }

@@ -19,9 +19,11 @@ import {
   authRedirectTarget,
   resetAuthRedirectLatch,
   resetReloadOnce,
+  resetEdgeWallRecovery,
   isAuthProbe,
   looksLikeCrossOriginRejection,
 } from '../apiFetch';
+import { resetEdgeWallDetector } from '../edgeWall';
 import { authState } from '../../hooks/useAuth';
 import {
   anonymousProbeResponse,
@@ -29,10 +31,42 @@ import {
   hangingProbeResponse,
   installAuthWire,
   jsonResponse,
+  manualRedirectResponse,
   probeCallCount,
+  wallProbeCallCount,
 } from './authProbeMocks';
 
 const realFetch = globalThis.fetch;
+
+/**
+ * Drain the microtask queue.
+ *
+ * The edge recovery is ASYNCHRONOUS: the failing request only tells us
+ * that the request was rejected; the recovery re-requests the very path
+ * (with `redirect: 'manual'`) to find out whether the ingress answered
+ * with a redirect, and the reload lands a few promise hops later.
+ */
+async function drain(): Promise<void> {
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+}
+
+/**
+ * The browser's network flag — the one signal that separates "the
+ * machine is offline" from "the server answered with a redirect"
+ * WITHOUT a request. The property lives on the Navigator prototype, so
+ * the override is an own property and `delete` restores the prototype
+ * behaviour.
+ */
+function setOnline(value: boolean): void {
+  Object.defineProperty(window.navigator, 'onLine', {
+    configurable: true,
+    get: () => value,
+  });
+}
+
+function restoreOnline(): void {
+  delete (window.navigator as unknown as Record<string, unknown>).onLine;
+}
 
 describe('apiFetch — the guarded 401 choke point', () => {
   let assignSpy: ReturnType<typeof vi.spyOn>;
@@ -42,6 +76,8 @@ describe('apiFetch — the guarded 401 choke point', () => {
     vi.useFakeTimers();
     resetAuthRedirectLatch();
     resetReloadOnce();
+    resetEdgeWallDetector();
+    resetEdgeWallRecovery();
     authState.resetForTests();
     assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     reloadSpy = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
@@ -50,8 +86,11 @@ describe('apiFetch — the guarded 401 choke point', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+    restoreOnline();
     (globalThis as { fetch: typeof fetch }).fetch = realFetch;
     authState.resetForTests();
+    resetEdgeWallDetector();
+    resetEdgeWallRecovery();
   });
 
   it('exports isAuthProbe and the rejection classifier', () => {
@@ -317,5 +356,248 @@ describe('apiFetch — the guarded 401 choke point', () => {
     // request was answered by the TARGET handler: the canonical mock
     // routes by the same parsed-pathname contract as the guard.
     expect(probeCallCount(wire)).toBe(1);
+  });
+
+  // ---- AR-44: the edge (oauth2-proxy) session-expiry recovery ----
+  //
+  // The internal world answers an expired session with a 401 JSON body
+  // — the redirect above IS the recovery. The EDGE world (the ingress
+  // oauth2-proxy in front of the primary host) answers every /fe/api/*
+  // request with a 302 to the IdP; the browser follows it cross-origin,
+  // the CORS check rejects it, and the fetch REJECTS with a TypeError.
+  // The FE must recover from THAT with exactly one page reload — and
+  // must NOT confuse it with a plain network outage.
+  describe('AR-44 — the edge-walled recovery', () => {
+    /**
+     * The edge wire: EVERY request is walled by the ingress (the fetch
+     * rejects with a TypeError) and the ingress answers the
+     * manual-redirect re-request with a redirect.
+     */
+    function installEdgeWire(
+      overrides: {
+        wall?: () => Response | Promise<Response>;
+        probe?: () => Response | Promise<Response>;
+      } = {},
+    ) {
+      return installAuthWire({
+        // The identity probe is walled too: the ingress redirected it to
+        // the IdP, so it never answers and the auth mode stays UNKNOWN.
+        probe: overrides.probe ?? (() => Promise.reject(new TypeError('Failed to fetch'))),
+        // Every API request fails the same way.
+        throwing: () => {
+          throw new TypeError('Failed to fetch');
+        },
+        // The ingress answered the manual-redirect re-request with a
+        // redirect (the opaque-redirect response).
+        wall: overrides.wall ?? (() => manualRedirectResponse()),
+      });
+    }
+
+    it('an edge-walled GET rejection reloads ONCE — a burst of N concurrent failures yields ONE reload', async () => {
+      const wire = installEdgeWire();
+      // The boot probe was walled as well: the mode is UNKNOWN.
+      await authState.probe();
+      expect(authState.isEnabledResolved()).toBe(false);
+      expect(authState.isEnabledKnown()).toBe(false);
+
+      const failures = [
+        guardedFetch('/fe/api/models'),
+        guardedFetch('/fe/api/requests'),
+        guardedFetch('/fe/api/tokens'),
+        guardedFetch('/fe/api/credentials'),
+        guardedFetch('/fe/api/app-tags'),
+      ];
+      const settled = await Promise.allSettled(failures);
+      expect(settled.every((r) => r.status === 'rejected')).toBe(true);
+      await drain();
+
+      // ONE reload for the whole burst...
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      // ...and ONE wall probe: the verdict is single-flighted.
+      expect(wallProbeCallCount(wire)).toBe(1);
+      // The recovery never navigates to the internal login path.
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('a plain network outage does NOT reload — the server never answered', async () => {
+      const wire = installEdgeWire({
+        // The re-request never reaches a server: the network is down.
+        wall: () => Promise.reject(new TypeError('Failed to fetch')),
+      });
+      await authState.probe();
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      // The discriminator RAN (it could tell the two apart)...
+      expect(wallProbeCallCount(wire)).toBe(1);
+      // ...and the answer was "offline": no reload, no redirect.
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('an offline browser does not even ask — navigator.onLine === false short-circuits the probe', async () => {
+      const wire = installEdgeWire();
+      setOnline(false);
+      await authState.probe();
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(wallProbeCallCount(wire)).toBe(0); // no request while the browser knows it is offline
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('a server that answers NORMALLY is not the edge wall — no reload', async () => {
+      // The internal shape: the server answers the re-request with the
+      // ordinary 401 JSON body. The failure was something else entirely.
+      installEdgeWire({ wall: () => jsonResponse({ error: 'unauthenticated' }, 401) });
+      await authState.probe();
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('dormant + probe answered normally => no reload (C1)', async () => {
+      const wire = installEdgeWire({
+        probe: () => dormantProbeResponse(),
+        wall: () => jsonResponse({ error: 'unauthenticated' }, 401),
+      });
+      await authState.isEnabled();
+      expect(authState.isEnabledResolved()).toBe(false);
+      expect(authState.isEnabledKnown()).toBe(true);
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(wallProbeCallCount(wire)).toBe(1); // dormant mode now probes the edge
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('dormant + opaqueredirect wall => ONE reload (C1)', async () => {
+      installEdgeWire({ probe: () => dormantProbeResponse() }); // default wall = manualRedirectResponse
+      await authState.isEnabled();
+      expect(authState.isEnabledKnown()).toBe(true);
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('primary topology: dormant boot probe, then walled GETs => ONE reload (C1)', async () => {
+      installEdgeWire({ probe: () => dormantProbeResponse() });
+      await authState.isEnabled();
+      expect(authState.isEnabledKnown()).toBe(true);
+
+      const failures = [guardedFetch('/fe/api/models'), guardedFetch('/fe/api/requests')];
+      const settled = await Promise.allSettled(failures);
+      expect(settled.every((r) => r.status === 'rejected')).toBe(true);
+      await drain();
+
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('realistic expiry: dormant boot, then first walled GET => one reload (C1)', async () => {
+      installEdgeWire({ probe: () => dormantProbeResponse() });
+      await authState.isEnabled();
+
+      await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('a rejection OUTSIDE the FE API surface never triggers the edge recovery', async () => {
+      const wire = installEdgeWire();
+      await authState.probe();
+
+      await expect(guardedFetch('/v1/chat/completions')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(wallProbeCallCount(wire)).toBe(0);
+      expect(reloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('a POST rejection never reloads — the recovery is GET-only', async () => {
+      installEdgeWire();
+      await authState.probe();
+
+      await expect(guardedFetch('/fe/api/models', { method: 'POST' })).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(reloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('the wall probe aborts on the SHARED timeout budget (3 s) — there is no second budget', async () => {
+      // The re-request hangs: the server never answers. The probe must
+      // abort on the SAME constant the identity probe uses (utils/
+      // authProbe) — two budgets could drift apart and the slower one
+      // would stall the recovery.
+      const wall = vi.fn((init?: RequestInit) => hangingProbeResponse(init));
+      installEdgeWire({ wall });
+      await authState.probe();
+
+      const pending = guardedFetch('/fe/api/models');
+      await expect(pending).rejects.toBeInstanceOf(TypeError);
+      await drain();
+      await vi.advanceTimersByTimeAsync(3000); // the shared abort budget
+      await drain();
+
+      expect(wall).toHaveBeenCalledTimes(1);
+      // A timeout is not a wall: no reload, no redirect.
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('the internal 401 path is UNCHANGED — a redirect, never a reload', async () => {
+      installAuthWire({
+        probe: () => anonymousProbeResponse(),
+        target: () => jsonResponse({ error: 'unauthenticated' }, 401),
+      });
+
+      const res = await guardedFetch('/fe/api/models');
+      expect(res.status).toBe(401);
+      expect(assignSpy).toHaveBeenCalledTimes(1);
+      // The internal login path, with the return path encoded (the
+      // absolute path depends on the location the other cases left
+      // behind — the redirect TARGET is what matters here).
+      expect(String(assignSpy.mock.calls[0][0])).toMatch(/^\/oauth2\/start\?rd=%2F/);
+      expect(reloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('cross-origin URL exclusion: a cross-origin rejection never triggers the edge recovery', async () => {
+      const wire = installEdgeWire();
+      await authState.probe();
+
+      await expect(guardedFetch('https://evil.example.com/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+
+      expect(wallProbeCallCount(wire)).toBe(0);
+      expect(reloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('Request-object inputs: a POST Request never reloads; a GET Request recovers', async () => {
+      installEdgeWire();
+      await authState.probe();
+
+      const postReq = new Request('/fe/api/models', { method: 'POST' });
+      await expect(guardedFetch(postReq)).rejects.toBeInstanceOf(TypeError);
+      await drain();
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      resetReloadOnce();
+      const getReq = new Request('/fe/api/models');
+      await expect(guardedFetch(getReq)).rejects.toBeInstanceOf(TypeError);
+      await drain();
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

@@ -5,10 +5,10 @@
 //   - 3 consecutive redirect initiations across SIMULATED PAGE LOADS
 //     (the module latch is re-armed between hops — a fresh page load
 //     creates a new module state — while the sessionStorage counter
-//     persists) => the 4th initiation is ABORTED and the visible,
-//     dismissible error state is on screen;
-//   - a successful auth probe resolving authenticated:true clears the
-//     counter (a later 401 redirects again normally);
+//     persists) => the 4th initiation is PAUSED (a rate limiter, not a
+//     stop) and the visible, dismissible error state is on screen;
+//   - the sliding window restores the budget: once the hops age out a
+//     later 401 redirects again normally;
 //   - dormant mode never arms the breaker (the counter stays untouched
 //     and no banner appears even when the tab carries a stale count).
 //
@@ -29,13 +29,22 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   anonymousProbeResponse,
-  authenticatedProbeResponse,
   dormantProbeResponse,
   installAuthWire,
   jsonResponse,
+  manualRedirectResponse,
 } from './authProbeMocks';
 
 const realFetch = globalThis.fetch;
+
+/**
+ * Drain the microtask queue — the edge recovery is asynchronous (it
+ * re-requests the failing path to find out whether the ingress walled
+ * it), so the reload lands a few promise hops after the rejection.
+ */
+async function drain(): Promise<void> {
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+}
 
 /**
  * Simulate a PAGE LOAD: a fresh module state (the AR-42 redirect latch,
@@ -55,6 +64,12 @@ async function loadPage() {
 function storedHopCount(key: string): number {
   const raw = sessionStorage.getItem(key);
   if (raw === null) return 0;
+  try {
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) return arr.length;
+  } catch {
+    // legacy sticky-counter format: a bare number
+  }
   const n = Number.parseInt(raw, 10);
   return Number.isNaN(n) ? 0 : n;
 }
@@ -86,6 +101,7 @@ describe('S10 — the redirect-storm breaker', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     sessionStorage.clear(); // a fresh TAB per test case
+    document.body.innerHTML = '';
     assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
   });
 
@@ -115,19 +131,20 @@ describe('S10 — the redirect-storm breaker', () => {
       expect(page.redirectStorm.getRedirectHopCount()).toBe(hop + 1);
       // The counter LIVES in sessionStorage — the tab carries it across
       // the page load.
-      expect(sessionStorage.getItem(STORAGE_KEY)).toBe(String(hop + 1));
+      expect(storedHopCount(STORAGE_KEY)).toBe(hop + 1);
       expect(storedHopCount(STORAGE_KEY)).toBe(hop + 1);
     }
 
     expect(page.redirectStorm.isRedirectStormTripped()).toBe(true);
     expect(storedHopCount(STORAGE_KEY)).toBe(THRESHOLD);
 
-    // The 4th page load: the breaker ABORTS the cycle.
+    // The 4th page load: the breaker PAUSES the cycle (a rate limiter
+    // — the navigation re-opens as the oldest hop ages out).
     page = await loadPage();
     await page.apiFetch.guardedFetch('/fe/api/models');
     expect(assignSpy).toHaveBeenCalledTimes(THRESHOLD); // NOT incremented
     expect(page.redirectStorm.getRedirectHopCount()).toBe(THRESHOLD);
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBe(String(THRESHOLD)); // untouched
+    expect(storedHopCount(STORAGE_KEY)).toBe(THRESHOLD); // untouched
     // ...and the operator sees the visible error state.
     expect(page.redirectStorm.redirectStormErrorVisible()).toBe(true);
     expect(document.querySelector('[role="alert"]')).not.toBeNull();
@@ -156,13 +173,13 @@ describe('S10 — the redirect-storm breaker', () => {
     expect(dismiss).not.toBeNull();
     (dismiss as HTMLButtonElement).click();
     expect(page.redirectStorm.redirectStormErrorVisible()).toBe(false);
-    // The breaker itself stays tripped: the next attempt is still aborted.
+    // The breaker itself stays tripped: the next attempt is still paused.
     page = await loadPage();
     await page.apiFetch.guardedFetch('/fe/api/models');
     expect(assignSpy).toHaveBeenCalledTimes(THRESHOLD);
   });
 
-  it('a successful authenticated probe clears the counter — a later 401 redirects again normally', async () => {
+  it('the sliding window restores the budget — a later 401 redirects again normally', async () => {
     installAuthWire({
       probe: () => anonymousProbeResponse(),
       target: () => jsonResponse({ error: 'unauthenticated' }, 401),
@@ -177,18 +194,14 @@ describe('S10 — the redirect-storm breaker', () => {
     }
     expect(page.redirectStorm.isRedirectStormTripped()).toBe(true);
 
-    // The redirect cycle legitimately completes: a FRESH page load (new
-    // module state — the probe cache resets) still carries the hop
-    // counter in sessionStorage, and the probe on that load resolves
-    // authenticated:true (a 200 with a session).
+    // S1: a healthy boot no longer clears the record. The WINDOW is what
+    // restores the budget. Advance the fake clock past the window so the
+    // three hops age out and the breaker re-arms on its own.
     page = await loadPage();
-    expect(page.redirectStorm.getRedirectHopCount()).toBe(THRESHOLD); // the counter survived the load
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBe(String(THRESHOLD));
-    installAuthWire({ probe: () => authenticatedProbeResponse() });
-    const probeResult = await page.authState.probe();
-    expect(probeResult?.authenticated).toBe(true);
+    expect(page.redirectStorm.getRedirectHopCount()).toBe(THRESHOLD);
+    expect(storedHopCount(STORAGE_KEY)).toBe(THRESHOLD);
+    await vi.advanceTimersByTimeAsync(page.redirectStorm.REDIRECT_STORM_WINDOW_MS + 1);
     expect(page.redirectStorm.getRedirectHopCount()).toBe(0);
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBeNull();
     expect(page.redirectStorm.isRedirectStormTripped()).toBe(false);
 
     // A LATER 401 redirects again normally (fresh cycle, hop 1).
@@ -200,7 +213,7 @@ describe('S10 — the redirect-storm breaker', () => {
     await page.apiFetch.guardedFetch('/fe/api/models');
     expect(assignSpy).toHaveBeenCalledTimes(THRESHOLD + 1);
     expect(page.redirectStorm.getRedirectHopCount()).toBe(1);
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBe('1');
+    expect(storedHopCount(STORAGE_KEY)).toBe(1);
   });
 
   it('dormant mode never arms the breaker — the counter stays untouched and no banner appears', async () => {
@@ -214,7 +227,7 @@ describe('S10 — the redirect-storm breaker', () => {
     await page.apiFetch.guardedFetch('/fe/api/models'); // dormant 401: no redirect, no counter
     expect(assignSpy).not.toHaveBeenCalled();
     expect(page.redirectStorm.getRedirectHopCount()).toBe(0);
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBeNull();
+    expect(storedHopCount(STORAGE_KEY)).toBe(0);
     expect(page.redirectStorm.redirectStormErrorVisible()).toBe(false);
 
     // Even with a STALE count carried in the tab, the dormant path never
@@ -224,11 +237,11 @@ describe('S10 — the redirect-storm breaker', () => {
       page.redirectStorm.incrementRedirectHopCount();
     }
     expect(page.redirectStorm.isRedirectStormTripped()).toBe(true);
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBe(String(page.redirectStorm.REDIRECT_STORM_THRESHOLD));
+    expect(storedHopCount(STORAGE_KEY)).toBe(page.redirectStorm.REDIRECT_STORM_THRESHOLD);
     await page.apiFetch.guardedFetch('/fe/api/models');
     expect(assignSpy).not.toHaveBeenCalled();
     expect(page.redirectStorm.getRedirectHopCount()).toBe(page.redirectStorm.REDIRECT_STORM_THRESHOLD); // untouched by dormant mode
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBe(String(page.redirectStorm.REDIRECT_STORM_THRESHOLD));
+    expect(storedHopCount(STORAGE_KEY)).toBe(page.redirectStorm.REDIRECT_STORM_THRESHOLD);
     expect(page.redirectStorm.redirectStormErrorVisible()).toBe(false);
   });
 
@@ -244,7 +257,7 @@ describe('S10 — the redirect-storm breaker', () => {
     await page.apiFetch.guardedFetch('/fe/api/models'); // blocked by the 8 s cooldown — no hop
     expect(assignSpy).toHaveBeenCalledTimes(1);
     expect(page.redirectStorm.getRedirectHopCount()).toBe(1);
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBe('1');
+    expect(storedHopCount(STORAGE_KEY)).toBe(1);
     expect(page.redirectStorm.isRedirectStormTripped()).toBe(false);
   });
 
@@ -263,7 +276,7 @@ describe('S10 — the redirect-storm breaker', () => {
     try {
       expect(() => page.redirectStorm.incrementRedirectHopCount()).not.toThrow();
       expect(page.redirectStorm.getRedirectHopCount()).toBe(0);
-      expect(sessionStorage.getItem(STORAGE_KEY)).toBeNull();
+      expect(storedHopCount(STORAGE_KEY)).toBe(0);
 
       // The guarded 401 path still completes: the redirect is initiated
       // (the counter simply does not advance).
@@ -277,5 +290,117 @@ describe('S10 — the redirect-storm breaker', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  // SF-1 / N-3: the STORAGE-DISABLED REFUSE branch. With storage dead the
+  // hop record cannot survive a page load, so the only cross-load bound is
+  // Navigation Timing: a load that is ITSELF a reload has already spent
+  // its one recovery reload, so a further navigation is REFUSED (with the
+  // 'storage' banner). A navigate / back_forward load is not a reload and
+  // is allowed one.
+  it('SF-1: storage disabled + this load IS a reload => navigation refused, storage banner, second attempt suppressed', async () => {
+    installAuthWire({
+      probe: () => anonymousProbeResponse(),
+      target: () => jsonResponse({ error: 'unauthenticated' }, 401),
+    });
+    const navSpy = vi
+      .spyOn(performance, 'getEntriesByType')
+      .mockReturnValue([{ type: 'reload' }] as unknown as PerformanceEntryList);
+    vi.stubGlobal('sessionStorage', disabledStorage());
+    try {
+      const page = await loadPage();
+
+      await page.apiFetch.guardedFetch('/fe/api/models'); // 401 -> enabled probe -> navigation bookkeeping
+      expect(navSpy).toHaveBeenCalledWith('navigation');
+      expect(assignSpy).not.toHaveBeenCalled(); // REFUSED
+      const banner = document.querySelector('[data-testid="redirect-storm-breaker"]');
+      expect(banner).not.toBeNull();
+      expect(banner!.getAttribute('data-reason')).toBe('storage');
+      expect(page.redirectStorm.redirectStormErrorVisible()).toBe(true);
+
+      // A SECOND navigation attempt in the same load is suppressed too:
+      // the first was refused BEFORE the AR-42 latch was armed, so the
+      // refusal comes from the storage-disabled bound, not the cooldown.
+      await page.apiFetch.guardedFetch('/fe/api/models');
+      expect(assignSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SF-1: storage disabled + a navigate / back_forward load => navigation allowed', async () => {
+    for (const type of ['navigate', 'back_forward']) {
+      vi.spyOn(performance, 'getEntriesByType').mockReturnValue([
+        { type },
+      ] as unknown as PerformanceEntryList);
+      vi.stubGlobal('sessionStorage', disabledStorage());
+      try {
+        const page = await loadPage();
+        installAuthWire({
+          probe: () => anonymousProbeResponse(),
+          target: () => jsonResponse({ error: 'unauthenticated' }, 401),
+        });
+        await page.apiFetch.guardedFetch('/fe/api/models');
+        expect(assignSpy).toHaveBeenCalledTimes(1); // allowed
+        expect(page.redirectStorm.redirectStormErrorVisible()).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+      }
+    }
+  });
+
+  // ---- AR-44: the edge-mode RECOVERY RELOAD is a hop in this breaker ----
+  //
+  // The edge (oauth2-proxy) world cannot use the 401 -> login redirect:
+  // the ingress answers with a 302 to the IdP, so the fetch rejects and
+  // the recovery is a full-page reload. The reload navigates exactly
+  // like the redirect does, so it MUST be bounded by the SAME per-tab
+  // counter — otherwise a session that never recovers would reload the
+  // tab forever.
+  it('the edge-mode recovery RELOAD is a hop in the SAME breaker — 3 reloads, then the cycle is paused', async () => {
+    // The edge wire: every request is walled by the ingress and the
+    // manual-redirect re-request is answered with the ingress redirect.
+    installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      throwing: () => {
+        throw new TypeError('Failed to fetch');
+      },
+      wall: () => manualRedirectResponse(),
+    });
+    const reloadSpy = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+
+    let page = await loadPage();
+    const STORAGE_KEY = page.redirectStorm.REDIRECT_STORM_STORAGE_KEY;
+    const THRESHOLD = page.redirectStorm.REDIRECT_STORM_THRESHOLD;
+
+    for (let hop = 0; hop < THRESHOLD; hop++) {
+      // A fresh page load: the module state is NEW (the one-shot reload
+      // latch is re-armed), the TAB storage is NOT.
+      page = await loadPage();
+      // The request is walled: it rejects (the guard re-throws it) and
+      // the recovery reload fires in the background.
+      await expect(page.apiFetch.guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+      await drain();
+      expect(reloadSpy).toHaveBeenCalledTimes(hop + 1);
+      // The reload is a HOP: the counter advances exactly like the
+      // login redirect does.
+      expect(page.redirectStorm.getRedirectHopCount()).toBe(hop + 1);
+      expect(storedHopCount(STORAGE_KEY)).toBe(hop + 1);
+    }
+
+    expect(page.redirectStorm.isRedirectStormTripped()).toBe(true);
+
+    // The 4th page load: the breaker PAUSES the cycle — no reload.
+    page = await loadPage();
+    await expect(page.apiFetch.guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+    await drain();
+    expect(reloadSpy).toHaveBeenCalledTimes(THRESHOLD); // NOT incremented
+    expect(page.redirectStorm.getRedirectHopCount()).toBe(THRESHOLD);
+    expect(storedHopCount(STORAGE_KEY)).toBe(THRESHOLD); // untouched
+    // ...and the operator sees the visible error state.
+    expect(page.redirectStorm.redirectStormErrorVisible()).toBe(true);
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
   });
 });

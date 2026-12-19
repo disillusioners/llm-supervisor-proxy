@@ -14,6 +14,15 @@
 // acceptance grep, run raw over src/, must return ONLY the guarded
 // production modules.)
 //
+// AR-44 (the FE session-expiry recovery) adds ONE more accounted
+// channel: the edge-wall diagnostic re-request (utils/edgeWall). It is
+// a manual-redirect re-request of a path that ALREADY failed — it
+// carries no application data and exists only to tell "the ingress
+// answered with a redirect" from "the server never answered". Like the
+// identity probe it is exempt from the guard BY DESIGN, so it is
+// allowlisted and pinned here: exactly ONE request, and it must be the
+// diagnostic one.
+//
 // @ts-nocheck — node:* builtins are outside the dashboard tsconfig's
 // bundled deps (same posture as tsc-baseline.test.ts).
 import { describe, it, expect } from 'vitest';
@@ -40,7 +49,8 @@ const CENSUS_RX = new RegExp(
 const SSE_NAME = 'Event' + 'Source';
 
 // The complete production allowlist: the guard's own delegation, the
-// identity probe, and the single stream module.
+// identity probe, the single stream module, and the edge-wall
+// diagnostic re-request.
 const GUARD_FILE = 'src/utils/apiFetch.ts';
 const PROBE_HOOK_FILE = 'src/hooks/useAuth.ts';
 const STREAM_FILE = 'src/hooks/useEvents.ts';
@@ -48,6 +58,10 @@ const STREAM_FILE = 'src/hooks/useEvents.ts';
 // probe body for BOTH probe call sites, but it never performs a request
 // itself — the census pins that.
 const PARSE_FILE = 'src/utils/authProbe.ts';
+// The edge-wall diagnostic module (utils/edgeWall): the AR-44
+// discriminator — ONE manual-redirect re-request, never the app's
+// request channel.
+const WALL_FILE = 'src/utils/edgeWall.ts';
 
 // The probe request is spelled either as the literal path or as the
 // shared AUTH_ME_PATH constant (utils/authProbe) — both are the probe.
@@ -92,7 +106,7 @@ function census(): Hit[] {
 describe('AR-60 client-channel census', () => {
   it('every hit lives in the guarded production modules (no unguarded channel anywhere in src/)', () => {
     const hits = census();
-    const allowed = new Set([GUARD_FILE, PROBE_HOOK_FILE, STREAM_FILE]);
+    const allowed = new Set([GUARD_FILE, PROBE_HOOK_FILE, STREAM_FILE, WALL_FILE]);
     const strays = hits.filter((h) => !allowed.has(h.file));
     expect(strays).toEqual([]); // renders the offending file:line:text list on failure
   });
@@ -114,6 +128,16 @@ describe('AR-60 client-channel census', () => {
   it('the shared probe-parse module performs NO client request (it parses, it never calls)', () => {
     const hits = census().filter((h) => h.file === PARSE_FILE);
     expect(hits).toEqual([]);
+  });
+
+  it('the edge-wall module performs exactly ONE request — the manual-redirect diagnostic (AR-44)', () => {
+    const hits = census().filter((h) => h.file === WALL_FILE);
+    expect(hits.length).toBe(1);
+    expect(hits[0].text).toContain('await');
+    // The diagnostic must NOT follow the redirect — that is the whole
+    // discriminator — so the request carries `redirect: 'manual'`.
+    const wallSrc = readFileSync(resolve(FRONTEND_DIR, WALL_FILE), 'utf-8');
+    expect(wallSrc).toContain("redirect: 'manual'");
   });
 
   it('the stream module: exactly ONE constructor + exactly ONE probe request; every hit is one of those two classes', () => {

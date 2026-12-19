@@ -30,7 +30,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, cleanup } from '@testing-library/preact';
 import { useEvents, resetEventsForTests } from '../useEvents';
-import { guardedFetch, resetAuthRedirectLatch, resetReloadOnce } from '../../utils/apiFetch';
+import {
+  guardedFetch,
+  resetAuthRedirectLatch,
+  resetReloadOnce,
+  resetEdgeWallRecovery,
+} from '../../utils/apiFetch';
+import { resetEdgeWallDetector } from '../../utils/edgeWall';
 import { redirectStormErrorVisible } from '../../utils/redirectStorm';
 import { authState } from '../../hooks/useAuth';
 import {
@@ -39,7 +45,9 @@ import {
   hangingProbeResponse,
   installAuthWire,
   jsonResponse,
+  manualRedirectResponse,
   unparseableProbeResponse,
+  wallProbeCallCount,
 } from '../../utils/__tests__/authProbeMocks';
 
 const realFetch = globalThis.fetch;
@@ -84,6 +92,15 @@ function killStream(): void {
   es.onerror?.();
 }
 
+/** Real edge shape (Chromium 148): a 302 to a cross-origin IdP yields
+ *  `error` with readyState === CONNECTING (native ~3 s retry), never
+ *  CLOSED. */
+function dropStreamConnecting(): void {
+  const es = instances[instances.length - 1];
+  es.readyState = FakeSSE.CONNECTING;
+  es.onerror?.();
+}
+
 /**
  * Drain the probe's promise chain (wire -> body parse -> then arm ->
  * scheduleReconnect / redirect). Native promises are unaffected by the
@@ -96,6 +113,7 @@ async function drain(): Promise<void> {
 
 describe('useEvents — the SSE auth break (D13/AR-15)', () => {
   let assignSpy: ReturnType<typeof vi.spyOn>;
+  let reloadSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -103,8 +121,11 @@ describe('useEvents — the SSE auth break (D13/AR-15)', () => {
     resetEventsForTests();
     resetAuthRedirectLatch();
     resetReloadOnce();
+    resetEdgeWallDetector();
+    resetEdgeWallRecovery();
     authState.resetForTests();
     assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    reloadSpy = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
     (globalThis as unknown as Record<string, unknown>)[SSE_GLOBAL_KEY] = FakeSSE;
   });
 
@@ -116,6 +137,8 @@ describe('useEvents — the SSE auth break (D13/AR-15)', () => {
     delete (globalThis as unknown as Record<string, unknown>)[SSE_GLOBAL_KEY];
     resetEventsForTests();
     authState.resetForTests();
+    resetEdgeWallDetector();
+    resetEdgeWallRecovery();
   });
 
   it('session expired (probe enabled+anonymous): loop STOPS + redirect through the SHARED latch', async () => {
@@ -133,6 +156,8 @@ describe('useEvents — the SSE auth break (D13/AR-15)', () => {
     // The redirect went through the shared latch, exactly once.
     expect(assignSpy).toHaveBeenCalledTimes(1);
     expect(assignSpy).toHaveBeenCalledWith('/oauth2/start?rd=%2F');
+    // The internal path is UNCHANGED: it redirects, it never reloads.
+    expect(reloadSpy).not.toHaveBeenCalled();
     expect(result.current.connectionState).toBe('disconnected');
 
     // SHARED latch proof, still INSIDE the 8 s cooldown: a fetch 401
@@ -330,5 +355,249 @@ describe('useEvents — the SSE auth break (D13/AR-15)', () => {
       // one-shot probe answers "enabled + anonymous".
       expect(sseRedirected).toBe(oneShot !== null && oneShot.enabled && !oneShot.authenticated);
     }
+  });
+
+  // ---- AR-44: the edge-mode recovery on the SSE path ----
+  //
+  // In the edge (oauth2-proxy) world the ingress redirects the stream
+  // to the IdP, so the event stream dies cross-origin and the identity
+  // probe never answers: the FE cannot tell "the session expired" from
+  // "the network is down" by looking at the probe alone. The SHARED
+  // recovery decision tells them apart: a walled probe stops the
+  // reconnect loop and lets the edge re-authenticate the tab (ONE
+  // reload); a network outage keeps the ordinary backoff.
+  it('AR-44: the edge-walled stream drop STOPS the reconnect loop and reloads ONCE', async () => {
+    const wall = vi.fn(() => manualRedirectResponse());
+    installAuthWire({
+      // The identity probe is walled as well: the ingress redirected it
+      // to the IdP, so it never answers (the auth mode stays UNKNOWN).
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall,
+    });
+
+    const { result } = renderHook(() => useEvents(null, false));
+    await act(drain);
+    expect(instances.length).toBe(1); // the shared stream is up
+
+    await act(async () => {
+      killStream(); // the ingress closed the cross-origin stream
+      await drain();
+    });
+
+    // ONE recovery reload — the edge can re-authenticate the tab.
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(wall).toHaveBeenCalledTimes(1);
+    // The internal login path is NOT used (the edge world has no
+    // /oauth2/start).
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    // The reconnect loop is STOPPED: no new stream even after max backoff.
+    await act(async () => {
+      vi.advanceTimersByTime(60000);
+      await drain();
+    });
+    expect(instances.length).toBe(1);
+    expect(result.current.connectionState).toBe('disconnected');
+  });
+
+  it('AR-44: a network outage keeps the ordinary backoff reconnect — no reload', async () => {
+    installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      // The re-request never reaches a server: the network is down.
+      wall: () => Promise.reject(new TypeError('Failed to fetch')),
+    });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+    expect(instances.length).toBe(1);
+
+    await act(async () => {
+      killStream();
+      await drain();
+    });
+
+    // A plain outage must NOT reload — a reload cannot fix it.
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    // ...and the ordinary backoff reconnect still happens.
+    await act(async () => {
+      vi.advanceTimersByTime(1000); // RECONNECT_BASE_DELAY
+      await drain();
+    });
+    expect(instances.length).toBe(2);
+  });
+
+  it('AR-44: the internal (401) SSE path is UNCHANGED — a redirect, never a reload', async () => {
+    installAuthWire({ probe: () => anonymousProbeResponse() });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+
+    await act(async () => {
+      killStream();
+      await drain();
+    });
+
+    expect(assignSpy).toHaveBeenCalledTimes(1);
+    expect(reloadSpy).not.toHaveBeenCalled();
+  });
+
+  // ---- SSE real shape (tester, Chromium 148) ----
+  it('SSE real shape: edge wall arrives as CONNECTING, not CLOSED — stops the loop and reloads ONCE', async () => {
+    const wall = vi.fn(() => manualRedirectResponse());
+    installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall,
+    });
+
+    const { result } = renderHook(() => useEvents(null, false));
+    await act(drain);
+    expect(instances.length).toBe(1);
+
+    await act(async () => {
+      dropStreamConnecting(); // readyState CONNECTING, never CLOSED
+      await drain();
+    });
+
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(wall).toHaveBeenCalled();
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(60000);
+      await drain();
+    });
+    expect(instances.length).toBe(1);
+    expect(result.current.connectionState).toBe('disconnected');
+  });
+
+  it('SSE real shape: transient drop (CONNECTING, reachable) keeps backoff, no reload', async () => {
+    installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall: () => new Response('{}', { status: 200 }),
+    });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+    expect(instances.length).toBe(1);
+
+    await act(async () => {
+      dropStreamConnecting();
+      await drain();
+    });
+
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    // The CONNECTING arm does not schedule our own backoff: the native
+    // the stream constructor auto-retry (the real browser behaviour, ~3 s) handles
+    // the reconnect. Our job here is only to NOT reload and NOT stop the
+    // loop on a transient verdict.
+  });
+
+  // SF-3: the browser's native ~3 s CONNECTING retry must not turn into one
+  // wall probe per retry. The verdict cache (non-wall TTL = the shared 8 s
+  // window) throttles it; a wall verdict is sticky, closes the stream and
+  // ends the probing.
+  it('SF-3: the native ~3 s retry cadence is throttled to ONE wall probe per verdict TTL', async () => {
+    const wall = vi.fn(() => new Response('{}', { status: 200 }));
+    const wire = installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall,
+    });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+    expect(instances.length).toBe(1);
+
+    await act(async () => {
+      dropStreamConnecting(); // t = 0
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000); // the native retry
+      dropStreamConnecting(); // t = 3 s
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1); // cached verdict, no new probe
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+      dropStreamConnecting(); // t = 6 s
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1);
+
+    // Past the TTL the cache expires and one fresh probe is allowed.
+    await act(async () => {
+      vi.advanceTimersByTime(3000); // t = 9 s > 8 s
+      dropStreamConnecting();
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(2);
+    expect(reloadSpy).not.toHaveBeenCalled();
+  });
+
+  it('SF-3: a WALL verdict closes the stream and no further probes happen', async () => {
+    const wall = vi.fn(() => manualRedirectResponse());
+    const wire = installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall,
+    });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+    const es = instances[instances.length - 1];
+
+    await act(async () => {
+      dropStreamConnecting();
+      await drain();
+    });
+
+    expect(wallProbeCallCount(wire)).toBe(1);
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(es.readyState).toBe(FakeSSE.CLOSED); // es.close() ran
+
+    await act(async () => {
+      vi.advanceTimersByTime(60000);
+      await drain();
+    });
+    expect(wallProbeCallCount(wire)).toBe(1); // no further probes
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+  });
+
+
+  it('SSE-only-wall: events walled, REST healthy => one reload', async () => {
+    const wall = vi.fn(() => manualRedirectResponse());
+    installAuthWire({
+      probe: () => Promise.reject(new TypeError('Failed to fetch')),
+      wall,
+    });
+
+    renderHook(() => useEvents(null, false));
+    await act(drain);
+
+    // REST is healthy: a later guardedFetch resolves 200 and does not reload.
+    // keep REST returning 200
+    (globalThis as { fetch: typeof fetch }).fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.redirect === 'manual') return manualRedirectResponse();
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    await act(async () => {
+      dropStreamConnecting();
+      await drain();
+    });
+
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+    // REST healthy afterwards: no additional reload.
+    const before = reloadSpy.mock.calls.length;
+    await guardedFetch('/fe/api/models').catch(() => undefined);
+    await drain();
+    expect(reloadSpy.mock.calls.length).toBe(before);
   });
 });
