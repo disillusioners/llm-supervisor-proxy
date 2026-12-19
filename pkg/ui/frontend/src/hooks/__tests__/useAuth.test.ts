@@ -17,12 +17,23 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, cleanup } from '@testing-library/preact';
 import { useAuth, authState } from '../useAuth';
 import {
+  guardedFetch,
+  resetAuthRedirectLatch,
+  resetReloadOnce,
+  resetEdgeWallRecovery,
+} from '../../utils/apiFetch';
+import { resetEdgeWallDetector } from '../../utils/edgeWall';
+import {
   anonymousProbeResponse,
   authenticatedProbeResponse,
+  dormantProbeResponse,
   hangingProbeResponse,
   installAuthWire,
+  jsonResponse,
+  manualRedirectResponse,
   probeCallCount,
   unparseableProbeResponse,
+  wallProbeCallCount,
 } from '../../utils/__tests__/authProbeMocks';
 
 const realFetch = globalThis.fetch;
@@ -179,5 +190,111 @@ describe('useAuth — the one-shot identity probe', () => {
     } finally {
       window.removeEventListener('unhandledrejection', onUnhandled);
     }
+  });
+
+  // ---- the tri-state the edge recovery reads (AR-44) ----
+  //
+  // `isEnabledResolved()` cannot tell DORMANT (an explicit enabled:false
+  // — the shipped default, which must never reload) from UNKNOWN (never
+  // probed / timed out / walled by the edge — the case the recovery
+  // reload exists for). `isEnabledKnown()` is the discriminator.
+  it('the tri-state: an explicit DORMANT answer is KNOWN (and never "enabled")', async () => {
+    installAuthWire({ probe: () => dormantProbeResponse() });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.enabled).toBe(false);
+    expect(authState.isEnabledResolved()).toBe(false);
+    expect(authState.isEnabledKnown()).toBe(true); // KNOWN, dormant
+  });
+
+  it('the tri-state: an UNKNOWN probe is NOT known — the recovery may act on it', async () => {
+    installAuthWire({ probe: () => unparseableProbeResponse() });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.enabled).toBe(false);
+    expect(authState.isEnabledResolved()).toBe(false);
+    expect(authState.isEnabledKnown()).toBe(false); // UNKNOWN
+  });
+
+  it('the tri-state: a rejected probe (the edge walled it) stays UNKNOWN', async () => {
+    installAuthWire({ probe: () => Promise.reject(new TypeError('Failed to fetch')) });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.loading).toBe(false);
+    expect(authState.isEnabledResolved()).toBe(false);
+    expect(authState.isEnabledKnown()).toBe(false); // UNKNOWN — the walled case
+  });
+
+  it('the tri-state: an explicit ENABLED answer is known and enabled', async () => {
+    installAuthWire({ probe: () => authenticatedProbeResponse() });
+
+    const { result } = renderHook(() => useAuth());
+    await act(drain);
+
+    expect(result.current.enabled).toBe(true);
+    expect(authState.isEnabledResolved()).toBe(true);
+    expect(authState.isEnabledKnown()).toBe(true);
+  });
+
+  // SF-2: a 404 (an older binary) / 5xx boot probe is NOT an explicit
+  // `enabled:false` answer. The state stays UNKNOWN (C1) so the edge
+  // recovery can still act on a positive wall verdict. A regression to
+  // `{enabled:false}` (a cached dormant answer) fails here: the probe
+  // must resolve null and the state must stay not-known.
+  it('SF-2: a 404 / 5xx probe resolves UNKNOWN (null) — never an explicit enabled:false', async () => {
+    for (const status of [404, 500]) {
+      authState.resetForTests();
+      installAuthWire({ probe: () => jsonResponse({ error: 'not the internal API' }, status) });
+
+      const answer = await authState.probe();
+      expect(answer, `status ${status}`).toBeNull();
+      expect(authState.isEnabledResolved()).toBe(false);
+      expect(authState.isEnabledKnown()).toBe(false); // UNKNOWN, not dormant
+      expect(await authState.isEnabled()).toBe(false);
+    }
+  });
+
+  it('SF-2: after a 404 boot probe, a walled GET probes the wall ONCE and reloads ONLY on opaqueredirect', async () => {
+    const reloadSpy = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    const arrange = (wall: () => Response) => {
+      authState.resetForTests();
+      resetAuthRedirectLatch();
+      resetReloadOnce();
+      resetEdgeWallDetector();
+      resetEdgeWallRecovery();
+      assignSpy.mockClear();
+      reloadSpy.mockClear();
+      return installAuthWire({
+        probe: () => jsonResponse({ error: 'not found' }, 404),
+        throwing: () => {
+          throw new TypeError('Failed to fetch');
+        },
+        wall,
+      });
+    };
+
+    // (a) The server answers the wall probe NORMALLY (200): not a wall.
+    let wire = arrange(() => new Response('{}', { status: 200 }));
+    await authState.probe();
+    await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+    await drain();
+    expect(wallProbeCallCount(wire)).toBe(1);
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    // (b) The wall probe answers with an OPAQUE REDIRECT: the edge wall.
+    wire = arrange(() => manualRedirectResponse());
+    await authState.probe();
+    await expect(guardedFetch('/fe/api/models')).rejects.toBeInstanceOf(TypeError);
+    await drain();
+    expect(wallProbeCallCount(wire)).toBe(1);
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(assignSpy).not.toHaveBeenCalled();
   });
 });
